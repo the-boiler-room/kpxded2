@@ -20,6 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "qcommon.h"
 #include "redblack.h"
+#include "cl_votecore.h"
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -105,17 +106,34 @@ typedef struct searchpath_s
 {
 	char	filename[MAX_OSPATH];
 	pack_t	*pack;		// only one of filename / pack will be used
+	int		gamedir_rank;
 	struct searchpath_s *next;
 } searchpath_t;
 
 static searchpath_t	*fs_searchpaths;
 static searchpath_t	*fs_base_searchpaths;	// without gamedirs
+static int			fs_next_gamedir_rank;
 
 static const char *current_filename;
 
-#if KINGPIN
 const char *lastpakfile;	// MH: PAK that last opened file is from (if any)
-#endif
+
+#define MAX_FS_PACKDIRS 32
+static char	fs_packdirs[MAX_FS_PACKDIRS][64];
+static int	fs_num_packdirs;
+static char	fs_modstack_str[512];
+static char	fs_mounted_packdirs[512];
+
+static qboolean FS_IsLooseBspPath (const char *filename)
+{
+	size_t len;
+	if (!filename)
+		return false;
+	len = strlen (filename);
+	return (len > 9
+		&& !Q_strncasecmp (filename, "maps/", 5)
+		&& !Q_stricmp (filename + len - 4, ".bsp")) ? true : false;
+}
 
 /*
 
@@ -526,38 +544,58 @@ void FS_WhereIs_f (void)
 	Q_strncpy (lowered, filename, sizeof(lowered)-1);
 	fast_strlwr (lowered);
 
-	for (search = fs_searchpaths ; search ; search = search->next)
 	{
-		// is the element a pak file?
-		if (search->pack)
+		qboolean prefer_loose_bsp = FS_IsLooseBspPath (filename);
+		for (search = fs_searchpaths ; search ; search = search->next)
 		{
-			packfile_t	*entry;
-
-			//r1: optimized btree search
-			pak = search->pack;
-
-			entry = rbfind (lowered, pak->rb);
-
-			if (entry)
+			if (prefer_loose_bsp && search->pack && !fs_noextern->intvalue)
 			{
-				entry = *(packfile_t **)entry;
-				Com_Printf ("%s is found in pakfile %s as %s, %d bytes.\n", LOG_GENERAL, Cmd_Argv(1), pak->filename, entry->name, entry->filelen);
+				searchpath_t *s2;
+				for (s2 = search->next ; s2 && s2->gamedir_rank == search->gamedir_rank ; s2 = s2->next)
+				{
+					int filelen;
+					if (s2->pack)
+						continue;
+					Com_sprintf (netpath, sizeof(netpath), "%s/%s", s2->filename, filename);
+					filelen = Sys_FileLength (netpath);
+					if (filelen != -1)
+					{
+						Com_Printf ("%s is found on disk as %s (loose map override), %d bytes.\n", LOG_GENERAL, Cmd_Argv(1), netpath, filelen);
+						return;
+					}
+				}
+			}
+			// is the element a pak file?
+			if (search->pack)
+			{
+				packfile_t	*entry;
+
+				//r1: optimized btree search
+				pak = search->pack;
+
+				entry = rbfind (lowered, pak->rb);
+
+				if (entry)
+				{
+					entry = *(packfile_t **)entry;
+					Com_Printf ("%s is found in pakfile %s as %s, %d bytes.\n", LOG_GENERAL, Cmd_Argv(1), pak->filename, entry->name, entry->filelen);
+					return;
+				}
+			}
+			else if (!fs_noextern->intvalue)
+			{
+				int filelen;
+				// check a file in the directory tree
+				
+				Com_sprintf (netpath, sizeof(netpath), "%s/%s",search->filename, filename);
+
+				filelen = Sys_FileLength (netpath);
+				if (filelen == -1)
+					continue;
+
+				Com_Printf ("%s is found on disk as %s, %d bytes.\n", LOG_GENERAL, Cmd_Argv(1), netpath, filelen);
 				return;
 			}
-		}
-		else if (!fs_noextern->intvalue)
-		{
-			int filelen;
-			// check a file in the directory tree
-			
-			Com_sprintf (netpath, sizeof(netpath), "%s/%s",search->filename, filename);
-
-			filelen = Sys_FileLength (netpath);
-			if (filelen == -1)
-				continue;
-
-			Com_Printf ("%s is found on disk as %s, %d bytes.\n", LOG_GENERAL, Cmd_Argv(1), netpath, filelen);
-			return;
 		}
 	}
 
@@ -738,10 +776,49 @@ int EXPORT FS_FOpenFile (const char *filename, FILE **file, handlestyle_t openHa
 	Q_strncpy (lowered, filename, sizeof(lowered)-1);
 	fast_strlwr (lowered);
 
-	for (search = fs_searchpaths ; search ; search = search->next)
 	{
-		// is the element a pak file?
-		if (search->pack)
+		qboolean prefer_loose_bsp = FS_IsLooseBspPath (filename);
+		for (search = fs_searchpaths ; search ; search = search->next)
+		{
+			if (prefer_loose_bsp && search->pack && !fs_noextern->intvalue)
+			{
+				/* Prefer a loose maps/*.bsp at the same gamedir_rank before falling back to a .pak copy
+				 * (matches KPX client cl_redownload override order, avoiding checksum mismatch loops). */
+				searchpath_t *s2;
+				for (s2 = search->next ; s2 && s2->gamedir_rank == search->gamedir_rank ; s2 = s2->next)
+				{
+					struct stat statInfo;
+					int filelen;
+					if (s2->pack)
+						continue;
+					Com_sprintf (netpath, sizeof(netpath), "%s/%s", s2->filename, filename);
+					if (openHandle == HANDLE_NONE)
+					{
+						filelen = Sys_FileLength (netpath);
+						if (filelen != -1)
+						{
+							if (fs_cache->intvalue & 4)
+								FS_AddToCache (netpath, filelen, 0, filename, NULL);
+							return filelen;
+						}
+						continue;
+					}
+					if (stat (netpath, &statInfo) || (statInfo.st_mode & S_IFDIR))
+						continue;
+					*file = fopen (netpath, "rb");
+					if (!*file)
+						continue;
+					*closeHandle = true;
+					Com_DPrintf ("FindFile (loose map override): %s\n", netpath);
+					filelen = FS_filelength (*file);
+					if (fs_cache->intvalue & 4)
+						FS_AddToCache (netpath, filelen, 0, filename, NULL);
+					return filelen;
+				}
+			}
+
+			// is the element a pak file?
+			if (search->pack)
 		{
 //			char		*lower;
 			packfile_t	*entry;
@@ -853,6 +930,7 @@ int EXPORT FS_FOpenFile (const char *filename, FILE **file, handlestyle_t openHa
 			return filelen;
 		}
 		
+		}
 	}
 	
 	// MH: don't bother log failed file existence/length checks
@@ -1237,6 +1315,7 @@ static void FS_LoadPaks (const char *dir, const char *ext)
 			search = Z_TagMalloc (sizeof(searchpath_t), TAGMALLOC_SEARCHPATH);
 			search->pack = pak;
 			search->filename[0] = 0;
+			search->gamedir_rank = fs_next_gamedir_rank;
 			search->next = fs_searchpaths;
 			fs_searchpaths = search;
 		}
@@ -1252,6 +1331,7 @@ static void FS_LoadPaks (const char *dir, const char *ext)
 			search = Z_TagMalloc (sizeof(searchpath_t), TAGMALLOC_SEARCHPATH);
 			search->pack = pak;
 			search->filename[0] = 0;
+			search->gamedir_rank = fs_next_gamedir_rank;
 			search->next = fs_searchpaths;
 			fs_searchpaths = search;
 		}
@@ -1279,9 +1359,11 @@ static void FS_AddGameDirectory (const char *dir)
 	//
 	// add the directory to the search path
 	//
+	fs_next_gamedir_rank++;
 	search = Z_TagMalloc (sizeof(searchpath_t), TAGMALLOC_SEARCHPATH);
 	strcpy (search->filename, fs_gamedir);
 	search->pack = NULL;
+	search->gamedir_rank = fs_next_gamedir_rank;
 	search->next = fs_searchpaths;
 	fs_searchpaths = search;
 
@@ -1399,6 +1481,351 @@ void FS_ExecConfig (const char *filename)
 	Sys_FindClose();
 }
 
+static void FS_LoadPaks (const char *dir, const char *ext);
+static void FS_AddGameDirectory (const char *dir);
+
+const char *FS_Basedir (void)
+{
+	return (fs_basedir && fs_basedir->string[0]) ? fs_basedir->string : ".";
+}
+
+qboolean FS_ModDirSafe (const char *dir)
+{
+	const char	*p;
+	int			len = 0, slashes = 0;
+
+	if (!dir || !dir[0])
+		return false;
+	for (p = dir; *p; p++)
+	{
+		unsigned char c = (unsigned char)*p;
+		len++;
+		if (len > 48)
+			return false;
+		if (c == '/')
+		{
+			slashes++;
+			if (slashes > 1 || p == dir || p[1] == 0)
+				return false;
+			if (Q_strncasecmp(dir, "packs/", 6) != 0)
+				return false;
+			continue;
+		}
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			  (c >= '0' && c <= '9') || c == '_' || c == '-'))
+			return false;
+	}
+	if (strstr(dir, "..") != NULL)
+		return false;
+	if (!Q_stricmp(dir, BASEDIRNAME) || !Q_stricmp(dir, "packs"))
+		return false;
+	return true;
+}
+
+void FS_AddPackDirs (void)
+{
+	cvar_t		*packs;
+	char		saved_gamedir[MAX_OSPATH];
+	char		list[512];
+	const char	*basegame;
+	char		*p, *semi;
+	int			i, dup;
+
+	packs = Cvar_Get ("kp_packdirs", "", 0);
+	if (!packs)
+		return;
+	if (!strcmp(fs_mounted_packdirs, packs->string))
+		return;
+
+	Q_strncpy(saved_gamedir, fs_gamedir, sizeof(saved_gamedir) - 1);
+	saved_gamedir[sizeof(saved_gamedir) - 1] = 0;
+
+	fs_num_packdirs = 0;
+	fs_modstack_str[0] = 0;
+
+	basegame = Cvar_VariableString("gamedir");
+	Q_strncpy(list, packs->string, sizeof(list) - 1);
+	list[sizeof(list) - 1] = 0;
+
+	p = list;
+	while (p && *p)
+	{
+		char *end;
+		semi = strchr(p, ';');
+		if (semi)
+			*semi++ = 0;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		end = p + strlen(p);
+		while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+			*--end = 0;
+
+		if (!*p)
+		{
+			p = semi;
+			continue;
+		}
+		if (!FS_ModDirSafe(p))
+		{
+			Com_Printf("WARNING: ignoring unsafe kp_packdirs entry \"%s\"\n", LOG_SERVER | LOG_WARNING, p);
+			p = semi;
+			continue;
+		}
+		if (basegame[0] && !Q_stricmp(p, basegame))
+		{
+			p = semi;
+			continue;
+		}
+		dup = 0;
+		for (i = 0; i < fs_num_packdirs; i++)
+		{
+			if (!Q_stricmp(fs_packdirs[i], p))
+			{
+				dup = 1;
+				break;
+			}
+		}
+		if (!dup && fs_num_packdirs < MAX_FS_PACKDIRS)
+		{
+			size_t cur = strlen(fs_modstack_str);
+			size_t add = strlen(p);
+			if (cur + (cur ? 1 : 0) + add < sizeof(fs_modstack_str))
+			{
+				if (cur)
+					strcat(fs_modstack_str, ";");
+				strcat(fs_modstack_str, p);
+			}
+			Q_strncpy(fs_packdirs[fs_num_packdirs], p, sizeof(fs_packdirs[0]) - 1);
+			fs_packdirs[fs_num_packdirs][sizeof(fs_packdirs[0]) - 1] = 0;
+			fs_num_packdirs++;
+
+			FS_AddGameDirectory(va("%s/%s", fs_basedir->string, p));
+		}
+		p = semi;
+	}
+
+	Q_strncpy(fs_gamedir, saved_gamedir, sizeof(fs_gamedir) - 1);
+	fs_gamedir[sizeof(fs_gamedir) - 1] = 0;
+
+	Q_strncpy(fs_mounted_packdirs, packs->string, sizeof(fs_mounted_packdirs) - 1);
+	fs_mounted_packdirs[sizeof(fs_mounted_packdirs) - 1] = 0;
+
+	{
+		char info_stack[64];
+		int idx, out = 0;
+
+		for (idx = 0; fs_modstack_str[idx] && out < (int)sizeof(info_stack) - 1; idx++)
+			info_stack[out++] = (fs_modstack_str[idx] == ';') ? ',' : fs_modstack_str[idx];
+		info_stack[out] = 0;
+		Cvar_FullSet("modstack", info_stack, CVAR_SERVERINFO | CVAR_NOSET);
+	}
+	FS_FlushCache();
+}
+
+int FS_GetPackDirCount (void)
+{
+	return fs_num_packdirs;
+}
+
+const char *FS_GetPackDir (int index)
+{
+	if (index < 0 || index >= fs_num_packdirs)
+		return NULL;
+	return fs_packdirs[index];
+}
+
+const char *FS_GetModStackString (void)
+{
+	return fs_modstack_str;
+}
+
+qboolean FS_IsMountedPackDir (const char *dir)
+{
+	int i;
+
+	if (!dir || !dir[0])
+		return false;
+	for (i = 0; i < fs_num_packdirs; i++)
+	{
+		if (!Q_stricmp(fs_packdirs[i], dir))
+			return true;
+	}
+	return false;
+}
+
+static qboolean FS_PathMatchesPrefix (const char *candidate, const char *prefix, size_t prefixlen)
+{
+	if (!candidate || strncmp(candidate, prefix, prefixlen) != 0)
+		return false;
+	return candidate[prefixlen] == 0 || candidate[prefixlen] == '/';
+}
+
+int FS_OpenFileInModDir (const char *moddir, const char *relpath, FILE **file, int openHandle, qboolean *closeHandle)
+{
+	char			prefix[MAX_OSPATH];
+	char			netpath[MAX_OSPATH];
+	char			lowered[MAX_QPATH];
+	size_t			prefixlen, rlen;
+	searchpath_t	*search;
+	struct stat		statInfo;
+
+	if (file)
+		*file = NULL;
+	if (closeHandle)
+		*closeHandle = false;
+	lastpakfile = NULL;
+
+	if (!moddir || !relpath || !relpath[0] || !FS_IsMountedPackDir(moddir))
+		return -1;
+	if (strstr(relpath, "..") || strchr(relpath, '\\') || strchr(relpath, ':') || relpath[0] == '/')
+		return -1;
+
+	Com_sprintf(prefix, sizeof(prefix), "%s/%s", fs_basedir->string, moddir);
+	prefixlen = strlen(prefix);
+	rlen = strlen(relpath);
+
+	/* Direct pakN.pak file on disk in the moddir (for downloading PAKs directly). */
+	if (rlen == 8 && !Q_strncasecmp(relpath, "pak", 3) &&
+		relpath[3] >= '0' && relpath[3] <= '9' && !Q_stricmp(relpath + 4, ".pak"))
+	{
+		int filelen;
+		Com_sprintf(netpath, sizeof(netpath), "%s/%s", prefix, relpath);
+		if (openHandle == HANDLE_NONE)
+			return Sys_FileLength(netpath);
+		if (stat(netpath, &statInfo) || (statInfo.st_mode & S_IFDIR))
+			return -1;
+		*file = fopen(netpath, "rb");
+		if (!*file)
+			return -1;
+		if (closeHandle)
+			*closeHandle = true;
+		filelen = FS_filelength(*file);
+		return filelen;
+	}
+
+	Q_strncpy(lowered, relpath, sizeof(lowered) - 1);
+	lowered[sizeof(lowered) - 1] = 0;
+	fast_strlwr(lowered);
+
+	for (search = fs_searchpaths; search; search = search->next)
+	{
+		if (search->pack)
+		{
+			pack_t		*pak = search->pack;
+			packfile_t	*entry;
+
+			if (!FS_PathMatchesPrefix(pak->filename, prefix, prefixlen))
+				continue;
+			if (pak->type != PAK_QUAKE)
+				continue;
+			entry = rbfind(lowered, pak->rb);
+			if (entry)
+			{
+				entry = *(packfile_t **)entry;
+				if (openHandle != HANDLE_NONE && file)
+				{
+					if (openHandle == HANDLE_DUPE)
+					{
+						*file = fopen(pak->filename, "rb");
+						if (closeHandle)
+							*closeHandle = true;
+					}
+					else
+					{
+						*file = pak->h.handle;
+						if (closeHandle)
+							*closeHandle = false;
+					}
+					if (!*file)
+						return -1;
+					if (fseek(*file, entry->filepos, SEEK_SET))
+						Com_Error(ERR_FATAL, "Couldn't seek to offset %u for %s in %s", entry->filepos, entry->name, pak->filename);
+				}
+				lastpakfile = pak->filename;
+				return entry->filelen;
+			}
+		}
+		else if (!fs_noextern->intvalue)
+		{
+			int filelen;
+
+			if (Q_stricmp(search->filename, prefix) != 0)
+				continue;
+			Com_sprintf(netpath, sizeof(netpath), "%s/%s", search->filename, relpath);
+			if (openHandle == HANDLE_NONE)
+			{
+				filelen = Sys_FileLength(netpath);
+				if (filelen != -1)
+					return filelen;
+				continue;
+			}
+			if (stat(netpath, &statInfo) || (statInfo.st_mode & S_IFDIR))
+				continue;
+			if (file)
+			{
+				*file = fopen(netpath, "rb");
+				if (!*file)
+					continue;
+				if (closeHandle)
+					*closeHandle = true;
+				return FS_filelength(*file);
+			}
+		}
+	}
+
+	return -1;
+}
+
+qboolean FS_FindFileOwnerModDir (const char *relpath, char *out_moddir, int out_size)
+{
+	char			lowered[MAX_QPATH];
+	char			netpath[MAX_OSPATH];
+	searchpath_t	*search;
+	int				i;
+
+	if (out_moddir && out_size > 0)
+		out_moddir[0] = 0;
+	if (!relpath || !relpath[0] || fs_num_packdirs <= 0)
+		return false;
+
+	Q_strncpy(lowered, relpath, sizeof(lowered) - 1);
+	lowered[sizeof(lowered) - 1] = 0;
+	fast_strlwr(lowered);
+
+	for (search = fs_searchpaths; search; search = search->next)
+	{
+		if (search->pack)
+		{
+			pack_t *pak = search->pack;
+			if (pak->type == PAK_QUAKE && rbfind(lowered, pak->rb))
+				return false;
+		}
+		else if (!fs_noextern->intvalue)
+		{
+			Com_sprintf(netpath, sizeof(netpath), "%s/%s", search->filename, relpath);
+			if (Sys_FileLength(netpath) != -1)
+			{
+				for (i = 0; i < fs_num_packdirs; i++)
+				{
+					char modpath[MAX_OSPATH];
+					Com_sprintf(modpath, sizeof(modpath), "%s/%s", fs_basedir->string, fs_packdirs[i]);
+					if (!Q_stricmp(search->filename, modpath))
+					{
+						if (out_moddir && out_size > 0)
+						{
+							Q_strncpy(out_moddir, fs_packdirs[i], (size_t)(out_size - 1));
+							out_moddir[out_size - 1] = 0;
+						}
+						return true;
+					}
+				}
+				return false;
+			}
+		}
+	}
+	return false;
+}
+
 void FS_ReloadPAKs (void)
 {
 	const char		*dir;
@@ -1412,8 +1839,6 @@ void FS_ReloadPAKs (void)
 		if (fs_searchpaths->pack)
 		{
 			fclose (fs_searchpaths->pack->h.handle);
-			//Z_Free (fs_searchpaths->pack->files);
-			//RB_Purge (fs_searchpaths->pack->rb);
 			rbdestroy (fs_searchpaths->pack->rb);
 			Z_Free (fs_searchpaths->pack);
 		}
@@ -1422,10 +1847,16 @@ void FS_ReloadPAKs (void)
 		fs_searchpaths = next;
 	}
 
+	fs_mounted_packdirs[0] = 0;
+	fs_num_packdirs = 0;
+	fs_modstack_str[0] = 0;
+
 	dir = Cvar_VariableString ("gamedir");
 
 	if (dir[0] && strcmp(dir, BASEDIRNAME))
 		FS_AddGameDirectory (va("%s/%s", fs_basedir->string, dir) );
+
+	FS_AddPackDirs ();
 }
 
 /*
@@ -1454,7 +1885,6 @@ void FS_SetGamedir (const char *dir)
 		if (fs_searchpaths->pack)
 		{
 			fclose (fs_searchpaths->pack->h.handle);
-			//Z_Free (fs_searchpaths->pack->files);
 			rbdestroy (fs_searchpaths->pack->rb);
 			Z_Free (fs_searchpaths->pack);
 		}
@@ -1463,50 +1893,32 @@ void FS_SetGamedir (const char *dir)
 		fs_searchpaths = next;
 	}
 
+	fs_mounted_packdirs[0] = 0;
+	fs_num_packdirs = 0;
+	fs_modstack_str[0] = 0;
+
 	//
 	// flush all data, so it will be forced to reload
 	//
 
 	FS_FlushCache();
 
-#ifndef DEDICATED_ONLY
-#ifndef NO_SERVER
-	if (!dedicated->intvalue)
-	{
-#endif
-		//Cbuf_AddText ("vid_restart\nsnd_restart\n");
-		Cmd_ExecuteString ("vid_restart");
-		Cmd_ExecuteString ("snd_restart");
-#ifndef NO_SERVER
-	}
-#endif
-#endif
-
 	if (!strcmp(dir,BASEDIRNAME) || (*dir == 0))
 	{
 		Com_sprintf (fs_gamedir, sizeof(fs_gamedir), "%s/%s", fs_basedir->string, BASEDIRNAME);
-#if KINGPIN // MH: no need for this to be in serverinfo
 		Cvar_FullSet ("gamedir", "", CVAR_NOSET);
-#else
-		Cvar_FullSet ("gamedir", "", CVAR_SERVERINFO|CVAR_NOSET);
-#endif
 		Cvar_FullSet ("game", "", CVAR_LATCH|CVAR_SERVERINFO);
 	}
 	else
 	{
 		Com_sprintf (fs_gamedir, sizeof(fs_gamedir), "%s/%s", fs_basedir->string, dir);
-#if KINGPIN // MH: no need for this to be in serverinfo
 		Cvar_FullSet ("gamedir", dir, CVAR_NOSET);
-#else
-		Cvar_FullSet ("gamedir", dir, CVAR_SERVERINFO|CVAR_NOSET);
-#endif
 		FS_AddGameDirectory (va("%s/%s", fs_basedir->string, dir) );
 	}
 
-#if KINGPIN
 	// MH: "clientdir" allows clients to use a different game directory (default to same as server)
 	Cvar_FullSet ("clientdir", Cvar_VariableString("gamedir"), CVAR_LATCH);
-#endif
+	FS_AddPackDirs ();
 }
 
 
@@ -1839,4 +2251,355 @@ void FS_InitFilesystem (void)
 	fs_gamedirvar = Cvar_Get ("game", "", CVAR_LATCH|CVAR_SERVERINFO);
 	if (fs_gamedirvar->string[0])
 		FS_SetGamedir (fs_gamedirvar->string);
+	else
+		FS_AddPackDirs ();
+}
+
+/*
+===========
+FS_ListMapsAll
+
+Returns a malloc'd array of bare map filenames ("kpdm1.bsp") discovered across
+every search directory and pack archive (ending with a NULL guard element,
+matching FS_ListFiles conventions so caller frees [0 .. *out_num - 2] and list).
+===========
+*/
+char **FS_ListMapsAll (int *out_num)
+{
+	searchpath_t	*s;
+	char			**list = NULL;
+	int				cap = 0, count = 0;
+
+	if (out_num)
+		*out_num = 0;
+
+	for (s = fs_searchpaths; s; s = s->next)
+	{
+		if (s->pack)
+		{
+			if (s->pack->rb)
+			{
+				const void *val;
+				for (val = rblookup (RB_LUFIRST, NULL, s->pack->rb);
+					val != NULL;
+					val = rblookup (RB_LUNEXT, val, s->pack->rb))
+				{
+					const char *name = (const char *)val;
+					size_t len;
+					if (Q_strncasecmp (name, "maps/", 5) != 0)
+						continue;
+					name += 5;
+					if (strchr (name, '/') || strchr (name, '\\'))
+						continue;
+					len = strlen (name);
+					if (len <= 4 || Q_stricmp (name + len - 4, ".bsp") != 0)
+						continue;
+					if (count + 2 > cap)
+					{
+						int ncap = cap ? cap * 2 : 256;
+						char **nlist = (char **)realloc (list, sizeof(char *) * (size_t)ncap);
+						if (!nlist)
+							break;
+						list = nlist;
+						cap = ncap;
+					}
+					list[count++] = strdup (name);
+				}
+			}
+		}
+		else if (s->filename[0])
+		{
+			char findname[1024];
+			char **dirnames;
+			int ndirs = 0, i;
+
+			Com_sprintf (findname, sizeof(findname), "%s/maps/*.bsp", s->filename);
+			dirnames = FS_ListFiles (findname, &ndirs, 0, SFF_SUBDIR | SFF_HIDDEN | SFF_SYSTEM);
+			if (dirnames)
+			{
+				for (i = 0; i < ndirs - 1; i++)
+				{
+					const char *base = dirnames[i];
+					const char *sl = strrchr (base, '/');
+					const char *bs = strrchr (base, '\\');
+					if (bs && (!sl || bs > sl))
+						sl = bs;
+					if (sl)
+						base = sl + 1;
+					if (base[0])
+					{
+						if (count + 2 > cap)
+						{
+							int ncap = cap ? cap * 2 : 256;
+							char **nlist = (char **)realloc (list, sizeof(char *) * (size_t)ncap);
+							if (!nlist)
+								break;
+							list = nlist;
+							cap = ncap;
+						}
+						list[count++] = strdup (base);
+					}
+					free (dirnames[i]);
+				}
+				free (dirnames);
+			}
+		}
+	}
+
+	if (!list || count == 0)
+	{
+		free (list);
+		return NULL;
+	}
+
+	list[count] = NULL;
+	if (out_num)
+		*out_num = count + 1;
+	return list;
+}
+
+#define KP_STOCK_MAP_MTIME	930700800u	/* 1999-06-30 00:00:00 UTC (Kingpin retail release) */
+
+static qboolean FS_PathIsStockPak0 (const char *pakpath)
+{
+	const char *base, *p;
+	size_t len;
+
+	if (!pakpath || !pakpath[0])
+		return false;
+	base = pakpath;
+	for (p = pakpath; *p; p++)
+	{
+		if (*p == '/' || *p == '\\')
+			base = p + 1;
+	}
+	len = strlen (base);
+	return (len == 8 && Q_stricmp (base, "pak0.pak") == 0) ? true : false;
+}
+
+static unsigned int FS_GetHandleMtime (FILE *f, const char *pakname)
+{
+	if (pakname && FS_PathIsStockPak0 (pakname))
+		return KP_STOCK_MAP_MTIME;
+	if (!f)
+		return 0u;
+#ifdef _WIN32
+	{
+		struct __stat64 st;
+		int fd = _fileno (f);
+		if (fd >= 0 && _fstat64 (fd, &st) == 0 && st.st_mtime >= 852076800 && st.st_mtime <= 4294967000LL)
+			return (unsigned int)st.st_mtime;
+	}
+#else
+	{
+		struct stat st;
+		int fd = fileno (f);
+		if (fd >= 0 && fstat (fd, &st) == 0 && st.st_mtime >= 852076800 && (unsigned long long)st.st_mtime <= 4294967000ULL)
+			return (unsigned int)st.st_mtime;
+	}
+#endif
+	return 0u;
+}
+
+/*
+===========
+FS_ReadBspMetaEx
+
+Reads only the 16-byte BSP header + LUMP_ENTITIES (works for loose .bsp and .pak entries,
+and both IBSP and QBSP v38) to extract worldspawn "message", gamemode spawn flags, and
+file modification timestamp.
+===========
+*/
+qboolean FS_ReadBspMetaEx (const char *bspname, char *out_title, int title_size, int *out_flags, unsigned int *out_mtime)
+{
+	char		path[MAX_QPATH];
+	FILE		*f = NULL;
+	qboolean	closeHandle = true;
+	int			filelen;
+	long		base_ofs;
+	int			hdr[4];
+	int			read_len;
+	char		*buf;
+
+	if (out_title && title_size > 0)
+		out_title[0] = 0;
+	if (out_flags)
+		*out_flags = 0;
+	if (out_mtime)
+		*out_mtime = 0u;
+	if (!bspname || !bspname[0])
+		return false;
+
+	Com_sprintf (path, sizeof(path), "maps/%s.bsp", bspname);
+	filelen = FS_FOpenFile (path, &f, HANDLE_OPEN, &closeHandle);
+	if (filelen < 16 || !f)
+	{
+		if (f && closeHandle)
+			FS_FCloseFile (f);
+		return false;
+	}
+
+	base_ofs = ftell (f);
+	if (base_ofs < 0 || fread (hdr, sizeof(int), 4, f) != 4)
+	{
+		if (closeHandle)
+			FS_FCloseFile (f);
+		return false;
+	}
+
+	if ((hdr[0] != IDBSPHEADER && hdr[0] != IDQBSPHEADER) || hdr[1] != BSPVERSION)
+	{
+		if (closeHandle)
+			FS_FCloseFile (f);
+		return false;
+	}
+
+	if (out_mtime)
+		*out_mtime = FS_GetHandleMtime (f, lastpakfile);
+
+	if (hdr[2] < 16 || hdr[3] <= 0 || hdr[2] + hdr[3] > filelen)
+	{
+		if (closeHandle)
+			FS_FCloseFile (f);
+		return true;
+	}
+
+	read_len = hdr[3];
+	if (read_len > 524288)
+		read_len = 524288;
+
+	buf = (char *)malloc ((size_t)read_len + 1);
+	if (!buf)
+	{
+		if (closeHandle)
+			FS_FCloseFile (f);
+		return true;
+	}
+
+	if (fseek (f, base_ofs + hdr[2], SEEK_SET) == 0
+		&& (int)fread (buf, 1, (size_t)read_len, f) == read_len)
+	{
+		buf[read_len] = 0;
+		KP_Vote_ParseEntLump (buf, read_len, out_title, title_size, out_flags);
+	}
+
+	free (buf);
+	if (closeHandle)
+		FS_FCloseFile (f);
+	return true;
+}
+
+qboolean FS_ReadBspMeta (const char *bspname, char *out_title, int title_size, int *out_flags)
+{
+	return FS_ReadBspMetaEx (bspname, out_title, title_size, out_flags, NULL);
+}
+
+static qboolean FS_StatLocalPath (const char *ospath, unsigned int *out_size, unsigned int *out_mtime)
+{
+#ifdef _WIN32
+	struct __stat64 st;
+	if (_stat64 (ospath, &st) != 0 || st.st_size < 16)
+		return false;
+	if (out_size)
+		*out_size = (st.st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (unsigned int)st.st_size;
+	if (out_mtime)
+		*out_mtime = (st.st_mtime >= 852076800 && st.st_mtime <= 4294967000LL) ? (unsigned int)st.st_mtime : 0u;
+	return true;
+#else
+	struct stat st;
+	if (stat (ospath, &st) != 0 || st.st_size < 16)
+		return false;
+	if (out_size)
+		*out_size = ((unsigned long long)st.st_size > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (unsigned int)st.st_size;
+	if (out_mtime)
+		*out_mtime = (st.st_mtime >= 852076800 && (unsigned long long)st.st_mtime <= 4294967000ULL) ? (unsigned int)st.st_mtime : 0u;
+	return true;
+#endif
+}
+
+/*
+===========
+FS_StatBsp
+
+Lightweight size + mtime lookup for maps/<bspname>.bsp matching FS_FOpenFile search order
+(including loose maps/*.bsp override over .pak entries in the same gamedir_rank)
+without opening or reading loose BSP files.
+===========
+*/
+qboolean FS_StatBsp (const char *bspname, unsigned int *out_size, unsigned int *out_mtime)
+{
+	char			path[MAX_QPATH];
+	char			lowered[MAX_QPATH];
+	char			netpath[MAX_OSPATH];
+	filelink_t		*link;
+	searchpath_t	*search;
+
+	if (out_size)
+		*out_size = 0u;
+	if (out_mtime)
+		*out_mtime = 0u;
+	if (!bspname || !bspname[0])
+		return false;
+
+	Com_sprintf (path, sizeof(path), "maps/%s.bsp", bspname);
+	Q_strncpy (lowered, path, sizeof(lowered) - 1);
+	lowered[sizeof(lowered) - 1] = 0;
+	fast_strlwr (lowered);
+
+	if (!fs_noextern || !fs_noextern->intvalue)
+	{
+		for (link = fs_links; link; link = link->next)
+		{
+			if (!strncmp (path, link->from, link->fromlength))
+			{
+				Com_sprintf (netpath, sizeof(netpath), "%s%s", link->to, path + link->fromlength);
+				return FS_StatLocalPath (netpath, out_size, out_mtime);
+			}
+		}
+	}
+
+	for (search = fs_searchpaths; search; search = search->next)
+	{
+		if (search->pack && (!fs_noextern || !fs_noextern->intvalue))
+		{
+			searchpath_t *s2;
+			for (s2 = search->next; s2 && s2->gamedir_rank == search->gamedir_rank; s2 = s2->next)
+			{
+				if (s2->pack)
+					continue;
+				Com_sprintf (netpath, sizeof(netpath), "%s/%s", s2->filename, path);
+				if (FS_StatLocalPath (netpath, out_size, out_mtime))
+					return true;
+			}
+		}
+		if (search->pack)
+		{
+			pack_t *pak = search->pack;
+			if (pak->type == PAK_QUAKE && pak->rb)
+			{
+				void *found = rbfind (lowered, pak->rb);
+				if (found)
+				{
+					packfile_t *entry = *(packfile_t **)found;
+					if (entry && entry->filelen >= 16)
+					{
+						if (out_size)
+							*out_size = (unsigned int)entry->filelen;
+						if (out_mtime)
+							*out_mtime = FS_GetHandleMtime (pak->h.handle, pak->filename);
+						return true;
+					}
+					return false;
+				}
+			}
+		}
+		else if (!fs_noextern || !fs_noextern->intvalue)
+		{
+			Com_sprintf (netpath, sizeof(netpath), "%s/%s", search->filename, path);
+			if (FS_StatLocalPath (netpath, out_size, out_mtime))
+				return true;
+		}
+	}
+
+	return false;
 }

@@ -93,7 +93,7 @@ cvar_t		*sys_fpu_bits = &uninitialized_cvar;
 
 //static HANDLE		qwclsemaphore;
 
-#define	MAX_NUM_ARGVS	128
+#define	MAX_NUM_ARGVS	256
 int			argc;
 char		*argv[MAX_NUM_ARGVS];
 
@@ -1412,9 +1412,8 @@ Sys_GetGameAPI
 Loads the game dll
 =================
 */
-void *Sys_GetGameAPI (void *parms, int baseq2DLL)
+static qboolean Sys_LoadGameDLL (int baseq2DLL)
 {
-	void	*(IMPORT *GetGameAPI) (void *);
 	char	newname[MAX_OSPATH];
 	char	name[MAX_OSPATH];
 	char	*path;
@@ -1463,7 +1462,7 @@ void *Sys_GetGameAPI (void *parms, int baseq2DLL)
 	newExists = fopen (newname, "rb");
 	if (newExists)
 	{
-		Com_Printf ("%s.new found, moving to %s\n", LOG_SERVER, gamename, gamename); // MH: changed from Com_DPrintf
+		Com_Printf ("%s.new found, moving to %s\n", LOG_SERVER, gamename, gamename);
 		fclose (newExists);
 		remove (name);
 		rename (newname, name);
@@ -1472,74 +1471,90 @@ void *Sys_GetGameAPI (void *parms, int baseq2DLL)
 	if (game_library)
 	{
 		Com_DPrintf ("LoadLibrary (%s)\n", name);
+		return true;
 	}
-	else
-	{
 #ifdef _DEBUG
-		// check the current directory for other development purposes
-		Com_sprintf (name, sizeof(name), "%s/%s", cwd, gamename);
-		Com_sprintf (newname, sizeof(newname), "%s/%s.new", cwd, gamename);
+	// check the current directory for other development purposes
+	Com_sprintf (name, sizeof(name), "%s/%s", cwd, gamename);
+	Com_sprintf (newname, sizeof(newname), "%s/%s.new", cwd, gamename);
+	newExists = fopen (newname, "rb");
+	if (newExists)
+	{
+		Com_DPrintf ("%s.new found, moving to %s...\n", gamename, gamename);
+		fclose (newExists);
+		remove (name);
+		rename (newname, name);
+	}
+	game_library = LoadLibrary ( name );
+	if (game_library)
+	{
+		Com_DPrintf ("LoadLibrary (%s)\n", name);
+		return true;
+	}
+#endif
+	if (baseq2DLL)
+	{
+		Com_sprintf (name, sizeof(name), "./" BASEDIRNAME "/%s", gamename);
+		game_library = LoadLibrary (name);
+		return game_library != NULL;
+	}
+	/* Check FS_Gamedir() first so kp_packdirs asset overlays never shadow the selected Gameplay Base DLL. */
+	path = FS_Gamedir ();
+	if (path && path[0])
+	{
+		Com_sprintf (name, sizeof(name), "%s/%s", path, gamename);
+		Com_sprintf (newname, sizeof(newname), "%s/%s.new", path, gamename);
 		newExists = fopen (newname, "rb");
 		if (newExists)
 		{
-			Com_DPrintf ("%s.new found, moving to %s...\n", gamename, gamename);
 			fclose (newExists);
 			remove (name);
-			rename (newname, name);
+			if (rename (newname, name))
+				Com_Printf ("WARNING: %s.new found, failed to replace %s\n", LOG_SERVER|LOG_WARNING, gamename, gamename);
+			else
+				Com_Printf ("%s.new found, renamed to %s\n", LOG_SERVER|LOG_NOTICE, gamename, gamename);
 		}
-		game_library = LoadLibrary ( name );
+		game_library = LoadLibrary (name);
 		if (game_library)
 		{
 			Com_DPrintf ("LoadLibrary (%s)\n", name);
-		}
-		else
-#endif
-		{
-			// now run through the search paths
-			if (baseq2DLL)
-			{
-				Com_sprintf (name, sizeof(name), "./" BASEDIRNAME "/%s", gamename);
-				game_library = LoadLibrary (name);
-			}
-			else
-			{
-				path = NULL;
-				for (;;)
-				{
-					path = FS_NextPath (path);
-					if (!path)
-						return NULL;		// couldn't find one anywhere
-					Com_sprintf (name, sizeof(name), "%s/%s", path, gamename);
-					Com_sprintf (newname, sizeof(newname), "%s/%s.new", path, gamename);
-					newExists = fopen (newname, "rb");
-					if (newExists)
-					{
-						fclose (newExists);
-						remove (name);
-						// MH: check and display rename result
-						if (rename (newname, name))
-							Com_Printf ("WARNING: %s.new found, failed to replace %s\n", LOG_SERVER|LOG_WARNING, gamename, gamename);
-						else
-							Com_Printf ("%s.new found, renamed to %s\n", LOG_SERVER|LOG_NOTICE, gamename, gamename);
-					}
-					game_library = LoadLibrary (name);
-					if (game_library)
-					{
-						Com_DPrintf ("LoadLibrary (%s)\n",name);
-						break;
-					}
-					else
-						Com_DPrintf ("LoadLibrary (%s) = %d\n", name, GetLastError());
-				}
-			}
+			return true;
 		}
 	}
+	path = NULL;
+	for (;;)
+	{
+		path = FS_NextPath (path);
+		if (!path)
+			return false;		// couldn't find one anywhere
+		Com_sprintf (name, sizeof(name), "%s/%s", path, gamename);
+		Com_sprintf (newname, sizeof(newname), "%s/%s.new", path, gamename);
+		newExists = fopen (newname, "rb");
+		if (newExists)
+		{
+			fclose (newExists);
+			remove (name);
+			if (rename (newname, name))
+				Com_Printf ("WARNING: %s.new found, failed to replace %s\n", LOG_SERVER|LOG_WARNING, gamename, gamename);
+			else
+				Com_Printf ("%s.new found, renamed to %s\n", LOG_SERVER|LOG_NOTICE, gamename, gamename);
+		}
+		game_library = LoadLibrary (name);
+		if (game_library)
+		{
+			Com_DPrintf ("LoadLibrary (%s)\n",name);
+			return true;
+		}
+		Com_DPrintf ("LoadLibrary (%s) = %d\n", name, GetLastError());
+	}
+}
 
-	if (!game_library)
+void *Sys_GetGameAPI (void *parms, int baseq2DLL)
+{
+	void	*(IMPORT *GetGameAPI) (void *);
+
+	if (!Sys_LoadGameDLL (baseq2DLL))
 		return NULL;
-
-	//if (!Sys_CheckFPUStatus())
-	//	Com_Printf ("\2WARNING: The FPU control word was changed after loading %s!\n", LOG_GENERAL, name);
 
 	GetGameAPI = (void *(IMPORT *)(void *))GetProcAddress (game_library, "GetGameAPI");
 	if (!GetGameAPI)
@@ -1549,6 +1564,25 @@ void *Sys_GetGameAPI (void *parms, int baseq2DLL)
 	}
 
 	return GetGameAPI (parms);
+}
+
+void *Sys_GetGameAPIEx (void *parms, int baseq2DLL, qboolean *found_ex)
+{
+	void *(IMPORT *GetGameAPIExFn) (void *);
+
+	if (found_ex)
+		*found_ex = false;
+	if (!Sys_LoadGameDLL (baseq2DLL))
+		return NULL;
+	GetGameAPIExFn = (void *(IMPORT *)(void *))GetProcAddress (game_library, "GetGameAPIEx");
+	if (!GetGameAPIExFn)
+	{
+		Sys_UnloadGame ();
+		return NULL;
+	}
+	if (found_ex)
+		*found_ex = true;
+	return GetGameAPIExFn (parms);
 }
 #endif
 

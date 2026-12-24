@@ -524,11 +524,58 @@ Sys_GetGameAPI
 Loads the game dll
 =================
 */
-void *Sys_GetGameAPI (void *parms, int baseq2)
+static qboolean Sys_TryOpenGameSO (const char *curpath, const char *dir, const char *gamename)
 {
-	void	*(*GetGameAPI) (void *);
-	char	newname[MAX_OSPATH]; // MH: added
 	char	name[MAX_OSPATH];
+	char	newname[MAX_OSPATH];
+
+	if (!dir || !dir[0])
+		return false;
+
+	if (dir[0] == '/')
+	{
+		Com_sprintf (name, sizeof(name), "%s/%s", dir, gamename);
+		Com_sprintf (newname, sizeof(newname), "%s/%s.new", dir, gamename);
+	}
+	else
+	{
+		Com_sprintf (name, sizeof(name), "%s/%s/%s", curpath, dir, gamename);
+		Com_sprintf (newname, sizeof(newname), "%s/%s/%s.new", curpath, dir, gamename);
+	}
+
+	// MH: check if a new file exists and replace existing if so
+	if (Sys_FileLength(newname) != -1)
+	{
+		remove (name);
+		if (rename (newname, name))
+			Com_Printf ("WARNING: %s.new found, failed to replace %s\n", LOG_SERVER|LOG_WARNING, gamename, gamename);
+		else
+			Com_Printf ("%s.new found, renamed to %s\n", LOG_SERVER|LOG_NOTICE, gamename, gamename);
+	}
+	game_library = dlopen (name, RTLD_NOW);
+	if (game_library)
+	{
+		Com_DPrintf ("LoadLibrary (%s)\n", name);
+		return true;
+	}
+	// MH: don't display error or try lazy loading if file doesn't exist
+	if (Sys_FileLength(name) != -1)
+	{
+		Com_Printf ("dlopen(): %s\n", LOG_SERVER, dlerror());
+		Com_Printf ("Attempting to load with lazy symbols...", LOG_SERVER);
+		game_library = dlopen (name, RTLD_LAZY);
+		if (game_library)
+		{
+			Com_Printf ("ok\n", LOG_SERVER);
+			return true;
+		}
+		Com_Printf ("dlopen(): %s\n", LOG_SERVER, dlerror());
+	}
+	return false;
+}
+
+static qboolean Sys_LoadGameSO (int baseq2)
+{
 	char	curpath[MAX_OSPATH];
 	char	*path;
 #ifdef __i386__
@@ -544,68 +591,40 @@ void *Sys_GetGameAPI (void *parms, int baseq2)
 	if (game_library)
 		Com_Error (ERR_FATAL, "Sys_GetGameAPI without Sys_UnloadingGame");
 
-	getcwd(curpath, sizeof(curpath)-1);
+	if (!getcwd(curpath, sizeof(curpath)-1))
+	{
+		curpath[0] = '.';
+		curpath[1] = 0;
+	}
 	curpath[sizeof(curpath)-1] = 0;
 
 	Com_Printf("------- Loading %s -------\n", LOG_SERVER|LOG_NOTICE, gamename);
 
 	if (baseq2)
-	{
-		Com_sprintf (name, sizeof(name), "%s/%s/%s", curpath, BASEDIRNAME, gamename);
-		game_library = dlopen (name, RTLD_NOW );
+		return Sys_TryOpenGameSO (curpath, BASEDIRNAME, gamename);
 
-		if (game_library == NULL) {
-			Com_Printf ("dlopen(): %s\n", LOG_SERVER, dlerror());
-			Com_Printf ("Attempting to load with lazy symbols...", LOG_SERVER);
-			game_library = dlopen(name, RTLD_LAZY);
-		}
-	}
-	else
-	{
-		// now run through the search paths
-		path = NULL;
-		for (;;)
-		{
-			path = FS_NextPath (path);
-			if (!path)
-				return NULL;		// couldn't find one anywhere
-			Com_sprintf (name, sizeof(name), "%s/%s/%s", curpath, path, gamename);
-			// MH: check if a new file exists and replace existing if so
-			Com_sprintf (newname, sizeof(newname), "%s/%s/%s.new", curpath, path, gamename);
-			if (Sys_FileLength(newname) != -1)
-			{
-				remove (name);
-				if (rename (newname, name))
-					Com_Printf ("WARNING: %s.new found, failed to replace %s\n", LOG_SERVER|LOG_WARNING, gamename, gamename);
-				else
-					Com_Printf ("%s.new found, renamed to %s\n", LOG_SERVER|LOG_NOTICE, gamename, gamename);
-			}
-			game_library = dlopen (name, RTLD_NOW );
-			if (game_library)
-			{
-				Com_DPrintf ("LoadLibrary (%s)\n",name);
-				break;
-			}
-			// MH: don't display error or try lazy loading if file doesn't exist
-			else if (Sys_FileLength(name) != -1)
-			{
-				Com_Printf ("dlopen(): %s\n", LOG_SERVER, dlerror());
-				Com_Printf ("Attempting to load with lazy symbols...", LOG_SERVER);
-				game_library = dlopen(name, RTLD_LAZY);
-				if (game_library)
-				{
-					Com_Printf ("ok\n", LOG_SERVER);
-					break;
-				}
-				else
-				{
-					Com_Printf ("dlopen(): %s\n", LOG_SERVER, dlerror());
-				}
-			}
-		}
-	}
+	/* Check FS_Gamedir() first so kp_packdirs asset overlays never shadow the selected Gameplay Base .so. */
+	path = FS_Gamedir ();
+	if (path && path[0] && Sys_TryOpenGameSO (curpath, path, gamename))
+		return true;
 
-	if (!game_library)
+	// now run through the search paths
+	path = NULL;
+	for (;;)
+	{
+		path = FS_NextPath (path);
+		if (!path)
+			return false;		// couldn't find one anywhere
+		if (Sys_TryOpenGameSO (curpath, path, gamename))
+			return true;
+	}
+}
+
+void *Sys_GetGameAPI (void *parms, int baseq2)
+{
+	void	*(*GetGameAPI) (void *);
+
+	if (!Sys_LoadGameSO (baseq2))
 		return NULL;
 
 	GetGameAPI = (void *(*)(void *))dlsym (game_library, "GetGameAPI");
@@ -617,6 +636,26 @@ void *Sys_GetGameAPI (void *parms, int baseq2)
 	}
 
 	return GetGameAPI (parms);
+}
+
+void *Sys_GetGameAPIEx (void *parms, int baseq2, qboolean *found_ex)
+{
+	void	*(*GetGameAPIExFn) (void *);
+
+	if (found_ex)
+		*found_ex = false;
+	if (!Sys_LoadGameSO (baseq2))
+		return NULL;
+
+	GetGameAPIExFn = (void *(*)(void *))dlsym (game_library, "GetGameAPIEx");
+	if (!GetGameAPIExFn)
+	{
+		Sys_UnloadGame ();
+		return NULL;
+	}
+	if (found_ex)
+		*found_ex = true;
+	return GetGameAPIExFn (parms);
 }
 
 /*****************************************************************************/

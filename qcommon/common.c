@@ -2798,6 +2798,8 @@ void Qcommon_Init (int argc, char **argv)
 	Cbuf_AddEarlyCommands (true);
 	Cbuf_Execute ();
 
+	FS_AddPackDirs ();
+
 	kp_extlimits_world = Cvar_Get ("kp_extlimits_world", "0", CVAR_NOSET);
 	kp_extlimits_game = Cvar_Get ("kp_extlimits_game", "0", CVAR_NOSET);
 
