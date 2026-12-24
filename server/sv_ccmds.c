@@ -1292,15 +1292,33 @@ static void SV_AddUserinfoBan_f (void)
 
 static void SV_ListHoles_f (void)
 {
-	blackhole_t *hole = &blackholes;
+	blackhole_t *prev = &blackholes;
+	blackhole_t *hole;
 
 	Com_Printf ("Current blackholes:\n", LOG_GENERAL);
 
-	while (hole->next)
+	while ((hole = prev->next) != NULL)
 	{
-		hole = hole->next;
-		Com_Printf(hole->method == BLACKHOLE_SILENT && hole->reason[0] ? "%s (%s)\n" : "%s\n", LOG_GENERAL,
-			IPMaskToString(hole->ip, hole->mask), hole->reason);
+		if (hole->is_auto && hole->expire_time && (int)(curtime - hole->expire_time) >= 0)
+		{
+			prev->next = hole->next;
+			Z_Free (hole);
+			continue;
+		}
+		if (hole->is_auto && hole->expire_time)
+		{
+			uint32 rem = (hole->expire_time - curtime + 999u) / 1000u;
+			if (hole->method == BLACKHOLE_SILENT && hole->reason[0])
+				Com_Printf ("%s (%s) [auto, %us left]\n", LOG_GENERAL, IPMaskToString (hole->ip, hole->mask), hole->reason, rem);
+			else
+				Com_Printf ("%s [auto, %us left]\n", LOG_GENERAL, IPMaskToString (hole->ip, hole->mask), rem);
+		}
+		else
+		{
+			Com_Printf (hole->method == BLACKHOLE_SILENT && hole->reason[0] ? "%s (%s)\n" : "%s\n", LOG_GENERAL,
+				IPMaskToString (hole->ip, hole->mask), hole->reason);
+		}
+		prev = hole;
 	}
 }
 
@@ -2857,6 +2875,7 @@ void SV_WriteClientDemoServerData (client_t *cl)
 
 	// baselines
 	memset (&nullstate, 0, sizeof(nullstate));
+	if (cl->lastlines)
 	for (i=0; i<MAX_EDICTS ; i++)
 	{
 		ent = &cl->lastlines[i];

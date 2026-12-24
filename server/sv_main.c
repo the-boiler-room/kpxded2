@@ -217,6 +217,92 @@ cvar_t	*sv_show_connections;
 
 /* security cvars */
 cvar_t	*sv_ghost_name_timeout;
+cvar_t	*sv_connect_timeout;
+cvar_t	*sv_handshake_timeout;
+cvar_t	*sv_spawn_timeout;
+cvar_t	*sv_download_stall_timeout;
+cvar_t	*sv_max_pending_per_ip;
+cvar_t	*sv_oob_max_kbps;
+cvar_t	*sv_max_connects_per_frame;
+cvar_t	*sv_blackhole_ttl;
+cvar_t	*sv_rcon_whitelist;
+
+/* Cached status payload for OOB status storms (250ms TTL, invalidated on state transitions) */
+static char		sv_status_cache[MAX_MSGLEN - 16];
+static uint32	sv_status_cache_ms;
+static int		sv_status_cache_spawncount;
+static qboolean	sv_status_cache_valid;
+
+void SV_InvalidateStatusCache (void)
+{
+	sv_status_cache_valid = false;
+}
+
+void SV_EnsureClientBuffers (client_t *cl)
+{
+	if (!cl->messageListData)
+	{
+		cl->messageListData = Z_TagMalloc (sizeof(messagelist_t) * MAX_MESSAGES_PER_LIST, TAGMALLOC_CL_MESSAGES);
+		memset (cl->messageListData, 0, sizeof(messagelist_t) * MAX_MESSAGES_PER_LIST);
+		cl->msgListEnd = cl->msgListStart = cl->messageListData;
+		cl->msgListStart->data = NULL;
+	}
+
+	if (!cl->entities)
+	{
+#if KINGPIN
+		if (cl->has_varfps)
+			cl->num_entities = UPDATE_BACKUP * 128; // should match client's MAX_PARSE_ENTITIES value
+		else
+#endif
+			cl->num_entities = UPDATE_BACKUP * 64; // should match client's MAX_PARSE_ENTITIES value
+		cl->entities = Z_TagMalloc (sizeof(entity_state_t) * (cl->num_entities + MAX_EDICTS), TAGMALLOC_CL_ENTS);
+		cl->lastlines = cl->entities + cl->num_entities;
+	}
+
+	if (!cl->entity_state)
+	{
+		cl->entity_state = Z_TagMalloc (sizeof(*cl->entity_state) * MAX_EDICTS, TAGMALLOC_CL_ENTS);
+		memset (cl->entity_state, 0, sizeof(*cl->entity_state) * MAX_EDICTS);
+	}
+}
+
+void SV_NotifyClientVerified (client_t *cl)
+{
+	int i;
+	client_t *other;
+
+	cl->verified = true;
+
+	if (!cl->show_connect_pending)
+		return;
+	cl->show_connect_pending = false;
+
+	if (sv_show_connections->intvalue && cl->name[0])
+	{
+		char buf[64];
+
+		if (cl->connect_country[0])
+			Com_sprintf (buf, sizeof(buf), "%s connected from %s\n", cl->name, cl->connect_country);
+		else
+			Com_sprintf (buf, sizeof(buf), "%s connected\n", cl->name);
+
+		for (i = 0, other = svs.clients; i < maxclients->intvalue; i++, other++)
+		{
+			if (PRINT_HIGH < other->messagelevel || other->state != cs_spawned)
+				continue;
+
+			MSG_BeginWriting (svc_print);
+			MSG_WriteByte (PRINT_CHAT);
+#if KINGPIN
+			if (cl->name[0] == ':' || cl->name[0] == '>')
+				MSG_WriteByte (' '); // add a space so that it isn't confused for normal chat or yellow text
+#endif
+			MSG_WriteString (buf);
+			SV_AddMessage (other, true);
+		}
+	}
+}
 
 // MH: disable fov zooming
 cvar_t	*sv_no_zoom;
@@ -379,6 +465,7 @@ void SV_DropClient (client_t *drop, qboolean notify)
 
 	drop->state = cs_zombie;
 	drop->name[0] = 0;
+	SV_InvalidateStatusCache ();
 }
 
 void SV_KickClient (client_t *cl, const char /*@null@*/*reason, const char /*@null@*/*cprintf)
@@ -421,6 +508,12 @@ void SV_CleanClient (client_t *drop)
 		drop->lastlines = drop->entities = NULL;
 	}
 
+	if (drop->entity_state)
+	{
+		Z_Free(drop->entity_state);
+		drop->entity_state = NULL;
+	}
+
 	// MH: client demo
 	if (drop->demofile)
 	{
@@ -431,6 +524,7 @@ void SV_CleanClient (client_t *drop)
 	}
 
 	drop->state = cs_free; // MH: slot is now free
+	SV_InvalidateStatusCache ();
 
 #ifdef _WIN32
 	// MH: handle auto priority
@@ -677,20 +771,36 @@ SVC_Status
 Responds with all the info that qplug or qspy can see
 ================
 */
-static void SVC_Status (void)
+static const char *SV_StatusStringCached (void)
+{
+	if (!sv_status_cache_valid || sv_status_cache_spawncount != svs.spawncount || (curtime - sv_status_cache_ms) >= 250u)
+	{
+		Q_strncpy (sv_status_cache, SV_StatusString (), sizeof(sv_status_cache) - 1);
+		sv_status_cache[sizeof(sv_status_cache) - 1] = 0;
+		sv_status_cache_ms = curtime;
+		sv_status_cache_spawncount = svs.spawncount;
+		sv_status_cache_valid = true;
+	}
+	return sv_status_cache;
+}
+
+static void SVC_Status (qboolean oob_checked)
 {
 	if (sv_hidestatus->intvalue)
 		return;
 
-	RateSample (&svs.ratelimit_status);
-
-	if (RateLimited (&svs.ratelimit_status, sv_ratelimit_status->intvalue))
+	if (!oob_checked)
 	{
-		Com_DPrintf ("SVC_Status: Dropped status request from %s\n", NET_AdrToString (&net_from));
-		return;
+		qboolean is_exempt = (NET_IsLocalHost (&net_from) || FromMaster () >= 0 || SV_Sec_IsWhiteholed (&net_from));
+		qboolean has_spawned = SV_Sec_HasSpawnedOnIP (&net_from, NULL);
+		if (!SV_Sec_AllowOOB (&net_from, SV_OOB_STATUS, 1200, is_exempt, has_spawned))
+		{
+			Com_DPrintf ("SVC_Status: Dropped status request from %s\n", NET_AdrToString (&net_from));
+			return;
+		}
 	}
 
-	Netchan_OutOfBandPrint (NS_SERVER, &net_from, "print\n%s", SV_StatusString());
+	Netchan_OutOfBandPrint (NS_SERVER, &net_from, "print\n%s", SV_StatusStringCached ());
 }
 
 /*
@@ -715,7 +825,7 @@ Responds with short info for broadcast scans
 The second parameter should be the current protocol version number.
 ================
 */
-static void SVC_Info (void)
+static void SVC_Info (qboolean oob_checked)
 {
 	char	string[80]; // MH: client supports 80
 	int		i, count;
@@ -723,6 +833,17 @@ static void SVC_Info (void)
 
 	if (maxclients->intvalue == 1)
 		return;		// ignore in single player
+
+	if (sv_hidestatus->intvalue)
+		return;
+
+	if (!oob_checked)
+	{
+		qboolean is_exempt = (NET_IsLocalHost (&net_from) || FromMaster () >= 0 || SV_Sec_IsWhiteholed (&net_from));
+		qboolean has_spawned = SV_Sec_HasSpawnedOnIP (&net_from, NULL);
+		if (!SV_Sec_AllowOOB (&net_from, SV_OOB_INFO, 96, is_exempt, has_spawned))
+			return;
+	}
 
 	version = atoi (Cmd_Argv(1));
 
@@ -758,8 +879,16 @@ SVC_Ping
 Just responds with an acknowledgement
 ================
 */
-static void SVC_Ping (void)
+static void SVC_Ping (qboolean oob_checked)
 {
+	if (!oob_checked)
+	{
+		qboolean is_exempt = (NET_IsLocalHost (&net_from) || FromMaster () >= 0 || SV_Sec_IsWhiteholed (&net_from));
+		qboolean has_spawned = SV_Sec_HasSpawnedOnIP (&net_from, NULL);
+		if (!SV_Sec_AllowOOB (&net_from, SV_OOB_INFO, 16, is_exempt, has_spawned))
+			return;
+	}
+
 	Netchan_OutOfBandPrint (NS_SERVER, &net_from, "ack");
 }
 
@@ -768,72 +897,29 @@ static void SVC_Ping (void)
 =================
 SVC_GetChallenge
 
-Returns a challenge number that can be used
-in a subsequent client_connect command.
-We do this to prevent denial of service attacks that
-flood the server with invalid connection IPs.  With a
-challenge, they must give a valid IP address.
+Returns a stateless rotating SipHash-2-4 challenge cookie bound to the client's
+address. Allocates 0 bytes and cannot be evicted by getchallenge floods.
 =================
 */
-static qboolean SV_ChallengeIsInUse (uint32 challenge)
+static void SVC_GetChallenge (qboolean oob_checked)
 {
-	client_t	*cl;
+	uint32 challenge;
 
-	if (!challenge)
-		return true;
-
-	for (cl = svs.clients; cl < svs.clients + maxclients->intvalue; cl++)
+	if (!oob_checked)
 	{
-		if (cl->state == cs_free)
-			continue;
-
-		if (cl->challenge == challenge)
-			return true;
-	}
-	return false;
-}
-
-static void SVC_GetChallenge (void)
-{
-	int		i;
-	int		oldest = 0;
-	uint32	oldestTime = 0, diff;
-
-	// see if we already have a challenge for this ip
-	// MH: require port match and allow multiple challenges from same IP (but favour overwriting them to prevent DoS)
-	for (i = 0 ; i < MAX_CHALLENGES ; i++)
-	{
-		if (NET_CompareAdr(&net_from, &svs.challenges[i].adr))
-		{
-			oldest = i;
-			break;
-		}
-		diff = curtime - svs.challenges[i].time;
-		if (NET_CompareBaseAdr(&net_from, &svs.challenges[i].adr))
-			diff += 3000;
-		if (diff > oldestTime)
-		{
-			oldestTime = diff;
-			oldest = i;
-		}
+		qboolean is_exempt = (NET_IsLocalHost (&net_from) || FromMaster () >= 0 || SV_Sec_IsWhiteholed (&net_from));
+		qboolean has_spawned = SV_Sec_HasSpawnedOnIP (&net_from, NULL);
+		if (!SV_Sec_AllowOOB (&net_from, SV_OOB_CHALLENGE, 32, is_exempt, has_spawned))
+			return;
 	}
 
-	{
-		// overwrite the oldest
-		do
-		{
-			svs.challenges[oldest].challenge = randomMT()&0x7FFFFFFF;
-		} while (SV_ChallengeIsInUse (svs.challenges[oldest].challenge));
-		svs.challenges[oldest].adr = net_from;
-		svs.challenges[oldest].time = curtime;
-		i = oldest;
-	}
+	challenge = SV_Sec_MakeChallenge (&net_from);
 
 	// send it back
 #if KINGPIN
-	Netchan_OutOfBandPrint (NS_SERVER, &net_from, "challenge %d", svs.challenges[i].challenge);
+	Netchan_OutOfBandPrint (NS_SERVER, &net_from, "challenge %u", challenge);
 #else
-	Netchan_OutOfBandPrint (NS_SERVER, &net_from, "challenge %d p=34,35", svs.challenges[i].challenge);
+	Netchan_OutOfBandPrint (NS_SERVER, &net_from, "challenge %u p=34,35", challenge);
 #endif
 }
 
@@ -1304,28 +1390,13 @@ static void SVC_DirectConnect (void)
 
 	challenge = atoi(Cmd_Argv(3));
 
-	// see if the challenge is valid
+	// Verify stateless rotating SipHash-2-4 challenge cookie (60-120s validity window)
 	if (!NET_IsLocalHost (adr))
 	{
-		for (i=0 ; i<MAX_CHALLENGES ; i++)
+		if (challenge <= 0 || !SV_Sec_VerifyChallenge (adr, (uint32)challenge))
 		{
-			if (svs.challenges[i].challenge && NET_CompareAdr(adr, &svs.challenges[i].adr)) // MH: require port match
-			{
-				//r1: reset challenge
-				if (challenge == svs.challenges[i].challenge)
-				{
-					svs.challenges[i].challenge = 0;
-					break;
-				}
-				Com_DPrintf ("    bad challenge %i\n", challenge);
-				Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nBad challenge.\n");
-				return;
-			}
-		}
-		if (i == MAX_CHALLENGES)
-		{
-			Com_DPrintf ("    no challenge\n");
-			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nNo challenge for address.\n");
+			Com_DPrintf ("    bad challenge %i\n", challenge);
+			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nBad challenge.\n");
 			return;
 		}
 	}
@@ -1369,7 +1440,7 @@ static void SVC_DirectConnect (void)
 		return;
 	}
 
-	//r1ch: ban anyone trying to use the end-of-message-in-string exploit
+	//r1ch: reject userinfo containing 0xFF without auto-blackholing shared NAT IPs
 	if (strchr(userinfo, '\xFF'))
 	{
 		char		*ptr;
@@ -1380,7 +1451,6 @@ static void SVC_DirectConnect (void)
 			ptr = userinfo;
 		p = MakePrintable (ptr, 0);
 		Com_Printf ("EXPLOIT: Client %s supplied userinfo string containing 0xFF: %s\n", LOG_EXPLOIT|LOG_SERVER, NET_AdrToString(adr), p);
-		Blackhole (adr, true, sv_blackhole_mask->intvalue, BLACKHOLE_SILENT, "0xFF in userinfo (%.32s)", p);
 		Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nConnection refused.\n");
 		return;
 	}
@@ -1631,6 +1701,46 @@ static void SVC_DirectConnect (void)
 		goto gotnewcl;
 	}
 
+	// Enforce per-IP total and unverified pending limits BEFORE allocating or evicting a slot.
+	{
+		int pending = 0;
+		int max_pending = SV_Sec_EffectiveMaxPendingPerIP ();
+
+		previousclients = 0;
+		for (i = 0, cl = svs.clients; i < maxclients->intvalue; i++, cl++)
+		{
+			if (cl->state == cs_free)
+				continue;
+			if (NET_CompareBaseAdr (adr, &cl->netchan.remote_address))
+			{
+				if (cl->state == cs_zombie)
+					previousclients++;
+				else
+				{
+					previousclients += 2;
+					if ((cl->state == cs_connected && !cl->verified) ||
+						(cl->state == cs_spawning && !cl->verified && !cl->download))
+						pending++;
+				}
+			}
+		}
+
+		if (sv_iplimit->intvalue > 0 && previousclients >= sv_iplimit->intvalue * 2)
+		{
+			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nToo many connections from your host.\n");
+			Com_DPrintf ("    too many connections\n");
+			return;
+		}
+
+		if (max_pending > 0 && pending >= max_pending &&
+			!NET_IsLocalHost (adr) && !SV_Sec_IsWhiteholed (adr))
+		{
+			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nToo many pending connections from your host.\n");
+			Com_DPrintf ("    too many pending connections (%d/%d)\n", pending, max_pending);
+			return;
+		}
+	}
+
 	// find a client slot
 	newcl = NULL;
 	for (i=0,cl=svs.clients ; i<(maxclients->intvalue - reserved); i++,cl++)
@@ -1639,6 +1749,63 @@ static void SVC_DirectConnect (void)
 		{
 			newcl = cl;
 			break;
+		}
+	}
+
+	// Priority eviction ONLY when server is full:
+	// 1) oldest cs_zombie
+	// 2) oldest unverified cs_connected (>= 3s)
+	// 3) oldest unverified cs_spawning (>= 5s, no download, no versionString)
+	// NEVER touches cs_spawned, verified, or downloading clients.
+	if (!newcl)
+	{
+		client_t	*victim = NULL;
+		int			best_tier = 99;
+		uint32		best_age = 0;
+		int			limit = maxclients->intvalue - reserved;
+
+		for (i = 0, cl = svs.clients; i < limit; i++, cl++)
+		{
+			int		tier = 99;
+			uint32	age = 0;
+
+			if (cl->state == cs_zombie)
+			{
+				tier = 1;
+				age = (uint32)(svs.realtime - cl->lastmessage);
+			}
+			else if (cl->state == cs_connected && !cl->verified && !cl->nodata &&
+				!NET_IsLocalHost (&cl->netchan.remote_address) &&
+				(curtime - cl->state_time) >= 3000u)
+			{
+				tier = 2;
+				age = curtime - cl->state_time;
+			}
+			else if (cl->state == cs_spawning && !cl->verified && !cl->download &&
+				!cl->versionString && !cl->nodata &&
+				!NET_IsLocalHost (&cl->netchan.remote_address) &&
+				(curtime - cl->state_time) >= 5000u)
+			{
+				tier = 3;
+				age = curtime - cl->state_time;
+			}
+
+			if (tier < best_tier || (tier == best_tier && age > best_age))
+			{
+				best_tier = tier;
+				best_age = age;
+				victim = cl;
+			}
+		}
+
+		if (victim)
+		{
+			Com_DPrintf ("    evicting tier-%d unverified/zombie slot %d for %s\n",
+				best_tier, (int)(victim - svs.clients), NET_AdrToString (adr));
+			if (victim->state > cs_zombie)
+				SV_DropClient (victim, false);
+			SV_CleanClient (victim);
+			newcl = victim;
 		}
 	}
 
@@ -1686,30 +1853,31 @@ static void SVC_DirectConnect (void)
 		return;
 	}
 
-gotnewcl:	
+gotnewcl:
 
-	// MH: moved here to allow "ghost" checks first
-	//r1: limit connections from a single IP
-	previousclients = 0;
-	for (i=0,cl=svs.clients ; i<maxclients->intvalue ; i++,cl++)
+	// Re-check sv_iplimit for slot-reuse paths (same-addr / ghost-name reconnect)
+	if (sv_iplimit->intvalue > 0)
 	{
-		if (cl->state == cs_free)
-			continue;
-		if (NET_CompareBaseAdr (adr, &cl->netchan.remote_address))
+		previousclients = 0;
+		for (i = 0, cl = svs.clients; i < maxclients->intvalue; i++, cl++)
 		{
-			//r1: zombies are less dangerous
-			if (cl->state == cs_zombie)
-				previousclients++;
-			else
-				previousclients += 2;
+			if (cl->state == cs_free)
+				continue;
+			if (NET_CompareBaseAdr (adr, &cl->netchan.remote_address))
+			{
+				if (cl->state == cs_zombie)
+					previousclients++;
+				else
+					previousclients += 2;
+			}
 		}
-	}
 
-	if (previousclients >= sv_iplimit->intvalue * 2)
-	{
-		Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nToo many connections from your host.\n");
-		Com_DPrintf ("    too many connections\n");
-		return;
+		if (previousclients >= sv_iplimit->intvalue * 2)
+		{
+			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nToo many connections from your host.\n");
+			Com_DPrintf ("    too many connections\n");
+			return;
+		}
 	}
 
 	// build a new connection
@@ -1718,7 +1886,7 @@ gotnewcl:
 	
 	sv_client = newcl;
 
-	if (newcl->messageListData || newcl->versionString || newcl->downloadFileName || newcl->download || newcl->lastlines)
+	if (newcl->messageListData || newcl->versionString || newcl->downloadFileName || newcl->download || newcl->lastlines || newcl->entity_state)
 	{
 		Com_Printf ("WARNING: Client %d never got cleaned up, possible memory leak.\n", LOG_SERVER|LOG_WARNING, (int)(newcl - svs.clients));
 		SV_CleanClient (newcl);
@@ -1829,32 +1997,14 @@ gotnewcl:
 				Sys_DebugBreak ();
 		}
 
-		// MH: notify other players of the new connection
+		// Defer sv_show_connections broadcast until handshake verification completes
+		// so half-open fillserver zombies cannot spam "<FakeBot> connected" in chat.
 		if (sv_show_connections->intvalue)
 		{
-			char	buf[64];
-			char	*name = Info_ValueForKey(userinfo, "name");
-			char	*country = mmdb.filename ? Info_ValueForKey(userinfo, "country") : "";
-
-			if (country[0])
-				Com_sprintf(buf, sizeof(buf), "%s connected from %s\n", name, country);
-			else
-				Com_sprintf(buf, sizeof(buf), "%s connected\n", name);
-
-			for (i=0,cl=svs.clients ; i<maxclients->intvalue ; i++,cl++)
-			{
-				if (PRINT_HIGH < cl->messagelevel || cl->state != cs_spawned)
-					continue;
-
-				MSG_BeginWriting (svc_print);
-				MSG_WriteByte (PRINT_CHAT);
-#if KINGPIN
-				if (name[0] == ':' || name[0] == '>')
-					MSG_WriteByte(' '); // add a space so that it isn't confused for normal chat or yellow text
-#endif
-				MSG_WriteString (buf);
-				SV_AddMessage (cl, true);
-			}
+			const char *country = mmdb.filename ? Info_ValueForKey(userinfo, "country") : "";
+			newcl->show_connect_pending = true;
+			Q_strncpy (newcl->connect_country, country, sizeof(newcl->connect_country) - 1);
+			newcl->connect_country[sizeof(newcl->connect_country) - 1] = 0;
 		}
 	}
 
@@ -1900,42 +2050,32 @@ gotnewcl:
 
 	newcl->protocol = protocol;
 	newcl->state = cs_connected;
+	newcl->tracked_state = cs_connected;
+	newcl->tracked_spawncount = svs.spawncount;
+	newcl->state_time = curtime;
+	newcl->client_connect_resent = false;
 
-	newcl->messageListData = Z_TagMalloc (sizeof(messagelist_t) * MAX_MESSAGES_PER_LIST, TAGMALLOC_CL_MESSAGES);
-	memset (newcl->messageListData, 0, sizeof(messagelist_t) * MAX_MESSAGES_PER_LIST);
+	// Defer messageListData, entities/lastlines, and entity_state heap allocations until SV_New_f
+	// so half-open cs_connected zombie slots allocate 0 heap bytes.
+	newcl->messageListData = newcl->msgListEnd = newcl->msgListStart = NULL;
+	newcl->entities = newcl->lastlines = NULL;
+	newcl->entity_state = NULL;
 
-	newcl->msgListEnd = newcl->msgListStart = newcl->messageListData;
-	newcl->msgListStart->data = NULL;
+	if (NET_IsLocalHost (adr))
+	{
+		newcl->nonce_verified = true;
+		SV_NotifyClientVerified (newcl);
+	}
 
-	// MH: allocate per-client entity states including baselines
-#if KINGPIN
-	if (newcl->has_varfps)
-		newcl->num_entities = UPDATE_BACKUP * 128; // should match client's MAX_PARSE_ENTITIES value
-	else
-#endif
-		newcl->num_entities = UPDATE_BACKUP * 64; // should match client's MAX_PARSE_ENTITIES value
-	newcl->entities = Z_TagMalloc(sizeof(entity_state_t) * (newcl->num_entities + MAX_EDICTS), TAGMALLOC_CL_ENTS);
-	newcl->lastlines = newcl->entities + newcl->num_entities;
-
-	//r1: per client baselines are now used
-	//SV_CreateBaseline (newcl);
-	
-	//r1: concept of datagram buffer no longer exists
-	//SZ_Init (&newcl->datagram, newcl->datagram_buf, sizeof(newcl->datagram_buf) );
-	//newcl->datagram.allowoverflow = true;
-
-	//r1ch: give them 5 secs to respond to the client_connect. since client_connect isn't
-	//sent via netchan (its connectionless therefore unreliable), a dropped client_connect
-	//will force a client to wait for the entire timeout->value before being allowed to try
-	//and reconnect.
-	//newcl->lastmessage = svs.realtime;	// don't timeout
-
+	//r1ch: give them 5 secs to respond to the client_connect (wall-clock deadline also enforced in SV_CheckTimeouts)
 	newcl->lastmessage = svs.realtime - ((timeout->intvalue - 5) * 1000);
 
 	// MH: set default packetdup
 	newcl->netchan.packetdup = sv_packetdup->intvalue;
 	if (newcl->netchan.packetdup > sv_max_packetdup->intvalue)
 		newcl->netchan.packetdup = sv_max_packetdup->intvalue;
+
+	SV_InvalidateStatusCache ();
 
 	// MH: disable idle mode
 	if (g_idle->intvalue)
@@ -1963,41 +2103,133 @@ uint32 CalcMask (int32 bits)
 	return bits ? 0xFFFFFFFF << (32 - bits) : 0; // MH: can't shift 32 bits
 }
 
+#define MAX_AUTO_BLACKHOLES 512
+
+static void SV_ExpireAutoBlackholes (void)
+{
+	blackhole_t *prev = &blackholes;
+	blackhole_t *bh;
+
+	while ((bh = prev->next) != NULL)
+	{
+		if (bh->is_auto && bh->expire_time && (int)(curtime - bh->expire_time) >= 0)
+		{
+			prev->next = bh->next;
+			Z_Free (bh);
+			continue;
+		}
+		prev = bh;
+	}
+}
+
 void Blackhole (netadr_t *from, qboolean isAutomatic, int mask, int method, const char *fmt, ...)
 {
-	blackhole_t *temp;
+	blackhole_t	*prev, *bh, *temp;
+	blackhole_t	*lru_prev = NULL;
+	uint32		lru_age = 0;
+	uint32		net_ip, net_mask;
+	int			auto_count = 0;
+	int			ttl_sec;
 	va_list		argptr;
 
-	if (isAutomatic && !sv_blackholes->intvalue)
-		return;
+	if (isAutomatic)
+	{
+		if (!sv_blackholes->intvalue)
+			return;
+		if (NET_IsLocalHost (from) || SV_Sec_IsWhiteholed (from))
+			return;
+		/* NAT-safe guard: NEVER auto-blackhole an IP that has another cs_spawned player */
+		if (SV_Sec_HasSpawnedOnIP (from, from))
+		{
+			Com_Printf ("Skipped auto-blackhole for %s (another spawned player shares this IP).\n",
+				LOG_SERVER|LOG_WARNING, NET_AdrToString (from));
+			return;
+		}
+	}
+
+	net_mask = NET_htonl (CalcMask (mask));
+	memcpy (&net_ip, from->ip, 4);
+	net_ip &= net_mask;
+
+	ttl_sec = (isAutomatic && sv_blackhole_ttl) ? sv_blackhole_ttl->intvalue : 0;
+
+	/* Expire stale entries, deduplicate existing matching entry, and track LRU auto entry */
+	prev = &blackholes;
+	while ((bh = prev->next) != NULL)
+	{
+		if (bh->is_auto && bh->expire_time && (int)(curtime - bh->expire_time) >= 0)
+		{
+			prev->next = bh->next;
+			Z_Free (bh);
+			continue;
+		}
+
+		if (bh->ip == net_ip && bh->mask == net_mask)
+		{
+			if (!isAutomatic)
+			{
+				/* Manual addhole overrides/upgrades auto entry to permanent */
+				bh->is_auto = false;
+				bh->expire_time = 0;
+				bh->method = method;
+				va_start (argptr, fmt);
+				vsnprintf (bh->reason, sizeof(bh->reason) - 1, fmt, argptr);
+				va_end (argptr);
+				bh->reason[sizeof(bh->reason) - 1] = 0;
+			}
+			else if (bh->is_auto)
+			{
+				bh->last_hit = curtime;
+				bh->expire_time = ttl_sec > 0 ? (curtime + (uint32)ttl_sec * 1000u) : 0;
+			}
+			return;
+		}
+
+		if (bh->is_auto)
+		{
+			uint32 age = curtime - bh->last_hit;
+			auto_count++;
+			if (!lru_prev || age >= lru_age)
+			{
+				lru_age = age;
+				lru_prev = prev;
+			}
+		}
+
+		prev = bh;
+	}
+
+	if (isAutomatic && auto_count >= MAX_AUTO_BLACKHOLES && lru_prev && lru_prev->next)
+	{
+		blackhole_t *evict = lru_prev->next;
+		lru_prev->next = evict->next;
+		Z_Free (evict);
+	}
 
 	temp = &blackholes;
-
 	while (temp->next)
 		temp = temp->next;
 
-	temp->next = Z_TagMalloc(sizeof(blackhole_t), TAGMALLOC_BLACKHOLE);
+	temp->next = Z_TagMalloc (sizeof(blackhole_t), TAGMALLOC_BLACKHOLE);
 	temp = temp->next;
+	memset (temp, 0, sizeof(*temp));
 
-	temp->next = NULL;
-
-	temp->ip = *(uint32 *)from->ip;
-	temp->mask = NET_htonl (CalcMask(mask));
-	temp->ip &= temp->mask; // MH: apply mask
+	temp->ip = net_ip;
+	temp->mask = net_mask;
 	temp->method = method;
-
 	temp->ratelimit.period = 1000;
+	temp->is_auto = isAutomatic;
+	temp->last_hit = curtime;
+	temp->expire_time = ttl_sec > 0 ? (curtime + (uint32)ttl_sec * 1000u) : 0;
 
-	va_start (argptr,fmt);
-	vsnprintf (temp->reason, sizeof(temp->reason)-1, fmt, argptr);
+	va_start (argptr, fmt);
+	vsnprintf (temp->reason, sizeof(temp->reason) - 1, fmt, argptr);
 	va_end (argptr);
-
-	//terminate
-	temp->reason[sizeof(temp->reason)-1] = 0;
+	temp->reason[sizeof(temp->reason) - 1] = 0;
 
 	if (sv.state)
 		Com_Printf (method == BLACKHOLE_SILENT && temp->reason[0] ? "%s added to blackholes for %s.\n" : "%s added to blackholes.\n", // MH: reason is now optional
-			LOG_SERVER|LOG_EXPLOIT, IPMaskToString(temp->ip, temp->mask), temp->reason);
+			LOG_SERVER|LOG_EXPLOIT, IPMaskToString (temp->ip, temp->mask), temp->reason);
 }
 
 static const char *FindPlayer (netadr_t *from)
@@ -2035,21 +2267,40 @@ Redirect all printfs
 */
 static void SVC_RemoteCommand (void)
 {
-	//static int last_rcon_time = 0;
 	int		auth, j, k;
 	char	remaining[2048];
 
-	// Validate auth BEFORE failure rate limiting so bad-RCON floods can never lock out a real admin.
+	if (!SV_Sec_RconIsWhitelisted (&net_from))
+	{
+		Com_DPrintf ("SVC_RemoteCommand: Ignored non-whitelisted rcon from %s\n", NET_AdrToString (&net_from));
+		return;
+	}
+
+	// Validate auth BEFORE failure throttling so bad-RCON floods can never lock out a real admin.
 	auth = Rcon_Validate ();
 
 	if (!auth)
 	{
-		if (sv_rcon_ratelimit->intvalue && RateLimited (&svs.ratelimit_badrcon, sv_rcon_ratelimit->intvalue))
+		qboolean just_blocked = false;
+		sv_rcon_fail_action_t action = SV_Sec_RconNoteFailure (&net_from, &just_blocked);
+
+		if (action == SV_RCON_FAIL_BLOCKED)
 		{
-			Com_DPrintf ("SVC_RemoteCommand: Dropped rcon request from %s\n", NET_AdrToString (&net_from));
+			if (just_blocked)
+				Com_Printf ("Rcon temporarily blocked for %s (too many bad attempts)\n", LOG_SERVER|LOG_WARNING, NET_AdrToString (&net_from));
 			return;
 		}
-		RateSample (&svs.ratelimit_badrcon);
+
+		if (action == SV_RCON_FAIL_QUIET)
+		{
+			// Suppress reply packet after 2nd failure (zero reflection amplification)
+			Com_Printf ("Bad rcon from %s[%s]\n", LOG_SERVER|LOG_ERROR, NET_AdrToString (&net_from), FindPlayer(&net_from));
+			return;
+		}
+	}
+	else
+	{
+		SV_Sec_RconNoteSuccess (&net_from);
 	}
 
 	// MH: if they're a connected client then send the reply via their reliable channel
@@ -2202,29 +2453,28 @@ connectionless packets.
 // MH: separated from SV_ConnectionlessPacket so that it can be used on Gamespy packets too
 static qboolean CheckBlackholes (qboolean reply)
 {
-	netblock_t	*whitehole = &blackhole_exceptions;
-	blackhole_t *blackhole = &blackholes;
+	blackhole_t	*prev = &blackholes;
+	blackhole_t	*blackhole;
 	uint32		network_ip;
 
-	network_ip = *(uint32 *)net_from.ip;
+	if (SV_Sec_IsWhiteholed (&net_from))
+		return false;
 
-	//r1: whiteholes (thanks WORM!)
-	while (whitehole->next)
+	memcpy (&network_ip, net_from.ip, 4);
+
+	//r1: ignore packets if IP is blackholed for abuse (auto-expire stale TTL entries)
+	while ((blackhole = prev->next) != NULL)
 	{
-		whitehole = whitehole->next;
-		if ((network_ip & whitehole->mask) == (whitehole->ip & whitehole->mask))
+		if (blackhole->is_auto && blackhole->expire_time && (int)(curtime - blackhole->expire_time) >= 0)
 		{
-			return false;
+			prev->next = blackhole->next;
+			Z_Free (blackhole);
+			continue;
 		}
-	}
-
-	//r1: ignore packets if IP is blackholed for abuse
-	while (blackhole->next)
-	{
-		blackhole = blackhole->next;
 
 		if ((network_ip & blackhole->mask) == (blackhole->ip & blackhole->mask))
 		{
+			blackhole->last_hit = curtime;
 			//do rate limiting in case there is some long-ish reason (MH: don't send any in reply to GS packets)
 			if (blackhole->method == BLACKHOLE_MESSAGE && reply)
 			{
@@ -2234,21 +2484,37 @@ static qboolean CheckBlackholes (qboolean reply)
 			}
 			return true;
 		}
+
+		prev = blackhole;
 	}
 
 	return false;
 }
 
-static void SV_ConnectionlessPacket (void)
+static qboolean SV_OOBMatchesCmd (const char *raw, int rawlen, const char *cmd, int cmdlen)
+{
+	if (rawlen < cmdlen || memcmp (raw, cmd, (size_t)cmdlen) != 0)
+		return false;
+	if (rawlen == cmdlen)
+		return true;
+	return (raw[cmdlen] == ' ' || raw[cmdlen] == '\n' || raw[cmdlen] == '\r' || raw[cmdlen] == '\t' || raw[cmdlen] == '\0') ? true : false;
+}
+
+static void SV_ConnectionlessPacket (int *connects_this_frame)
 {
 	char		*s;
 	char		*c;
+	const char	*raw;
+	int			rawlen;
+	qboolean	is_exempt;
+	qboolean	has_spawned;
+	qboolean	oob_checked = false;
 
 	if (CheckBlackholes(true))
 		return;
 
 	//r1: should never happen, don't even bother trying to parse it
-	if (net_message.cursize > 544)
+	if (net_message.cursize > 544 || net_message.cursize < 5)
 	{
 		Com_DPrintf ("dropped %d byte connectionless packet from %s\n", net_message.cursize, NET_AdrToString (&net_from));
 		return;
@@ -2259,6 +2525,48 @@ static void SV_ConnectionlessPacket (void)
 	{
 		Com_DPrintf ("dropped %d byte connectionless packet from self! (spoofing attack?)\n", net_message.cursize);
 		return;
+	}
+
+	// Fast O(1) pre-tokenize drop for rate-limited OOB packets so SV_ReadPackets drains
+	// the socket completely without CPU spikes or kernel bufferbloat for real players.
+	raw = (const char *)(net_message_buffer + 4);
+	rawlen = net_message.cursize - 4;
+	is_exempt = (NET_IsLocalHost (&net_from) || FromMaster () >= 0 || SV_Sec_IsWhiteholed (&net_from));
+	has_spawned = is_exempt ? false : SV_Sec_HasSpawnedOnIP (&net_from, NULL);
+
+	if (SV_OOBMatchesCmd (raw, rawlen, "getchallenge", 12))
+	{
+		if (!SV_Sec_AllowOOB (&net_from, SV_OOB_CHALLENGE, 32, is_exempt, has_spawned))
+			return;
+		oob_checked = true;
+	}
+	else if (SV_OOBMatchesCmd (raw, rawlen, "status", 6))
+	{
+		if (sv_hidestatus->intvalue)
+			return;
+		if (!SV_Sec_AllowOOB (&net_from, SV_OOB_STATUS, 1200, is_exempt, has_spawned))
+			return;
+		oob_checked = true;
+	}
+	else if (SV_OOBMatchesCmd (raw, rawlen, "info", 4))
+	{
+		if (sv_hidestatus->intvalue)
+			return;
+		if (!SV_Sec_AllowOOB (&net_from, SV_OOB_INFO, 96, is_exempt, has_spawned))
+			return;
+		oob_checked = true;
+	}
+	else if (SV_OOBMatchesCmd (raw, rawlen, "ping", 4))
+	{
+		if (!SV_Sec_AllowOOB (&net_from, SV_OOB_INFO, 16, is_exempt, has_spawned))
+			return;
+		oob_checked = true;
+	}
+	else if (SV_OOBMatchesCmd (raw, rawlen, "connect", 7))
+	{
+		if (!is_exempt && sv_max_connects_per_frame->intvalue > 0 && *connects_this_frame >= sv_max_connects_per_frame->intvalue)
+			return;
+		(*connects_this_frame)++;
 	}
 
 	MSG_BeginReading (&net_message);
@@ -2279,13 +2587,13 @@ static void SV_ConnectionlessPacket (void)
 	Com_DPrintf ("Packet %s : %s\n", NET_AdrToString(&net_from), c);
 
 	if (!strcmp(c, "ping"))
-		SVC_Ping ();
+		SVC_Ping (oob_checked);
 	else if (!strcmp(c,"status"))
-		SVC_Status ();
+		SVC_Status (oob_checked);
 	else if (!strcmp(c,"info"))
-		SVC_Info ();
+		SVC_Info (oob_checked);
 	else if (!strcmp(c,"getchallenge"))
-		SVC_GetChallenge ();
+		SVC_GetChallenge (oob_checked);
 	else if (!strcmp(c,"connect"))
 		SVC_DirectConnect ();
 	else if (!strcmp(c, "rcon"))
@@ -2422,11 +2730,13 @@ byte *gsseckey(byte *dst, byte *src, byte *key)
 // MH: process a Gamespy packet
 static void SV_GamespyPacket(void)
 {
-	// GamespyLite and most master servers can handle large packets, so not bothering to split them here
+	// Cap single Gamespy reply <= 4096B to bound amplification while keeping full player/rules info
 	static int	qid;
-	char		*s, buf[8192];
+	char		*s, buf[4096];
 	int			i, count, len, master;
-	qboolean	status;
+	qboolean	status, is_exempt, has_spawned;
+	sv_oob_type_t oob_type;
+	int			est_bytes;
 
 	if (sv_hidestatus->intvalue)
 		return;
@@ -2449,17 +2759,28 @@ static void SV_GamespyPacket(void)
 		return;
 
 	master = FromMaster();
+	status = !!strstr(s, "\\status\\");
+	is_exempt = (master >= 0 || NET_IsLocalHost (&net_from) || SV_Sec_IsWhiteholed (&net_from));
+	has_spawned = is_exempt ? false : SV_Sec_HasSpawnedOnIP (&net_from, NULL);
 
-	RateSample(&svs.ratelimit_status);
-	if (master < 0 && RateLimited(&svs.ratelimit_status, sv_ratelimit_status->intvalue))
+	if (status || strstr(s, "\\rules\\") || strstr(s, "\\players\\"))
+	{
+		oob_type = SV_OOB_STATUS;
+		est_bytes = 1400;
+	}
+	else
+	{
+		oob_type = SV_OOB_INFO;
+		est_bytes = 320;
+	}
+
+	if (!SV_Sec_AllowOOB (&net_from, oob_type, est_bytes, is_exempt, has_spawned))
 	{
 		Com_DPrintf("Dropped GS request from %s\n", NET_AdrToString(&net_from));
 		return;
 	}
 
 	len = 0;
-
-	status = !!strstr(s, "\\status\\");
 
 	if (status || strstr(s, "\\basic\\"))
 		len += Com_sprintf(buf + len, sizeof(buf) - len, "\\gamename\\kingpin\\gamever\\kpded " VERSION "\\location\\%s", Cvar_Get("location", "0", 0)->string);
@@ -2536,10 +2857,11 @@ SV_ReadPackets
 static void SV_ReadPackets (void)
 {
 	int			i, j;
+	int			connects_this_frame = 0;
 	client_t	*cl;
 	uint16		qport;
 
-	//Com_Printf ("ReadPackets\n");
+	// Always drain the UDP socket completely so floods never cause bufferbloat for real players.
 	for (;;)
 	{
 		j = NET_GetPacket (NS_SERVER, &net_from, &net_message);
@@ -2594,9 +2916,9 @@ static void SV_ReadPackets (void)
 		}
 
 		// check for connectionless packet (0xffffffff) first
-		if (*(int *)net_message_buffer == -1)
+		if (net_message.cursize >= 4 && *(int *)net_message_buffer == -1)
 		{
-			SV_ConnectionlessPacket ();
+			SV_ConnectionlessPacket (&connects_this_frame);
 			continue;
 		}
 
@@ -2709,6 +3031,14 @@ static void SV_ReadPackets (void)
 						cur_seq, raw_seq, NET_AdrToString (&net_from));
 					break;
 				}
+
+				// Cap unverified cs_connected clients to 30 pps (exempt active downloaders, loopback, bots).
+				if (cl->state == cs_connected && !cl->verified && !cl->download &&
+					!cl->nodata && !NET_IsLocalHost (&cl->netchan.remote_address))
+				{
+					if (!SV_Sec_TokenConsume (&cl->unverified_pkt_tokens, &cl->unverified_pkt_last_ms, 30000u, 30000u, 1000u))
+						break;
+				}
 			}
 
 			if (Netchan_Process(&cl->netchan, &net_message))
@@ -2730,7 +3060,7 @@ static void SV_ReadPackets (void)
 					}
 
 					//r1: send a reply immediately if the client is connecting
-					if ((cl->state == cs_connected || cl->state == cs_spawning) && cl->msgListStart->next)
+					if ((cl->state == cs_connected || cl->state == cs_spawning) && cl->msgListStart && cl->msgListStart->next)
 					{
 						SV_WriteReliableMessages (cl, cl->netchan.message.buffsize);
 						Netchan_Transmit (&cl->netchan, 0, NULL);
@@ -2852,21 +3182,79 @@ requestfps:
 				return;
 			}
 
+			// Track state/map transitions (including SV_SpawnServer resetting cs_spawned -> cs_connected)
+			if (cl->tracked_state != cl->state || cl->tracked_spawncount != svs.spawncount)
+			{
+				cl->tracked_state = cl->state;
+				cl->tracked_spawncount = svs.spawncount;
+				cl->state_time = curtime;
+				cl->client_connect_resent = false;
+			}
+
+			// State-specific wall-clock handshake deadlines (NOT reset by clc_nop,
+			// 100% paused/exempt while downloading, exempt for NA_LOOPBACK / bots / demo playback).
+			if ((cl->state == cs_connected || cl->state == cs_spawning) &&
+				sv.state != ss_demo && !cl->nodata &&
+				!NET_IsLocalHost (&cl->netchan.remote_address))
+			{
+				if (cl->download)
+				{
+					uint32 stall_ms = (sv_download_stall_timeout->intvalue > 0 ? (uint32)sv_download_stall_timeout->intvalue : 45u) * 1000u;
+					if ((curtime - cl->download_last_progress) < stall_ms)
+					{
+						// 100% exempt while download is progressing; give fresh spawn deadline after completion
+						cl->state_time = curtime;
+					}
+					else
+					{
+						Com_Printf ("Dropping %s, download stalled.\n", LOG_SERVER|LOG_DROP, cl->name);
+						SV_DropClient (cl, true);
+						continue;
+					}
+				}
+				else if (cl->state == cs_connected)
+				{
+					uint32 elapsed = curtime - cl->state_time;
+					int limit_sec = cl->verified ? sv_spawn_timeout->intvalue : sv_connect_timeout->intvalue;
+
+					// Resend client_connect OOB once at +2s for lossy links
+					if (!cl->verified && !cl->client_connect_resent && elapsed >= 2000u)
+					{
+						cl->client_connect_resent = true;
+#if !KINGPIN
+						if (sv_downloadserver->string[0])
+							Netchan_OutOfBandPrint (NS_SERVER, &cl->netchan.remote_address, "client_connect dlserver=%s", sv_downloadserver->string);
+						else
+#endif
+							Netchan_OutOfBandPrint (NS_SERVER, &cl->netchan.remote_address, "client_connect");
+					}
+
+					if (limit_sec > 0 && elapsed >= (uint32)limit_sec * 1000u)
+					{
+						Com_Printf ("Dropping %s, connect timeout.\n", LOG_SERVER|LOG_DROP, cl->name);
+						SV_DropClient (cl, cl->verified);
+						continue;
+					}
+				}
+				else if (cl->state == cs_spawning)
+				{
+					uint32 elapsed = curtime - cl->state_time;
+					int limit_sec = cl->verified ? sv_spawn_timeout->intvalue : sv_handshake_timeout->intvalue;
+
+					if (limit_sec > 0 && elapsed >= (uint32)limit_sec * 1000u)
+					{
+						Com_Printf ("Dropping %s, %s timeout.\n", LOG_SERVER|LOG_DROP, cl->name, cl->verified ? "spawn" : "handshake");
+						SV_DropClient (cl, cl->verified);
+						continue;
+					}
+				}
+			}
+
 			// Flush coalesced clc_userinfo once token bucket refills (~500ms)
 			if (cl->has_pending_userinfo)
 			{
-				uint32 elapsed = curtime - cl->userinfo_last_ms;
-				uint32 add = (elapsed * 2u);
-				if (add > 0)
+				if (SV_Sec_TokenConsume (&cl->userinfo_tokens, &cl->userinfo_last_ms, 8000u, 2000u, 1000u))
 				{
-					cl->userinfo_tokens += add;
-					if (cl->userinfo_tokens > 8000u)
-						cl->userinfo_tokens = 8000u;
-					cl->userinfo_last_ms = curtime;
-				}
-				if (cl->userinfo_tokens >= 1000u)
-				{
-					cl->userinfo_tokens -= 1000u;
 					cl->has_pending_userinfo = false;
 					Q_strncpy (cl->userinfo, cl->pending_userinfo, sizeof(cl->userinfo) - 1);
 					cl->userinfo[sizeof(cl->userinfo) - 1] = 0;
@@ -2955,6 +3343,16 @@ requestfps:
 	// Asynchronously reap finished/cancelled download compression jobs and enforce LRU cap
 	SV_ReapDownloadCache ();
 #endif
+
+	// Periodically expire TTL auto-blackholes (~1Hz)
+	{
+		static uint32 last_bh_sweep;
+		if ((curtime - last_bh_sweep) >= 1000u)
+		{
+			SV_ExpireAutoBlackholes ();
+			last_bh_sweep = curtime;
+		}
+	}
 }
 
 /*
@@ -3415,7 +3813,7 @@ void SV_UserinfoChanged (client_t *cl)
 	if (!cl->userinfo[0])
 		Com_Printf ("WARNING: SV_UserinfoChanged for %s[%s] with empty userinfo!\n", LOG_SERVER|LOG_WARNING, cl->name, NET_AdrToString (&cl->netchan.remote_address));
 
-	//r1ch: ban anyone trying to use the end-of-message-in-string exploit
+	//r1ch: reject userinfo containing 0xFF without auto-blackholing shared NAT IPs
 	if (strchr (cl->userinfo, '\xFF'))
 	{
 		char		*ptr;
@@ -3426,7 +3824,6 @@ void SV_UserinfoChanged (client_t *cl)
 			ptr = cl->userinfo;
 		p = MakePrintable (ptr, 0);
 		Com_Printf ("EXPLOIT: Client %s[%s] supplied userinfo string containing 0xFF: %s\n", LOG_EXPLOIT|LOG_SERVER, cl->name, NET_AdrToString (&cl->netchan.remote_address), p);
-		Blackhole (&cl->netchan.remote_address, true, sv_blackhole_mask->intvalue, BLACKHOLE_SILENT, "0xFF in userinfo (%.32s)", p);
 		SV_KickClient (cl, "illegal userinfo", NULL);
 		return;
 	}
@@ -3754,9 +4151,9 @@ void SV_Init (void)
 		Com_Printf ("WARNING: sv_deny_q2ace is deprecated and will be removed in a future build.\n", LOG_SERVER|LOG_WARNING);
 #endif
 
-	//r1: limit connections per ip address (stop zombie dos/flood)
-	sv_iplimit = Cvar_Get ("sv_iplimit", "3", 0);
-	sv_iplimit->help = "Maximum number of connections allowed from a single IP. Default 3.\n";
+	//r1: limit connections per ip address (NAT-safe default 16; 0 = unlimited)
+	sv_iplimit = Cvar_Get ("sv_iplimit", "16", 0);
+	sv_iplimit->help = "Maximum number of connections allowed from a single IP (0 = unlimited). Default 16.\n";
 
 	//r1: message to send to connecting clients via CONNECTIONLESS print immediately
 	//    after client connects. \n is expanded to new line.
@@ -3960,6 +4357,35 @@ void SV_Init (void)
 	sv_ghost_name_timeout = Cvar_Get ("sv_ghost_name_timeout", "0", 0);
 	sv_ghost_name_timeout->help = "Seconds of inactivity before a connecting player from a different IP with the same name can replace an active player's slot. 0 = same-IP only. Minimum 25 when enabled. Default 0.\n";
 
+	sv_connect_timeout = Cvar_Get ("sv_connect_timeout", "10", 0);
+	sv_connect_timeout->help = "Wall-clock seconds allowed in cs_connected awaiting 'new' (not reset by clc_nop). 0 disables. Default 10.\n";
+
+	sv_handshake_timeout = Cvar_Get ("sv_handshake_timeout", "15", 0);
+	sv_handshake_timeout->help = "Wall-clock seconds allowed in cs_spawning for unverified handshake proof (paused while downloading). 0 disables. Default 15.\n";
+
+	sv_spawn_timeout = Cvar_Get ("sv_spawn_timeout", "90", 0);
+	sv_spawn_timeout->help = "Wall-clock seconds allowed after verification to finish map load and send 'begin' (paused while downloading). 0 disables. Default 90.\n";
+
+	sv_download_stall_timeout = Cvar_Get ("sv_download_stall_timeout", "45", 0);
+	sv_download_stall_timeout->help = "Seconds without download progress before an active download is considered stalled. Default 45.\n";
+
+	sv_max_pending_per_ip = Cvar_Get ("sv_max_pending_per_ip", "8", 0);
+	sv_max_pending_per_ip->help = "Maximum simultaneous unverified pending connections per IP (auto-bumped to 16 for 30s post-boot; 0 = unlimited). Default 8.\n";
+
+	sv_oob_max_kbps = Cvar_Get ("sv_oob_max_kbps", "256", 0);
+	sv_oob_max_kbps->help = "Global non-whitelisted OOB query egress safety cap in KB/s (masters and whiteholes exempt; 0 = unlimited). Default 256.\n";
+
+	sv_max_connects_per_frame = Cvar_Get ("sv_max_connects_per_frame", "32", 0);
+	sv_max_connects_per_frame->help = "Maximum non-whitelisted connect packets processed per server tick while draining socket (0 = unlimited). Default 32.\n";
+
+	sv_blackhole_ttl = Cvar_Get ("sv_blackhole_ttl", "300", 0);
+	sv_blackhole_ttl->help = "Expiration time in seconds for automatic blackholes (manual addhole entries remain permanent; 0 = permanent). Default 300.\n";
+
+	sv_rcon_whitelist = Cvar_Get ("sv_rcon_whitelist", "", 0);
+	sv_rcon_whitelist->help = "Optional space/comma-separated list of IPv4/CIDR addresses permitted to issue rcon commands. Default empty (any IP).\n";
+
+	SV_Sec_Init ();
+
 #if !KINGPIN
 	//r1: delta optimz (small non-r1q2 client breakage on 2)
 	sv_optimize_deltas = Cvar_Get ("sv_optimize_deltas", "1", 0);
@@ -4149,6 +4575,7 @@ before Sys_Quit or Sys_Error
 void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing)
 {
 	sv_thinking_client = NULL;
+	SV_InvalidateStatusCache ();
 
 	if (svs.clients)
 		SV_FinalMessage (finalmsg, reconnect);

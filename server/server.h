@@ -348,14 +348,14 @@ typedef struct client_s
 
 	pmovestatus_t	current_move;
 
-	// MH: client-private entity information
-	struct
+	// MH: client-private entity information (deferred heap alloc in SV_New_f)
+	struct cl_entity_state_s
 	{
 		byte		event;				// event to be sent in next frame
 		byte		muzzleflash;		// muzzleflash to be sent in next frame
 		byte		hidden;				// hidden by sv_antiwallhack: 1=model removed, 2=entity removed
 		vec3_t		hidden_origin;		// hidden origin
-	} entity_state[MAX_EDICTS];
+	} *entity_state;
 
 	// MH: entities hidden by sv_antiwallhack
 #define MAX_HIDDEN_ENTITIES 32
@@ -415,6 +415,24 @@ typedef struct client_s
 	uint32			userinfo_tokens;
 	uint32			userinfo_last_ms;
 	uint32			download_last_progress;
+	uint32			state_time;
+	int				tracked_spawncount;
+	serverclient_state_t tracked_state;
+	qboolean		verified;
+	qboolean		nonce_verified;
+	qboolean		client_connect_resent;
+	qboolean		show_connect_pending;
+	char			connect_country[32];
+	char			handshake_nonce[16];
+	uint32			unverified_pkt_tokens;
+	uint32			unverified_pkt_last_ms;
+	uint32			ctrl_cmd_tokens;
+	uint32			ctrl_cmd_last_ms;
+	uint32			str_cmd_tokens;
+	uint32			str_cmd_last_ms;
+	uint32			chat_tokens;
+	uint32			chat_last_ms;
+	uint32			chat_warn_last_ms;
 } client_t;
 
 // a client can leave the server in one of four ways:
@@ -888,6 +906,11 @@ struct blackhole_s
 	int				method;
 	char			reason[128];
 	ratelimit_t		ratelimit;
+
+	/* security fields */
+	qboolean		is_auto;
+	uint32			expire_time;
+	uint32			last_hit;
 };
 
 typedef struct netblock_s netblock_t;

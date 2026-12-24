@@ -1111,6 +1111,10 @@ static void SV_New_f (void)
 		return;
 	}
 
+	// Allocate deferred per-client buffers (messageListData, entities/lastlines, entity_state) now
+	// so half-open cs_connected slots allocate 0 heap bytes.
+	SV_EnsureClientBuffers (sv_client);
+
 	// demo servers just dump the file message
 	if (sv.state == ss_demo)
 	{
@@ -1126,6 +1130,9 @@ static void SV_New_f (void)
 
 	//r1: new client state now to prevent multiple new from causing high cpu / overflows.
 	sv_client->state = cs_spawning;
+	sv_client->tracked_state = cs_spawning;
+	sv_client->tracked_spawncount = svs.spawncount;
+	sv_client->state_time = curtime;
 
 	//r1: fix for old clients that don't respond to stufftext due to pending cmd buffer
 	MSG_BeginWriting (svc_stufftext);
@@ -1326,6 +1333,18 @@ static void SV_New_f (void)
 		MSG_WriteString ("cmd \177c version $version\n"
 		//as much as I hate to do it this way, wasting userinfo space is equally bad
 		);
+		SV_AddMessage (sv_client, true);
+	}
+
+	// Stufftext handshake proof: real clients execute cmd \177n <nonce>; bare cmd \177n stays a silent NOP.
+	if (!sv_client->verified && !sv_client->nodata && !NET_IsLocalHost (&sv_client->netchan.remote_address))
+	{
+		uint32 nonce = SV_Sec_RandomU32 ();
+		if (!nonce)
+			nonce = 1;
+		Com_sprintf (sv_client->handshake_nonce, sizeof(sv_client->handshake_nonce), "%08x", nonce);
+		MSG_BeginWriting (svc_stufftext);
+		MSG_WriteString (va ("cmd \177n %s\n", sv_client->handshake_nonce));
 		SV_AddMessage (sv_client, true);
 	}
 
@@ -1696,6 +1715,12 @@ void SV_ClientBegin (client_t *cl)
 		SV_DropClient (cl, false);
 		return;
 	}
+	else if (cl->handshake_nonce[0] && !cl->nodata && !NET_IsLocalHost (&cl->netchan.remote_address))
+	{
+		Com_Printf ("WARNING: Didn't receive handshake proof from %s[%s], client dropped.\n", LOG_SERVER|LOG_WARNING, cl->name, NET_AdrToString (&cl->netchan.remote_address));
+		SV_DropClient (cl, false);
+		return;
+	}
 	else if (cl->reconnect_var[0])
 	{
 		//r1: or the reconnect cvar...
@@ -1742,9 +1767,15 @@ void SV_ClientBegin (client_t *cl)
 	cl->downloadsize = 0;
 
 	cl->state = cs_spawned;
+	cl->tracked_state = cs_spawned;
+	cl->tracked_spawncount = svs.spawncount;
+	cl->state_time = curtime;
+	SV_NotifyClientVerified (cl);
+	SV_InvalidateStatusCache ();
 
 	// MH: reset client-private entity information
-	memset(cl->entity_state, 0, sizeof(cl->entity_state));
+	if (cl->entity_state)
+		memset (cl->entity_state, 0, sizeof(*cl->entity_state) * MAX_EDICTS);
 
 	// MH: write serverdata to client demo
 	if (cl->demofile)
@@ -2412,6 +2443,33 @@ static void SV_BeginDownload_f(void)
 		MSG_WriteByte (0);
 		SV_AddMessage (sv_client, true);
 		return;
+	}
+
+	// Cap simultaneous unverified downloads to 2/IP (verified NAT downloaders are unlimited).
+	if (!sv_client->verified && !sv_client->versionString &&
+		!NET_IsLocalHost (&sv_client->netchan.remote_address) &&
+		!SV_Sec_IsWhiteholed (&sv_client->netchan.remote_address))
+	{
+		int unverified_dls = 0;
+		int di;
+		for (di = 0; di < maxclients->intvalue; di++)
+		{
+			client_t *other = &svs.clients[di];
+			if (other == sv_client || other->state <= cs_zombie || !other->download)
+				continue;
+			if (!other->verified && !other->versionString &&
+				NET_CompareBaseAdr (&sv_client->netchan.remote_address, &other->netchan.remote_address))
+				unverified_dls++;
+		}
+		if (unverified_dls >= 2)
+		{
+			Com_DPrintf ("Refusing unverified concurrent download for %s (%d active)\n", sv_client->name, unverified_dls);
+			MSG_BeginWriting (svc_download);
+			MSG_WriteShort (-1);
+			MSG_WriteByte (0);
+			SV_AddMessage (sv_client, true);
+			return;
+		}
 	}
 
 	length = strlen(name);
@@ -3452,6 +3510,20 @@ static void SV_Patched_f (void)
 }
 #endif
 
+static void SV_HandshakeNonce_f (void)
+{
+	// Upstream stuffs bare "cmd \177n" as a keepalive every 1300B -> keep silent NOP when Cmd_Argc() < 2!
+	if (Cmd_Argc () != 2)
+		return;
+
+	if (sv_client->handshake_nonce[0] && SV_ConstTimeStrEqual (Cmd_Argv (1), sv_client->handshake_nonce))
+	{
+		sv_client->handshake_nonce[0] = 0;
+		sv_client->nonce_verified = true;
+		SV_NotifyClientVerified (sv_client);
+	}
+}
+
 typedef struct
 {
 	char	/*@null@*/ *name;
@@ -3475,7 +3547,7 @@ static ucmd_t ucmds[] =
 
 	{"sinfo", SV_ClientServerinfo_f},
 	{"\177c", SV_CvarResult_f},
-	{"\177n", Q_NullFunc},
+	{"\177n", SV_HandshakeNonce_f},
 #if KINGPIN
 	{"\177p", SV_Patched_f},
 #endif
@@ -3564,7 +3636,7 @@ static void SV_ExecuteUserCommand (char *s)
 		}
 	}
 
-	//r1: catch end-of-message exploit
+	//r1: catch end-of-message exploit (drop offending slot without auto-blackholing shared NAT IP)
 	if (strchr (s, '\xFF'))
 	{
 		const char	*ptr;
@@ -3574,7 +3646,6 @@ static void SV_ExecuteUserCommand (char *s)
 		if (ptr < s)
 			ptr = s;
 		p = MakePrintable (ptr, 0);
-		Blackhole (&sv_client->netchan.remote_address, true, sv_blackhole_mask->intvalue, BLACKHOLE_SILENT, "0xFF in command packet (%.32s)", p);
 		Com_Printf ("EXPLOIT: Client %s[%s] tried to use a command containing 0xFF: %s\n", LOG_EXPLOIT|LOG_SERVER, sv_client->name, NET_AdrToString(&sv_client->netchan.remote_address), p);
 		SV_KickClient (sv_client, "attempted command exploit", NULL);
 		return;
@@ -3656,6 +3727,13 @@ static void SV_ExecuteUserCommand (char *s)
 	if (sv_client->state < cs_spawned && !sv_allow_unconnected_cmds->intvalue)
 		return;
 
+	// Per-client rate limit on game commands (burst 20, refill 10/s; never kicks)
+	if (!NET_IsLocalHost (&sv_client->netchan.remote_address))
+	{
+		if (!SV_Sec_TokenConsume (&sv_client->str_cmd_tokens, &sv_client->str_cmd_last_ms, 20000u, 10000u, 1000u))
+			return;
+	}
+
 #if KINGPIN
 	if (!strcmp(Cmd_Argv(0), "-activate"))
 		return;
@@ -3669,6 +3747,21 @@ static void SV_ExecuteUserCommand (char *s)
 		return;
 	}
 #endif
+
+	// Per-client chat broadcast rate limit (say / say_team: burst 5, refill 1.5/s; drop + local notice, never kick)
+	if ((!strcmp (Cmd_Argv(0), "say") || !strcmp (Cmd_Argv(0), "say_team")) &&
+		!NET_IsLocalHost (&sv_client->netchan.remote_address))
+	{
+		if (!SV_Sec_TokenConsume (&sv_client->chat_tokens, &sv_client->chat_last_ms, 5000u, 1500u, 1000u))
+		{
+			if (!sv_client->chat_warn_last_ms || (curtime - sv_client->chat_warn_last_ms) >= 2000u)
+			{
+				SV_ClientPrintf (sv_client, PRINT_HIGH, "Chat rate limit exceeded, please wait a moment.\n");
+				sv_client->chat_warn_last_ms = curtime;
+			}
+			return;
+		}
+	}
 
 	//r1: say parser (ick)
 	if (!strcmp (Cmd_Argv(0), "say"))
@@ -4065,6 +4158,7 @@ static void SV_CalcPing (client_t *cl)
 
 #define	MAX_STRINGCMDS			8
 #define	MAX_CTRL_STRINGCMDS		16
+#define	MAX_DL_STRINGCMDS		16
 #define	MAX_USERINFO_UPDATES	8
 /*
 ===================
@@ -4081,6 +4175,7 @@ void SV_ExecuteClientMessage (client_t *cl)
 	int			net_drop;
 	int			stringCmdCount;
 	int			ctrlCmdCount;
+	int			dlCmdCount;
 	qboolean	move_issued, interpolating;
 	qboolean	packet_has_userinfo;
 	char		packet_userinfo[MAX_INFO_STRING];
@@ -4102,6 +4197,7 @@ void SV_ExecuteClientMessage (client_t *cl)
 
 	stringCmdCount = 0;
 	ctrlCmdCount = 0;
+	dlCmdCount = 0;
 	packet_has_userinfo = false;
 	packet_userinfo[0] = 0;
 
@@ -4452,10 +4548,24 @@ void SV_ExecuteClientMessage (client_t *cl)
 			}
 #endif
 
-			// Bound both normal commands (MAX_STRINGCMDS) and \177 control commands (MAX_CTRL_STRINGCMDS)
-			if ((s[0] == '\177' && ++ctrlCmdCount <= MAX_CTRL_STRINGCMDS) ||
-				(s[0] != '\177' && ++stringCmdCount <= MAX_STRINGCMDS))
+			// Bound normal commands (MAX_STRINGCMDS), \177 control commands (MAX_CTRL_STRINGCMDS + 32/s bucket),
+			// and download chunk commands (MAX_DL_STRINGCMDS per packet; governed by download rate bucket)
+			if (s[0] == '\177')
+			{
+				if (++ctrlCmdCount <= MAX_CTRL_STRINGCMDS &&
+					(NET_IsLocalHost (&cl->netchan.remote_address) ||
+					SV_Sec_TokenConsume (&cl->ctrl_cmd_tokens, &cl->ctrl_cmd_last_ms, 32000u, 32000u, 1000u)))
+					SV_ExecuteUserCommand (s);
+			}
+			else if (!strncmp (s, "nextdl2", 7) || !strncmp (s, "nextdl", 6))
+			{
+				if (++dlCmdCount <= MAX_DL_STRINGCMDS)
+					SV_ExecuteUserCommand (s);
+			}
+			else if (++stringCmdCount <= MAX_STRINGCMDS)
+			{
 				SV_ExecuteUserCommand (s);
+			}
 
 #if !KINGPIN
 			//a stringcmd messed with the origin, cancel the interpolation and let
@@ -4517,27 +4627,8 @@ void SV_ExecuteClientMessage (client_t *cl)
 	// Apply coalesced clc_userinfo using per-client burst-8 / refill-2/s bucket (defer excess, never kick).
 	if (packet_has_userinfo && cl->state > cs_zombie)
 	{
-		if (!cl->userinfo_last_ms)
+		if (SV_Sec_TokenConsume (&cl->userinfo_tokens, &cl->userinfo_last_ms, 8000u, 2000u, 1000u))
 		{
-			cl->userinfo_tokens = 8000u;
-			cl->userinfo_last_ms = curtime;
-		}
-		else
-		{
-			uint32 elapsed = curtime - cl->userinfo_last_ms;
-			uint32 add = elapsed * 2u;
-			if (add > 0)
-			{
-				cl->userinfo_tokens += add;
-				if (cl->userinfo_tokens > 8000u)
-					cl->userinfo_tokens = 8000u;
-				cl->userinfo_last_ms = curtime;
-			}
-		}
-
-		if (cl->userinfo_tokens >= 1000u)
-		{
-			cl->userinfo_tokens -= 1000u;
 			cl->has_pending_userinfo = false;
 			Q_strncpy (cl->userinfo, packet_userinfo, sizeof(cl->userinfo) - 1);
 			cl->userinfo[sizeof(cl->userinfo) - 1] = 0;
