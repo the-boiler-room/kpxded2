@@ -133,9 +133,13 @@ void _Com_DPrintf (const char *fmt, ...)
 	(void)fmt;
 }
 
+static const byte	*g_test_bsp_buf = NULL;
+static int			g_test_bsp_len = 0;
+
 int Cvar_IntValue (const char *var_name)
 {
-	(void)var_name;
+	if (var_name && !strcmp (var_name, "flushmap"))
+		return 1;
 	return 0;
 }
 
@@ -155,15 +159,29 @@ int Com_sprintf (char *dest, int size, const char *fmt, ...)
 
 int EXPORT FS_LoadFile (const char *path, void **buffer)
 {
-	(void)path;
-	if (buffer)
+	byte *copy;
+	if (!g_test_bsp_buf || !path || strcmp (path, "maps/test_axial.bsp") != 0)
+	{
+		if (buffer)
+			*buffer = NULL;
+		return -1;
+	}
+	if (!buffer)
+		return g_test_bsp_len;
+	copy = (byte *)malloc ((size_t)g_test_bsp_len);
+	if (!copy)
+	{
 		*buffer = NULL;
-	return -1;
+		return -1;
+	}
+	memcpy (copy, g_test_bsp_buf, (size_t)g_test_bsp_len);
+	*buffer = copy;
+	return g_test_bsp_len;
 }
 
 void EXPORT FS_FreeFile (void *buffer)
 {
-	(void)buffer;
+	free (buffer);
 }
 
 void EXPORT FS_Read (void *buffer, int len, FILE *f)
@@ -211,10 +229,27 @@ void AngleVectors (vec3_t angles, vec3_t forward, vec3_t right, vec3_t up)
 
 int EXPORT BoxOnPlaneSide (vec3_t emins, vec3_t emaxs, struct cplane_s *p)
 {
-	(void)emins;
-	(void)emaxs;
-	(void)p;
-	return 3;
+	float	dist1 = 0.0f, dist2 = 0.0f;
+	int		i, sides = 0;
+
+	for (i = 0; i < 3; i++)
+	{
+		if (p->normal[i] < 0.0f)
+		{
+			dist1 += p->normal[i] * emins[i];
+			dist2 += p->normal[i] * emaxs[i];
+		}
+		else
+		{
+			dist1 += p->normal[i] * emaxs[i];
+			dist2 += p->normal[i] * emins[i];
+		}
+	}
+	if (dist1 >= p->dist)
+		sides = 1;
+	if (dist2 < p->dist)
+		sides |= 2;
+	return sides;
 }
 
 /*
@@ -780,6 +815,443 @@ static void Test_AdaptiveVisCache (void)
 	Test_VisCacheForSize (8192, false);
 }
 
+/*
+==============================================================================
+5. CM_ClipBoxToBrush AXIAL (+/-X, +/-Y, +/-Z) & DIAGONAL PARITY (cmodel.c)
+==============================================================================
+*/
+
+typedef struct
+{
+	byte		*data;
+	int			len;
+	int			cap;
+	dheader_t	hdr;
+} test_bsp_t;
+
+static void TestBsp_Init (test_bsp_t *b)
+{
+	memset (b, 0, sizeof(*b));
+	b->hdr.ident = IDBSPHEADER;
+	b->hdr.version = BSPVERSION;
+	b->cap = 4096;
+	b->len = (int)sizeof(dheader_t);
+	b->data = (byte *)calloc (1, (size_t)b->cap);
+}
+
+static void TestBsp_AddLump (test_bsp_t *b, int lump, const void *src, int size)
+{
+	int aligned = (size + 3) & ~3;
+	while (b->len + aligned > b->cap)
+	{
+		b->cap *= 2;
+		b->data = (byte *)realloc (b->data, (size_t)b->cap);
+	}
+	memset (b->data + b->len, 0, (size_t)aligned);
+	if (size > 0 && src)
+		memcpy (b->data + b->len, src, (size_t)size);
+	b->hdr.lumps[lump].fileofs = b->len;
+	b->hdr.lumps[lump].filelen = size;
+	b->len += aligned;
+	memcpy (b->data, &b->hdr, sizeof(dheader_t));
+}
+
+static void TestBsp_Free (test_bsp_t *b)
+{
+	free (b->data);
+	memset (b, 0, sizeof(*b));
+}
+
+typedef struct
+{
+	float	normal[3];
+	float	dist;
+} ref_plane_t;
+
+/* Stock general DotProduct CM_ClipBoxToBrush oracle (zero axial shortcuts) */
+static void Ref_ClipBoxToBrush (const vec3_t mins, const vec3_t maxs,
+	const vec3_t p1, const vec3_t p2, qboolean ispoint,
+	const ref_plane_t *planes, int num_planes, int contents,
+	trace_t *trace)
+{
+	int		i, j;
+	float	enterfrac = -1.0f;
+	float	leavefrac = 1.0f;
+	int		clip_idx = -1;
+	qboolean	getout = false;
+	qboolean	startout = false;
+
+	for (i = 0; i < num_planes; i++)
+	{
+		float dist, d1, d2;
+		if (!ispoint)
+		{
+			vec3_t ofs;
+			for (j = 0; j < 3; j++)
+				ofs[j] = (planes[i].normal[j] < 0.0f) ? maxs[j] : mins[j];
+			dist = planes[i].dist - DotProduct (ofs, planes[i].normal);
+		}
+		else
+		{
+			dist = planes[i].dist;
+		}
+		d1 = DotProduct (p1, planes[i].normal) - dist;
+		d2 = DotProduct (p2, planes[i].normal) - dist;
+
+		if (d2 > 0.0f)
+			getout = true;
+		if (d1 > 0.0f)
+			startout = true;
+		if (d1 > 0.0f && d2 >= d1)
+			return;
+		if (d1 <= 0.0f && d2 <= 0.0f)
+			continue;
+
+		if (d1 > d2)
+		{
+			float f = (d1 - 0.03125f) / (d1 - d2);
+			if (f > enterfrac)
+			{
+				enterfrac = f;
+				clip_idx = i;
+			}
+		}
+		else
+		{
+			float f = (d1 + 0.03125f) / (d1 - d2);
+			if (f < leavefrac)
+				leavefrac = f;
+		}
+	}
+
+	if (!startout)
+	{
+		trace->startsolid = true;
+		if (!getout)
+			trace->allsolid = true;
+		return;
+	}
+	if (enterfrac < leavefrac)
+	{
+		if (enterfrac > -1.0f && enterfrac < trace->fraction)
+		{
+			if (enterfrac < 0.0f)
+				enterfrac = 0.0f;
+			trace->fraction = enterfrac;
+			VectorCopy (planes[clip_idx].normal, trace->plane.normal);
+			trace->plane.dist = planes[clip_idx].dist;
+			trace->contents = contents;
+		}
+	}
+}
+
+static void Check_TraceBitExact (const vec3_t start, const vec3_t end,
+	const vec3_t mins, const vec3_t maxs,
+	const ref_plane_t *b0_planes, int b0_count,
+	const ref_plane_t *b1_planes, int b1_count)
+{
+	vec3_t	s, e, mn, mx;
+	trace_t	got, ref;
+	qboolean	ispoint;
+	int		k;
+
+	VectorCopy (start, s);
+	VectorCopy (end, e);
+	VectorCopy (mins, mn);
+	VectorCopy (maxs, mx);
+
+	got = CM_BoxTrace (s, e, mn, mx, 0, MASK_SOLID);
+
+	memset (&ref, 0, sizeof(ref));
+	ref.fraction = 1.0f;
+	ispoint = (mn[0] == 0.0f && mn[1] == 0.0f && mn[2] == 0.0f &&
+		mx[0] == 0.0f && mx[1] == 0.0f && mx[2] == 0.0f) ? true : false;
+
+	Ref_ClipBoxToBrush (mn, mx, s, e, ispoint, b0_planes, b0_count, CONTENTS_SOLID, &ref);
+	Ref_ClipBoxToBrush (mn, mx, s, e, ispoint, b1_planes, b1_count, CONTENTS_SOLID, &ref);
+
+	if (ref.fraction == 1.0f)
+	{
+		VectorCopy (e, ref.endpos);
+	}
+	else
+	{
+		for (k = 0; k < 3; k++)
+			ref.endpos[k] = s[k] + ref.fraction * (e[k] - s[k]);
+	}
+
+	CHECK (got.startsolid == ref.startsolid);
+	CHECK (got.allsolid == ref.allsolid);
+	CHECK (Q_FloatToUInt32 (got.fraction) == Q_FloatToUInt32 (ref.fraction));
+	CHECK (got.contents == ref.contents);
+	if (ref.fraction < 1.0f && !ref.startsolid)
+	{
+		CHECK (Q_FloatToUInt32 (got.plane.normal[0]) == Q_FloatToUInt32 (ref.plane.normal[0]));
+		CHECK (Q_FloatToUInt32 (got.plane.normal[1]) == Q_FloatToUInt32 (ref.plane.normal[1]));
+		CHECK (Q_FloatToUInt32 (got.plane.normal[2]) == Q_FloatToUInt32 (ref.plane.normal[2]));
+		CHECK (Q_FloatToUInt32 (got.plane.dist) == Q_FloatToUInt32 (ref.plane.dist));
+		CHECK (Q_FloatToUInt32 (got.endpos[0]) == Q_FloatToUInt32 (ref.endpos[0]));
+		CHECK (Q_FloatToUInt32 (got.endpos[1]) == Q_FloatToUInt32 (ref.endpos[1]));
+		CHECK (Q_FloatToUInt32 (got.endpos[2]) == Q_FloatToUInt32 (ref.endpos[2]));
+	}
+}
+
+static void Test_ClipBoxToBrushAxialAndDiagonal (void)
+{
+	/*
+	 * Synthetic IBSP with REAL qbsp axial plane types:
+	 *   Negative axial brush faces carry type = PLANE_X/Y/Z (0/1/2) AND signbits = (1 << type)!
+	 *   Brush 0: solid cube [-64..64, -64..64, -64..64] (all 6 faces with type 0/1/2)
+	 *   Brush 1: beveled solid [160..288, -64..64, -64..64] with axial + 3 diagonal faces
+	 */
+	const float inv_sqrt2 = 0.70710678f;
+	dplane_t		planes[16];
+	dbrushside_t	bsides[14];
+	dbrush_t		brushes[2];
+	unsigned short	leafbrushes[2] = { 0, 1 };
+	dnode_t			node;
+	dleaf_t			leafs[3];
+	dmodel_t		mod;
+	texinfo_t		tex;
+	darea_t			areas[2];
+	dareaportal_t	ap;
+	struct { dvis_t v; byte pad[4]; } vis;
+	const char		ent[] = "{\"classname\" \"worldspawn\"}\n";
+	ref_plane_t		b0_ref[6];
+	ref_plane_t		b1_ref[8];
+	test_bsp_t		bsp;
+	uint32			checksum = 0;
+	int				i;
+
+	vec3_t	pt_mins = { 0.0f, 0.0f, 0.0f };
+	vec3_t	pt_maxs = { 0.0f, 0.0f, 0.0f };
+	/* Asymmetric Kingpin standing player box: mins.z=-24 != -maxs.z (-48) */
+	vec3_t	box_mins = { -16.0f, -16.0f, -24.0f };
+	vec3_t	box_maxs = {  16.0f,  16.0f,  48.0f };
+
+	memset (planes, 0, sizeof(planes));
+	memset (bsides, 0, sizeof(bsides));
+	memset (brushes, 0, sizeof(brushes));
+	memset (&node, 0, sizeof(node));
+	memset (leafs, 0, sizeof(leafs));
+	memset (&mod, 0, sizeof(mod));
+	memset (&tex, 0, sizeof(tex));
+	memset (areas, 0, sizeof(areas));
+	memset (&ap, 0, sizeof(ap));
+	memset (&vis, 0, sizeof(vis));
+
+	/* Plane 0: BSP node split x = 512 (positive axial +X, signbits = 0) */
+	planes[0].normal[0] = 1.0f; planes[0].dist = 512.0f; planes[0].type = PLANE_X;
+
+	/* Brush 0 planes [1..6]: cube [-64..64]^3 using qbsp's real PLANE_X/Y/Z on BOTH + and - faces */
+	planes[1].normal[0] =  1.0f; planes[1].dist =  64.0f; planes[1].type = PLANE_X; /* +X, signbits=0 */
+	planes[2].normal[0] = -1.0f; planes[2].dist =  64.0f; planes[2].type = PLANE_X; /* -X, signbits=1 */
+	planes[3].normal[1] =  1.0f; planes[3].dist =  64.0f; planes[3].type = PLANE_Y; /* +Y, signbits=0 */
+	planes[4].normal[1] = -1.0f; planes[4].dist =  64.0f; planes[4].type = PLANE_Y; /* -Y, signbits=2 */
+	planes[5].normal[2] =  1.0f; planes[5].dist =  64.0f; planes[5].type = PLANE_Z; /* +Z, signbits=0 */
+	planes[6].normal[2] = -1.0f; planes[6].dist =  64.0f; planes[6].type = PLANE_Z; /* -Z, signbits=4 */
+
+	/* Brush 1 planes [7..14]: axial shell [160..288, -64..64, -64..64] + 3 diagonal bevels */
+	planes[7].normal[0]  =  1.0f; planes[7].dist  =  288.0f; planes[7].type  = PLANE_X;
+	planes[8].normal[0]  = -1.0f; planes[8].dist  = -160.0f; planes[8].type  = PLANE_X; /* x >= 160 */
+	planes[9].normal[1]  =  1.0f; planes[9].dist  =   64.0f; planes[9].type  = PLANE_Y;
+	planes[10].normal[1] = -1.0f; planes[10].dist =   64.0f; planes[10].type = PLANE_Y;
+	planes[11].normal[2] = -1.0f; planes[11].dist =   64.0f; planes[11].type = PLANE_Z;
+	/* Diagonal 1 (+X, +Z ramp): (x - 224)*0.707 + z*0.707 <= 32 => x*0.707 + z*0.707 <= 224*0.707 + 32 */
+	planes[12].normal[0] = inv_sqrt2; planes[12].normal[1] = 0.0f; planes[12].normal[2] = inv_sqrt2;
+	planes[12].dist = 224.0f * inv_sqrt2 + 32.0f;
+	planes[12].type = PLANE_ANYX;
+	/* Diagonal 2 (-X, -Y bevel, signbits = 3): (-x + 224)*0.707 + (-y)*0.707 <= 64 */
+	planes[13].normal[0] = -inv_sqrt2; planes[13].normal[1] = -inv_sqrt2; planes[13].normal[2] = 0.0f;
+	planes[13].dist = -224.0f * inv_sqrt2 + 64.0f;
+	planes[13].type = PLANE_ANYY;
+	/* Diagonal 3 (+Y, -Z bevel, signbits = 4): y*0.6 - z*0.8 <= 60 */
+	planes[14].normal[0] = 0.0f; planes[14].normal[1] = 0.6f; planes[14].normal[2] = -0.8f;
+	planes[14].dist = 60.0f;
+	planes[14].type = PLANE_ANYZ;
+
+	for (i = 0; i < 6; i++)
+	{
+		bsides[i].planenum = (unsigned short)(1 + i);
+		bsides[i].texinfo = 0;
+		VectorCopy (planes[1 + i].normal, b0_ref[i].normal);
+		b0_ref[i].dist = planes[1 + i].dist;
+	}
+	for (i = 0; i < 8; i++)
+	{
+		bsides[6 + i].planenum = (unsigned short)(7 + i);
+		bsides[6 + i].texinfo = 0;
+		VectorCopy (planes[7 + i].normal, b1_ref[i].normal);
+		b1_ref[i].dist = planes[7 + i].dist;
+	}
+
+	brushes[0].firstside = 0; brushes[0].numsides = 6; brushes[0].contents = CONTENTS_SOLID;
+	brushes[1].firstside = 6; brushes[1].numsides = 8; brushes[1].contents = CONTENTS_SOLID;
+
+	node.planenum = 0;
+	node.children[0] = -3; /* leaf 2 (empty, x >= 512) */
+	node.children[1] = -2; /* leaf 1 (brushes 0 & 1, x < 512) */
+
+	leafs[0].contents = CONTENTS_SOLID; leafs[0].cluster = -1;
+	leafs[1].contents = CONTENTS_SOLID; leafs[1].cluster = 0; leafs[1].area = 1;
+	leafs[1].firstleafbrush = 0; leafs[1].numleafbrushes = 2;
+	leafs[2].contents = 0; leafs[2].cluster = 0; leafs[2].area = 1;
+
+	VectorSet (mod.mins, -512, -512, -512);
+	VectorSet (mod.maxs,  512,  512,  512);
+	mod.headnode = 0;
+	strcpy (tex.texture, "base");
+
+	vis.v.numclusters = 1;
+	vis.v.bitofs[0][0] = sizeof(dvis_t);
+	vis.v.bitofs[0][1] = sizeof(dvis_t);
+	vis.pad[0] = 0xff;
+
+	TestBsp_Init (&bsp);
+	TestBsp_AddLump (&bsp, LUMP_ENTITIES, ent, (int)sizeof(ent));
+	TestBsp_AddLump (&bsp, LUMP_PLANES, planes, 15 * (int)sizeof(dplane_t));
+	TestBsp_AddLump (&bsp, LUMP_TEXINFO, &tex, (int)sizeof(texinfo_t));
+	TestBsp_AddLump (&bsp, LUMP_NODES, &node, (int)sizeof(dnode_t));
+	TestBsp_AddLump (&bsp, LUMP_LEAFS, leafs, 3 * (int)sizeof(dleaf_t));
+	TestBsp_AddLump (&bsp, LUMP_LEAFBRUSHES, leafbrushes, (int)sizeof(leafbrushes));
+	TestBsp_AddLump (&bsp, LUMP_BRUSHES, brushes, 2 * (int)sizeof(dbrush_t));
+	TestBsp_AddLump (&bsp, LUMP_BRUSHSIDES, bsides, 14 * (int)sizeof(dbrushside_t));
+	TestBsp_AddLump (&bsp, LUMP_MODELS, &mod, (int)sizeof(dmodel_t));
+	TestBsp_AddLump (&bsp, LUMP_AREAS, areas, 2 * (int)sizeof(darea_t));
+	TestBsp_AddLump (&bsp, LUMP_AREAPORTALS, &ap, (int)sizeof(dareaportal_t));
+	TestBsp_AddLump (&bsp, LUMP_VISIBILITY, &vis, (int)sizeof(vis));
+
+	g_test_bsp_buf = bsp.data;
+	g_test_bsp_len = bsp.len;
+	CM_LoadMap ("maps/test_axial.bsp", false, &checksum);
+
+	/* 5a. ALL 6 axial directions (+X, -X, +Y, -Y, +Z, -Z): point AND asymmetric player box */
+	{
+		static const struct {
+			vec3_t	start;
+			vec3_t	end;
+			float	exp_nx, exp_ny, exp_nz;
+			float	exp_pt_hit;
+			float	exp_box_hit;
+			int		axis;
+		} axial_cases[6] = {
+			/* Hit +X face (x=+64): point stops at 64+eps, box(min.x=-16) stops at 80+eps */
+			{ {  140.0f,   0.0f,   0.0f }, {  0.0f,   0.0f,   0.0f },  1.0f,  0.0f,  0.0f,  64.0f,  80.0f, 0 },
+			/* Hit -X face (x=-64): point stops at -64-eps, box(max.x=+16) stops at -80-eps */
+			{ { -140.0f,   0.0f,   0.0f }, {  0.0f,   0.0f,   0.0f }, -1.0f,  0.0f,  0.0f, -64.0f, -80.0f, 0 },
+			/* Hit +Y face (y=+64) */
+			{ {    0.0f, 140.0f,   0.0f }, {  0.0f,   0.0f,   0.0f },  0.0f,  1.0f,  0.0f,  64.0f,  80.0f, 1 },
+			/* Hit -Y face (y=-64) */
+			{ {    0.0f,-140.0f,   0.0f }, {  0.0f,   0.0f,   0.0f },  0.0f, -1.0f,  0.0f, -64.0f, -80.0f, 1 },
+			/* Hit +Z floor top (z=+64): box(min.z=-24) stops at +88+eps */
+			{ {    0.0f,   0.0f, 160.0f }, {  0.0f,   0.0f,   0.0f },  0.0f,  0.0f,  1.0f,  64.0f,  88.0f, 2 },
+			/* Hit -Z ceiling underside (z=-64): box(max.z=+48) stops at -112-eps */
+			{ {    0.0f,   0.0f,-180.0f }, {  0.0f,   0.0f,   0.0f },  0.0f,  0.0f, -1.0f, -64.0f,-112.0f, 2 }
+		};
+
+		for (i = 0; i < 6; i++)
+		{
+			vec3_t s, e;
+			trace_t tr_pt, tr_box;
+			VectorCopy (axial_cases[i].start, s);
+			VectorCopy (axial_cases[i].end, e);
+
+			/* Bit-exact oracle parity for both point and asymmetric box */
+			Check_TraceBitExact (s, e, pt_mins, pt_maxs, b0_ref, 6, b1_ref, 8);
+			Check_TraceBitExact (s, e, box_mins, box_maxs, b0_ref, 6, b1_ref, 8);
+
+			/* Explicit hit & geometry assertions (would fail catastrophically on broken -X/-Y/-Z shortcut) */
+			tr_pt = CM_BoxTrace (s, e, pt_mins, pt_maxs, 0, MASK_SOLID);
+			CHECK (!tr_pt.startsolid && !tr_pt.allsolid);
+			CHECK (tr_pt.fraction > 0.0f && tr_pt.fraction < 1.0f);
+			CHECK (tr_pt.contents == CONTENTS_SOLID);
+			CHECK (tr_pt.plane.normal[0] == axial_cases[i].exp_nx);
+			CHECK (tr_pt.plane.normal[1] == axial_cases[i].exp_ny);
+			CHECK (tr_pt.plane.normal[2] == axial_cases[i].exp_nz);
+			CHECK (NearFloat (tr_pt.endpos[axial_cases[i].axis], axial_cases[i].exp_pt_hit, 0.1f));
+
+			tr_box = CM_BoxTrace (s, e, box_mins, box_maxs, 0, MASK_SOLID);
+			CHECK (!tr_box.startsolid && !tr_box.allsolid);
+			CHECK (tr_box.fraction > 0.0f && tr_box.fraction < 1.0f);
+			CHECK (tr_box.contents == CONTENTS_SOLID);
+			CHECK (tr_box.plane.normal[0] == axial_cases[i].exp_nx);
+			CHECK (tr_box.plane.normal[1] == axial_cases[i].exp_ny);
+			CHECK (tr_box.plane.normal[2] == axial_cases[i].exp_nz);
+			CHECK (NearFloat (tr_box.endpos[axial_cases[i].axis], axial_cases[i].exp_box_hit, 0.1f));
+		}
+	}
+
+	/* 5b. Kingpin floor landing -> CM_TestBoxInBrush sanity -> horizontal walk & jump off floor */
+	{
+		vec3_t drop_s = { 0.0f, 0.0f, 98.0f };
+		vec3_t drop_e = { 0.0f, 0.0f, 80.0f };
+		vec3_t walk_e, jump_e;
+		trace_t land_tr, pos_tr, walk_tr, jump_tr;
+
+		land_tr = CM_BoxTrace (drop_s, drop_e, box_mins, box_maxs, 0, MASK_SOLID);
+		CHECK (!land_tr.startsolid && !land_tr.allsolid);
+		CHECK (land_tr.fraction > 0.0f && land_tr.fraction < 1.0f);
+		CHECK (land_tr.plane.normal[2] == 1.0f);
+		CHECK (NearFloat (land_tr.endpos[2], 88.03125f, 0.05f));
+
+		/* Position test at landed spot (mirrors PM_GoodPosition -> CM_TestBoxInBrush) must NOT be solid */
+		pos_tr = CM_BoxTrace (land_tr.endpos, land_tr.endpos, box_mins, box_maxs, 0, MASK_SOLID);
+		CHECK (!pos_tr.startsolid && !pos_tr.allsolid);
+
+		/* Horizontal walk along the floor must succeed freely (fraction == 1.0) */
+		VectorCopy (land_tr.endpos, walk_e);
+		walk_e[0] += 48.0f;
+		walk_e[1] -= 32.0f;
+		walk_tr = CM_BoxTrace (land_tr.endpos, walk_e, box_mins, box_maxs, 0, MASK_SOLID);
+		CHECK (!walk_tr.startsolid && !walk_tr.allsolid);
+		CHECK (walk_tr.fraction == 1.0f);
+
+		/* Upward jump off floor must succeed freely */
+		VectorCopy (land_tr.endpos, jump_e);
+		jump_e[2] += 40.0f;
+		jump_tr = CM_BoxTrace (land_tr.endpos, jump_e, box_mins, box_maxs, 0, MASK_SOLID);
+		CHECK (!jump_tr.startsolid && !jump_tr.allsolid);
+		CHECK (jump_tr.fraction == 1.0f);
+	}
+
+	/* 5c. Grazing misses, startsolid-only, allsolid, and all 3 diagonal planes (Brush 1) */
+	{
+		static const vec3_t pairs[][2] = {
+			/* Misses outside every face */
+			{ {  90.0f, -90.0f,   0.0f }, {  90.0f,  90.0f,   0.0f } },
+			{ { -90.0f, -90.0f,   0.0f }, { -90.0f,  90.0f,   0.0f } },
+			{ { -90.0f,   0.0f, -120.0f }, {  90.0f,  0.0f, -120.0f } },
+			/* Start inside Brush 0 moving out (startsolid=1, allsolid=0) */
+			{ {   0.0f,   0.0f,   0.0f }, { 140.0f,   0.0f,   0.0f } },
+			{ {   0.0f,   0.0f,   0.0f }, {-140.0f,   0.0f,   0.0f } },
+			{ {   0.0f,   0.0f,   0.0f }, {   0.0f,   0.0f,-160.0f } },
+			/* Wholly inside Brush 0 (startsolid=1, allsolid=1) */
+			{ { -10.0f, -10.0f, -10.0f }, {  10.0f,  10.0f,  10.0f } },
+			/* Diagonal 1 (+X,+Z ramp on Brush 1) */
+			{ { 300.0f,   0.0f, 120.0f }, { 200.0f,   0.0f, -20.0f } },
+			/* Diagonal 2 (-X,-Y bevel on Brush 1, signbits=3) */
+			{ { 120.0f,-120.0f, -20.0f }, { 240.0f,   0.0f, -20.0f } },
+			/* Diagonal 3 (+Y,-Z bevel on Brush 1, signbits=4) */
+			{ { 224.0f, 120.0f,-140.0f }, { 224.0f,   0.0f,   0.0f } },
+			/* Axial -X face of Brush 1 (x = 160, dist = -160) */
+			{ { 100.0f,  20.0f, -20.0f }, { 220.0f,  20.0f, -20.0f } }
+		};
+		size_t n = sizeof(pairs) / sizeof(pairs[0]);
+		size_t p;
+
+		for (p = 0; p < n; p++)
+		{
+			Check_TraceBitExact (pairs[p][0], pairs[p][1], pt_mins, pt_maxs, b0_ref, 6, b1_ref, 8);
+			Check_TraceBitExact (pairs[p][0], pairs[p][1], box_mins, box_maxs, b0_ref, 6, b1_ref, 8);
+		}
+	}
+
+	g_test_bsp_buf = NULL;
+	g_test_bsp_len = 0;
+	CM_PurgeVisCache ();
+	TestBsp_Free (&bsp);
+}
+
 int main (void)
 {
 	InitStubCvars ();
@@ -788,6 +1260,7 @@ int main (void)
 	Test_WallClockRateLimiter ();
 	Test_VirtualAntilag ();
 	Test_AdaptiveVisCache ();
+	Test_ClipBoxToBrushAxialAndDiagonal ();
 
 	if (g_failures == 0)
 	{
