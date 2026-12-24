@@ -91,6 +91,7 @@
     <ClCompile Include="server\sv_game.c" />
     <ClCompile Include="server\sv_init.c" />
     <ClCompile Include="server\sv_main.c" />
+    <ClCompile Include="server\sv_security.c" />
     <ClCompile Include="server\sv_send.c" />
     <ClCompile Include="server\sv_user.c" />
     <ClCompile Include="server\sv_world.c" />
@@ -105,6 +106,8 @@
     <ClInclude Include="game\q_shared.h" />
     <ClInclude Include="qcommon\qcommon.h" />
     <ClInclude Include="server\server.h" />
+    <ClInclude Include="server\sv_perf.h" />
+    <ClInclude Include="server\sv_security.h" />
     <ClInclude Include="zlib\zlib.h" />
   </ItemGroup>
   <ItemGroup>

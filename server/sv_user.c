@@ -41,7 +41,6 @@ char	svBeginStuffString[1100];
 // MH: these functions are present in msvcrt.dll
 #define stat _stati64
 #define fstat _fstati64
-extern void NET_InterruptSleep (void);
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -211,9 +210,7 @@ finish:
 	d->state = comp_ok ? DLCACHE_DONE : DLCACHE_FAILED;
 	DL_PoolUnlock ();
 
-#ifdef _WIN32
 	NET_InterruptSleep ();
-#endif
 }
 
 #ifdef _WIN32
@@ -1776,6 +1773,7 @@ void SV_ClientBegin (client_t *cl)
 	// MH: reset client-private entity information
 	if (cl->entity_state)
 		memset (cl->entity_state, 0, sizeof(*cl->entity_state) * MAX_EDICTS);
+	cl->num_dirty_ents = 0;
 
 	// MH: write serverdata to client demo
 	if (cl->demofile)

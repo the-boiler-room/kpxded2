@@ -1788,7 +1788,7 @@ void SV_BuildClientFrame (client_t *client)
 	uint64					prev_vis[(MAX_EDICTS + 63) / 64];
 
 	clent = client->edict;
-	if (!clent->client)
+	if (!clent->client || !client->entity_state)
 		return;		// not in game yet
 
 	entmask = client->num_entities - 1;

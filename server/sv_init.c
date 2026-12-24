@@ -22,8 +22,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef _WIN32
 #include <process.h>
-#else
-#include <unistd.h>
 #endif
 
 extern	time_t	server_start_time;
@@ -799,20 +797,6 @@ void SV_InitGame (void)
 	// init network stuff
 	if (maxclients->intvalue > 1)
 		NET_Config (NET_SERVER);
-
-	// Stagger initial tick phase by PID hash so co-located VPS servers do not wake in lockstep
-	if (dedicated->intvalue)
-	{
-		uint32 pid =
-#ifdef _WIN32
-			(uint32)_getpid ();
-#else
-			(uint32)getpid ();
-#endif
-		int64 phase_us = SV_TickClock_PidPhaseUs (sv_fps->intvalue > 0 ? sv_fps->intvalue : 10, pid);
-		if (phase_us > 0)
-			NET_SleepUs (phase_us);
-	}
 
 	// init game
 	SV_InitGameProgs ();

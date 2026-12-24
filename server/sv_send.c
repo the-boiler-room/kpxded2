@@ -732,7 +732,7 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 			byte *data = MSG_GetData();
 			uint16 e;
 			memcpy(&e, data + 1, sizeof(e));
-			if (e < ge->num_edicts)
+			if (e < ge->num_edicts && client->entity_state)
 			{
 				if (!client->entity_state[e].muzzleflash && !client->entity_state[e].event)
 					SV_MarkDirtyEntityState (client, e);
@@ -972,7 +972,7 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 				}
 
 				// MH: always send position if entity is hidden because client doesn't know where it is
-				if (client->entity_state[ent].hidden == 2)
+				if (client->entity_state && client->entity_state[ent].hidden == 2)
 					clientflags |= SND_POS;
 
 				//server side attenuation calculations, used on doors/plats to avoid multicasting over entire map
@@ -1675,30 +1675,7 @@ doneframe:
 	}
 
 	// debit wall-clock token bucket and update rolling 1-second byte rate
-	{
-		int64 now_us = Sys_Microseconds ();
-		double dt;
-
-		client->rate_tokens -= (double)msg.cursize;
-
-		if (!client->rate_ewma_us)
-		{
-			client->rate_ewma_us = now_us;
-			client->rate_bps_ewma = (double)msg.cursize;
-		}
-		else
-		{
-			dt = (double)(now_us - client->rate_ewma_us) * 1e-6;
-			if (dt < 0.0)
-				dt = 0.0;
-			if (dt >= 1.0)
-				client->rate_bps_ewma = (double)msg.cursize;
-			else
-				client->rate_bps_ewma = client->rate_bps_ewma * (1.0 - dt) + (double)msg.cursize;
-			client->rate_ewma_us = now_us;
-		}
-		client->message_total = (int)client->rate_bps_ewma;
-	}
+	SV_RateBucket_Debit (client, msg.cursize, Sys_Microseconds ());
 
 	// keep legacy slot updated for diagnostics
 	client->message_size[sv.framenum % RATE_MESSAGES] = msg.cursize;
@@ -1734,63 +1711,11 @@ and this snapshot should be suppressed.
 */
 static qboolean SV_RateDrop (client_t *c)
 {
-	int64	now_us;
-	int64	dt_us;
-	int		rate;
-	int		burst;
-
 	// never drop over the loopback
 	if (NET_IsLocalHost (&c->netchan.remote_address))
 		return false;
 
-	rate = c->rate;
-	if (rate < 1000)
-		rate = 1000;
-
-	burst = rate / 5;
-	if (burst < 1400)
-		burst = 1400;
-	else if (burst > 4096)
-		burst = 4096;
-
-	now_us = Sys_Microseconds ();
-	if (!c->rate_last_us || (now_us - c->rate_last_us) > 10000000LL)
-	{
-		c->rate_last_us = now_us;
-		c->rate_tokens = (double)burst;
-		c->rate_ewma_us = now_us;
-		c->rate_bps_ewma = 0.0;
-		c->message_total = 0;
-		return false;
-	}
-
-	dt_us = now_us - c->rate_last_us;
-	if (dt_us > 0)
-	{
-		c->rate_tokens += (double)rate * ((double)dt_us * 1e-6);
-		if (c->rate_tokens > (double)burst)
-			c->rate_tokens = (double)burst;
-		c->rate_last_us = now_us;
-	}
-
-	if (c->rate_ewma_us)
-	{
-		double dt = (double)(now_us - c->rate_ewma_us) * 1e-6;
-		if (dt >= 1.0)
-			c->rate_bps_ewma = 0.0;
-		else if (dt > 0.0)
-			c->rate_bps_ewma *= (1.0 - dt);
-		c->rate_ewma_us = now_us;
-		c->message_total = (int)c->rate_bps_ewma;
-	}
-
-	if (c->rate_tokens < 0.0)
-	{
-		c->surpressCount++;
-		return true;
-	}
-
-	return false;
+	return SV_RateBucket_ShouldDrop (c, Sys_Microseconds ());
 }
 
 static int SV_CollectActiveEntityEvents (int *event_ents, byte *event_vals)
@@ -1819,6 +1744,9 @@ static void SV_SetClientEntityEvents (client_t *cl, const int *event_ents, const
 	if ((svs.game_features & GMF_CLIENTNOENTS) && cl->edict->client->noents)
 		return;
 #endif
+
+	if (!cl->entity_state)
+		return;
 
 	for (i = 0; i < num_events; i++)
 	{

@@ -6,8 +6,7 @@
 #define _SV_PERF_H
 
 /*
- * Active client inside ge->ClientThink (defined in sv_user.c on sec-wd;
- * defined in sv_init.c for standalone core-perf builds until merge).
+ * Active client inside ge->ClientThink (defined in server/sv_user.c).
  * Used to prevent bogus victim-ping antilag rewinds during MDX_HitCheck.
  */
 extern client_t *sv_thinking_client;
@@ -139,6 +138,93 @@ Q_INLINE void SV_TickClock_Advance (sv_tick_clock_t *clk, int64 now_us)
 		clk->base_us = now_us;
 		clk->tick_index = 1;
 	}
+}
+
+/*
+ * Wall-clock token-bucket rate limiter (sv_fps-independent) with proportional
+ * burst clamp(rate / 5, 1400, 4096) and rolling 1-second EWMA for packetdup.
+ */
+Q_INLINE int SV_RateBucket_Burst (int rate)
+{
+	int burst;
+	if (rate < 1000)
+		rate = 1000;
+	burst = rate / 5;
+	if (burst < 1400)
+		burst = 1400;
+	else if (burst > 4096)
+		burst = 4096;
+	return burst;
+}
+
+Q_INLINE qboolean SV_RateBucket_ShouldDrop (client_t *c, int64 now_us)
+{
+	int64	dt_us;
+	int		rate = c->rate < 1000 ? 1000 : c->rate;
+	int		burst = SV_RateBucket_Burst (rate);
+
+	if (!c->rate_last_us || (now_us - c->rate_last_us) > 10000000LL)
+	{
+		c->rate_last_us = now_us;
+		c->rate_tokens = (double)burst;
+		c->rate_ewma_us = now_us;
+		c->rate_bps_ewma = 0.0;
+		c->message_total = 0;
+		return false;
+	}
+
+	dt_us = now_us - c->rate_last_us;
+	if (dt_us > 0)
+	{
+		c->rate_tokens += (double)rate * ((double)dt_us * 1e-6);
+		if (c->rate_tokens > (double)burst)
+			c->rate_tokens = (double)burst;
+		c->rate_last_us = now_us;
+	}
+
+	if (c->rate_ewma_us)
+	{
+		double dt = (double)(now_us - c->rate_ewma_us) * 1e-6;
+		if (dt >= 1.0)
+			c->rate_bps_ewma = 0.0;
+		else if (dt > 0.0)
+			c->rate_bps_ewma *= (1.0 - dt);
+		c->rate_ewma_us = now_us;
+		c->message_total = (int)c->rate_bps_ewma;
+	}
+
+	if (c->rate_tokens < 0.0)
+	{
+		c->surpressCount++;
+		return true;
+	}
+
+	return false;
+}
+
+Q_INLINE void SV_RateBucket_Debit (client_t *c, int bytes, int64 now_us)
+{
+	double dt;
+
+	c->rate_tokens -= (double)bytes;
+
+	if (!c->rate_ewma_us)
+	{
+		c->rate_ewma_us = now_us;
+		c->rate_bps_ewma = (double)bytes;
+	}
+	else
+	{
+		dt = (double)(now_us - c->rate_ewma_us) * 1e-6;
+		if (dt < 0.0)
+			dt = 0.0;
+		if (dt >= 1.0)
+			c->rate_bps_ewma = (double)bytes;
+		else
+			c->rate_bps_ewma = c->rate_bps_ewma * (1.0 - dt) + (double)bytes;
+		c->rate_ewma_us = now_us;
+	}
+	c->message_total = (int)c->rate_bps_ewma;
 }
 
 #endif /* _SV_PERF_H */

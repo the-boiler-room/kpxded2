@@ -552,6 +552,7 @@ void				NET_InterruptSleep (void);
 void				NET_BeginSendBatch (void);
 void				NET_FlushSendBatch (void);
 void				CM_PurgeVisCache (void);
+size_t				CM_VisCacheBytes (void);
 void	Sys_Mkdir (char *path);
 void	Sys_DebugBreak (void);
 

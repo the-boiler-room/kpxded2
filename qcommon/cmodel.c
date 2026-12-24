@@ -1896,6 +1896,15 @@ void CM_PurgeVisCache (void)
 	vis_cache_ready = false;
 }
 
+size_t CM_VisCacheBytes (void)
+{
+	if (!vis_cache_ready || vis_cache_slots <= 0 || vis_rowstride <= 0)
+		return 0;
+	if (vis_cache_flat)
+		return (size_t)vis_cache_slots * (size_t)vis_rowstride * 2;
+	return (size_t)vis_cache_slots * ((size_t)vis_rowstride + sizeof(int)) * 2;
+}
+
 static void CM_DecompressClusterRow (int cluster, int which, byte *dst)
 {
 	if (vis_rowstride > vis_rowbytes)

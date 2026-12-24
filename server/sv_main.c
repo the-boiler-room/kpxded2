@@ -20,6 +20,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "server.h"
 #include "../geoip/maxminddb.h"
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #define	HEARTBEAT_SECONDS	300
 
@@ -3437,6 +3442,12 @@ SV_Frame
 void SV_Frame (int msec)
 {
 	static int was_idle; // MH: ignore msec when coming out of idle mode
+	static sv_tick_clock_t sv_tick_clock;
+	static int sv_tick_spawncount = -1;
+	int prev_was_idle;
+	int sfps;
+	int64 now_us;
+	int64 rem_us;
 
 #ifndef DEDICATED_ONLY
 	time_before_game = time_after_game = 0;
@@ -3445,6 +3456,7 @@ void SV_Frame (int msec)
 	// if server is not active, do nothing
 	if (!svs.initialized)
 	{
+		sv_tick_spawncount = -1;
 		//DERP DERP only do this when not running a god damn client!!
 		if (dedicated->intvalue)
 		{
@@ -3461,8 +3473,11 @@ void SV_Frame (int msec)
 		return;
 	}
 
+	sfps = sv_fps->intvalue > 0 ? sv_fps->intvalue : 10;
+
 	// MH: ignore msec when coming out of idle mode
-	if (was_idle)
+	prev_was_idle = was_idle;
+	if (prev_was_idle)
 		msec = 0;
 	was_idle = g_idle->intvalue;
 
@@ -3482,15 +3497,55 @@ void SV_Frame (int msec)
 
 	// get packets from clients
 	SV_ReadPackets ();
+	if (!svs.initialized)
+		return;
+
+	// Rational microsecond tick pacer with non-blocking PID phase staggering
+	now_us = Sys_Microseconds ();
+	if (!g_idle->intvalue && !sv_timedemo->intvalue)
+	{
+		if (sv_tick_clock.fps != sfps || sv_tick_spawncount != svs.spawncount || prev_was_idle)
+		{
+			uint32 pid =
+#ifdef _WIN32
+				(uint32)_getpid ();
+#else
+				(uint32)getpid ();
+#endif
+			if (sv_tick_spawncount == -1)
+			{
+				// First server boot: stagger initial tick phase by PID hash so VPS fleets do not wake in lockstep
+				SV_TickClock_Reset (&sv_tick_clock, now_us, sfps, pid);
+			}
+			else
+			{
+				// Map change, sv_fps change, or exit from idle: start next tick cleanly without catch-up burst
+				sv_tick_clock.fps = sfps;
+				sv_tick_clock.phase_us = SV_TickClock_PidPhaseUs (sfps, pid);
+				sv_tick_clock.base_us = now_us;
+				sv_tick_clock.tick_index = 1;
+			}
+			sv_tick_spawncount = svs.spawncount;
+		}
+		rem_us = SV_TickClock_RemainingUs (&sv_tick_clock, now_us);
+	}
+	else
+	{
+		rem_us = 0;
+	}
 
 	// move autonomous things around if enough time has passed
-	if (!sv_timedemo->intvalue && svs.realtime < sv.time)
+	if (g_idle->intvalue || (!sv_timedemo->intvalue && rem_us > 0))
 	{
-		// never let the time get too far off
-		if (sv.time - svs.realtime > (1000 / sv_fps->intvalue))
+		if (!g_idle->intvalue)
 		{
-			// MH: don't bother logging this (sv_showclamp) as it happens at the start of every map
-			svs.realtime = sv.time - (1000 / sv_fps->intvalue);
+			int tick_ms = 1000 / sfps;
+			int rem_ms = (int)((rem_us + 500LL) / 1000LL);
+			if (rem_ms > tick_ms)
+				rem_ms = tick_ms;
+			if (rem_ms < 1)
+				rem_ms = 1;
+			svs.realtime = sv.time - rem_ms;
 		}
 
 #if !KINGPIN
@@ -3515,11 +3570,11 @@ void SV_Frame (int msec)
 		Sys_ReleaseConsoleMutex();
 #endif
 
-		// MH: sleep until next heartbeat in idle mode
+		// MH: sleep until next heartbeat in idle mode, or exact sub-ms deadline when active
 		if (g_idle->intvalue)
 			NET_Sleep (public_server->intvalue ? svs.last_heartbeat + HEARTBEAT_SECONDS*1000 - curtime : 0x7fffffff);
 		else
-			NET_Sleep (sv.time - svs.realtime);
+			NET_SleepUs (rem_us);
 
 #ifdef _WIN32
 		// MH: retake mutex
@@ -3530,10 +3585,18 @@ void SV_Frame (int msec)
 	}
 
 	{
-		// MH: measure frame delay
-		int d = svs.realtime - sv.time;
-		int i = (sv.framenum / sv_fps->intvalue) % 30;
-		if (!(sv.framenum % sv_fps->intvalue))
+		// MH: measure frame delay from exact rational microsecond deadline
+		int d = 0;
+		int i = (sv.framenum / sfps) % 30;
+		if (!sv_timedemo->intvalue)
+		{
+			int64 late_us = now_us - SV_TickClock_DeadlineUs (&sv_tick_clock);
+			if (late_us > 0)
+				d = (int)(late_us / 1000LL);
+			SV_TickClock_Advance (&sv_tick_clock, now_us);
+		}
+		svs.realtime = sv.time + d;
+		if (!(sv.framenum % sfps))
 			sv.frame_delays[i] = 0;
 		if (sv.frame_delays[i] < d)
 			sv.frame_delays[i] = d;
