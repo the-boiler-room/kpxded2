@@ -151,6 +151,8 @@ static void SV_MSGListIntegrityCheck (client_t *cl)
 	messagelist_t	*msg;
 
 	msg = cl->msgListStart;
+	if (!msg)
+		return;
 
 	while (msg->next)
 		msg = msg->next;
@@ -269,6 +271,12 @@ static messagelist_t * SV_DeleteMessage (client_t *cl, messagelist_t *message, m
 void SV_ClearMessageList (client_t *client)
 {
 	messagelist_t *message, *last;
+
+	if (!client->msgListStart)
+	{
+		client->msg_ring_cursor = 1;
+		return;
+	}
 
 	message = client->msgListStart;
 

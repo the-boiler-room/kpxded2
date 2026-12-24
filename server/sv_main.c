@@ -3479,7 +3479,6 @@ void SV_Frame (int msec)
 	prev_was_idle = was_idle;
 	if (prev_was_idle)
 		msec = 0;
-	was_idle = g_idle->intvalue;
 
 	// MH: time stops in idle mode
 	if (g_idle->intvalue)
@@ -3500,6 +3499,12 @@ void SV_Frame (int msec)
 	if (!svs.initialized)
 		return;
 
+	// Re-sync idle state AFTER SV_ReadPackets() so mid-frame g_idle 1->0 wakeups
+	// reset sv_tick_clock once without a 2-tick double-reset penalty.
+	if (was_idle && !g_idle->intvalue)
+		prev_was_idle = 1;
+	was_idle = g_idle->intvalue;
+
 	// Rational microsecond tick pacer with non-blocking PID phase staggering
 	now_us = Sys_Microseconds ();
 	if (!g_idle->intvalue && !sv_timedemo->intvalue)
@@ -3512,19 +3517,8 @@ void SV_Frame (int msec)
 #else
 				(uint32)getpid ();
 #endif
-			if (sv_tick_spawncount == -1)
-			{
-				// First server boot: stagger initial tick phase by PID hash so VPS fleets do not wake in lockstep
-				SV_TickClock_Reset (&sv_tick_clock, now_us, sfps, pid);
-			}
-			else
-			{
-				// Map change, sv_fps change, or exit from idle: start next tick cleanly without catch-up burst
-				sv_tick_clock.fps = sfps;
-				sv_tick_clock.phase_us = SV_TickClock_PidPhaseUs (sfps, pid);
-				sv_tick_clock.base_us = now_us;
-				sv_tick_clock.tick_index = 1;
-			}
+			// Preserve PID phase stagger on boot, map change, sv_fps change, and idle wakeup
+			SV_TickClock_Reset (&sv_tick_clock, now_us, sfps, pid);
 			sv_tick_spawncount = svs.spawncount;
 		}
 		rem_us = SV_TickClock_RemainingUs (&sv_tick_clock, now_us);

@@ -32,8 +32,9 @@ All changes preserve stock Kingpin 1.21 protocol compatibility, `q2ded2` (`#if !
 
 ## PR 3 — Async Download Cache, On-Demand Worker Pool & LRU Cap
 
-- **Commits:** `667fb5f` (plus cross-platform `NET_InterruptSleep()` integration)
+- **Commits:** `667fb5f` (with cross-platform `NET_InterruptSleep()` wiring in `978853b`)
 - **Scope:** `server/sv_user.c`, `server/sv_main.c`, `server/server.h`
+- **Standalone Upstream Split Note:** On `kpded2-optimized`, `978853b` removes the `#ifdef _WIN32` guard around `NET_InterruptSleep()` in `server/sv_user.c:DL_RunJob` because PR 7 (`467967f`) adds the Linux self-pipe implementation in `linux/net_udp.c`. When submitting PR 3 standalone to `MonkeyHarris/kpded2` before PR 7, include a 3-line no-op `void NET_InterruptSleep (void) {}` stub in `linux/net_udp.c` (later upgraded to the self-pipe in PR 7).
 - **Summary:**
   - Replaces blocking `Sys_WaitThread` on the main loop with an atomic `volatile int cancel` checked every 16 KB chunk plus asynchronous reaping (`SV_ReapDownloadCache`) in `SV_CheckTimeouts`.
   - Fixes `zs.avail_in` underflow (`r > 1024`), caches/compresses only full `offset == 0` files (resumes stream via `fseek`), introduces a 2-thread on-demand worker pool (0 idle threads; workers exit after 10 s idle) waking the main thread via `NET_InterruptSleep()` on both Win32 and Linux.
@@ -66,7 +67,7 @@ All changes preserve stock Kingpin 1.21 protocol compatibility, `q2ded2` (`#if !
 
 ## PR 6 — Adaptive `<= 512 KB` PVS/PHS Cache, Antiwallhack/Frame Speedups & O(1) `Z_FreeGame`
 
-- **Commits:** `509126a`
+- **Commits:** `509126a` (with deferred `entity_state`/`msgListStart` NULL guards and `vis_eye_cache` bot/POV/bbox hardening in `978853b` and the Phase A gate-review fixup commit)
 - **Scope:** `qcommon/cmodel.c`, `qcommon/common.c`, `server/server.h`, `server/sv_perf.h`, `server/sv_world.c`, `server/sv_game.c`, `server/sv_init.c`, `server/sv_send.c`, `server/sv_ents.c`
 - **Summary:**
   - Adds an adaptive `<= 512 KB` PVS/PHS cache in `cmodel.c` (flat pre-decompressed table when `numclusters <= 1536` and within 512 KB; direct-mapped slot cache capped `<= 512 KB` on larger maps; `CM_PurgeVisCache()` for idle cleanup) and axial brush fast-path in `CM_ClipBoxToBrush`.
@@ -77,7 +78,7 @@ All changes preserve stock Kingpin 1.21 protocol compatibility, `q2ded2` (`#if !
 
 ## PR 7 — Rational Microsecond Tick Clock, Wall-Clock `SV_RateDrop` & Modern Platform I/O
 
-- **Commits:** `467967f` (plus integration commit wiring `sv_tick_clock_t` into `sv_main.c:SV_Frame` and `tests/test_sv_perf.c`)
+- **Commits:** `467967f`, `978853b`, `d38284b` (plus the Phase A gate-review fixup commit preserving PID phase stagger and single-reset idle wakeup)
 - **Scope:** `game/q_shared.h`, `qcommon/common.c`, `qcommon/net_common.c`, `server/server.h`, `server/sv_perf.h`, `server/sv_main.c`, `server/sv_init.c`, `server/sv_send.c`, `win32/sys_win.c`, `win32/net_wins.c`, `linux/sys_linux.c`, `linux/net_udp.c`, `tests/test_sv_perf.c`
 - **Summary:**
   - Introduces monotonic `int64 Sys_Microseconds()`, fractional-µs frame deltas, conditional FPU control-word reload, rational zero-drift tick pacing (`sv_tick_clock_t`) for exact `10/20/30/40/60 Hz` cadence with non-blocking PID tick-phase staggering for multi-instance VPS fleets, and `sv_spin_us 0` (zero busy-spin default).

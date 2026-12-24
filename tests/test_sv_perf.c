@@ -327,6 +327,34 @@ static void Test_TickClock (void)
 		}
 		CHECK (used >= 7);
 	}
+
+	/* Post-idle / map-change reset preserves PID phase stagger and schedules first tick within < 1 tick */
+	{
+		static const int post_idle_fps[] = { 10, 20, 30, 40 };
+		size_t fi;
+		for (fi = 0; fi < sizeof(post_idle_fps) / sizeof(post_idle_fps[0]); fi++)
+		{
+			int fps = post_idle_fps[fi];
+			int64 tick_us = 1000000LL / fps;
+			int64 wake_us = 90000000LL;
+			uint32 pid = 4242u;
+			int64 expected_phase = SV_TickClock_PidPhaseUs (fps, pid);
+			sv_tick_clock_t clk;
+			int64 first_wait;
+
+			SV_TickClock_Reset (&clk, wake_us, fps, pid);
+			first_wait = SV_TickClock_RemainingUs (&clk, wake_us);
+			CHECK (clk.phase_us == expected_phase);
+			CHECK (clk.base_us == wake_us + expected_phase);
+			CHECK (clk.tick_index == 0);
+			/* Strictly less than 1 full tick (no 2-tick double-reset penalty on idle wakeup!) */
+			CHECK (first_wait == expected_phase);
+			CHECK (first_wait >= 0 && first_wait < tick_us);
+			/* After firing at deadline, subsequent tick advances cleanly by 1 rational tick */
+			SV_TickClock_Advance (&clk, wake_us + expected_phase);
+			CHECK (SV_TickClock_DeadlineUs (&clk) == wake_us + expected_phase + tick_us);
+		}
+	}
 }
 
 /*

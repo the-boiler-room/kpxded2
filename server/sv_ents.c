@@ -1638,32 +1638,62 @@ static qboolean SV_CheckPlayerVisible(client_t *viewer, vec3_t start, const edic
 	int		viewer_idx = -1, target_idx = -1;
 	qboolean use_eye_cache = false;
 
-	if (fullCheck && viewer && ent->client && !AntiLag_IsActive ())
+	if (fullCheck && viewer && viewer->state == cs_spawned
+		&& viewer->edict && viewer->edict->client
+		&& !(viewer->edict->svflags & SVF_NOCLIENT)
+		&& ent->client && !(ent->svflags & SVF_NOCLIENT)
+		&& !AntiLag_IsActive ())
 	{
 		viewer_idx = (int)(viewer - svs.clients);
 		target_idx = ent->s.number - 1;
-		if (viewer_idx >= 0 && viewer_idx < SV_EYE_CACHE_MAX
-			&& target_idx >= 0 && target_idx < SV_EYE_CACHE_MAX
-			&& viewer_idx != target_idx)
+		if (viewer_idx >= 0 && viewer_idx < maxclients->intvalue && viewer_idx < SV_EYE_CACHE_MAX
+			&& target_idx >= 0 && target_idx < maxclients->intvalue && target_idx < SV_EYE_CACHE_MAX
+			&& viewer_idx != target_idx
+			&& svs.clients[target_idx].state == cs_spawned
+			&& svs.clients[target_idx].edict == ent
+			&& (!(svs.game_features & GMF_CLIENTNUM)
+				|| ((viewer->edict->client->clientNum < 0 || viewer->edict->client->clientNum == viewer_idx)
+					&& (ent->client->clientNum < 0 || ent->client->clientNum == target_idx))))
 		{
-			use_eye_cache = true;
-			if (vis_eye_cache_frame != sv.framenum)
+			qboolean viewer_eye_in_box = true;
+			for (i = 0; i < 3; i++)
 			{
-				memset (vis_eye_cache, 0, sizeof(vis_eye_cache));
-				vis_eye_cache_frame = sv.framenum;
+				float vmin = viewer->edict->s.origin[i] + viewer->edict->mins[i];
+				float vmax = viewer->edict->s.origin[i] + viewer->edict->maxs[i];
+				if (start[i] < vmin || start[i] > vmax)
+				{
+					viewer_eye_in_box = false;
+					break;
+				}
 			}
-			if (vis_eye_cache[viewer_idx][target_idx])
-				return true;
+			if (viewer_eye_in_box)
+			{
+				use_eye_cache = true;
+				if (vis_eye_cache_frame != sv.framenum)
+				{
+					memset (vis_eye_cache, 0, sizeof(vis_eye_cache));
+					vis_eye_cache_frame = sv.framenum;
+				}
+				if (vis_eye_cache[viewer_idx][target_idx])
+					return true;
+			}
 		}
 	}
 
-	// symmetric eye-to-eye fast test: if clear, cache both (A,B) and (B,A) for this tick
+	// symmetric eye-to-eye fast test: if clear (and target eye lies inside target bbox), cache (A,B) and (B,A)
 	if (use_eye_cache)
 	{
 		vec3_t target_eye;
+		qboolean target_eye_in_box = true;
 		for (i = 0; i < 3; i++)
+		{
+			float tmin = ent->s.origin[i] + ent->mins[i];
+			float tmax = ent->s.origin[i] + ent->maxs[i];
 			target_eye[i] = ent->client->ps.pmove.origin[i] * 0.125f + ent->client->ps.viewoffset[i];
-		if (SV_TraceCornerVisible (start, target_eye))
+			if (target_eye[i] < tmin || target_eye[i] > tmax)
+				target_eye_in_box = false;
+		}
+		if (target_eye_in_box && SV_TraceCornerVisible (start, target_eye))
 		{
 			vis_eye_cache[viewer_idx][target_idx] = 1;
 			vis_eye_cache[target_idx][viewer_idx] = 1;
