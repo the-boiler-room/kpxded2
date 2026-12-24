@@ -251,6 +251,10 @@ cvar_t	*sv_bandwidth;
 
 // MH: underwater sound
 cvar_t	*sv_underwater_sound;
+
+/* security cvars */
+cvar_t	*sv_download_cache_maxmb;
+cvar_t	*sv_download_maxrate;
 #endif
 
 //r1: not needed
@@ -2920,17 +2924,18 @@ requestfps:
 			}
 
 #if KINGPIN
-			// MH: update download speed if bandwidth is limited
-			if (cl->download && sv_bandwidth->intvalue > 0)
+			// MH: update download speed if bandwidth or maxrate is limited
+			if (cl->download && (sv_bandwidth->intvalue > 0 || sv_download_maxrate->intvalue > 0))
 			{
 				int rate;
+				int sfps = sv_fps->intvalue > 0 ? sv_fps->intvalue : 10;
 				if (!dlrate)
 					dlrate = GetDownloadRate();
 				if (cl->patched || cl->has_xdownload)
 					rate = dlrate;
 				else
 					rate = dlrate > 200 ? 200 : dlrate;
-				if (cl->downloadrate != rate && (cl->patched || cl->has_xdownload || (cl->cl_maxfps && cl->cl_maxfps != -1)))
+				if (sv_bandwidth->intvalue > 0 && cl->downloadrate != rate && (cl->patched || cl->has_xdownload || (cl->cl_maxfps && cl->cl_maxfps != -1)))
 				{
 					cl->downloadrate = rate;
 					MSG_BeginWriting (svc_stufftext);
@@ -2938,13 +2943,18 @@ requestfps:
 					SV_AddMessage (cl, true);
 				}
 				// give download tokens
-				cl->downloadtokens += rate / sv_fps->value;
+				cl->downloadtokens += (float)rate / (float)sfps;
 				if (cl->downloadtokens > rate)
-					cl->downloadtokens = rate;
+					cl->downloadtokens = (float)rate;
 			}
 #endif
 		}
 	}
+
+#if KINGPIN
+	// Asynchronously reap finished/cancelled download compression jobs and enforce LRU cap
+	SV_ReapDownloadCache ();
+#endif
 }
 
 /*
@@ -4071,6 +4081,13 @@ void SV_Init (void)
 	// MH: underwater sound
 	sv_underwater_sound = Cvar_Get ("sv_underwater_sound", "0", 0);
 	sv_underwater_sound->help = "Play an underwater sound to players that are under water. Default 0.\n";
+
+	/* security cvars */
+	sv_download_cache_maxmb = Cvar_Get ("sv_download_cache_maxmb", "24", 0);
+	sv_download_cache_maxmb->help = "Maximum megabytes of RAM used for compressed download cache (LRU). 0 disables caching. Default 24.\n";
+
+	sv_download_maxrate = Cvar_Get ("sv_download_maxrate", "1000", 0);
+	sv_download_maxrate->help = "Maximum download rate per client in KB/s. 0 for unlimited. Default 1000.\n";
 #endif
 }
 
@@ -4160,6 +4177,10 @@ void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing)
 
 		Z_Free (svs.clients);
 	}
+
+#if KINGPIN
+	SV_ShutdownDownloadCache ();
+#endif
 
 	if (svs.demofile)
 		fclose (svs.demofile);

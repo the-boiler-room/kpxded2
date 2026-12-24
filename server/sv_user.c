@@ -31,100 +31,488 @@ char	svConnectStuffString[1100];
 char	svBeginStuffString[1100];
 
 #if KINGPIN
-// MH: download caching/compression stuff
+// MH: download caching/compression stuff (hardened with async cancel, on-demand 2-worker pool, and LRU cap)
 
 #include <sys/stat.h>
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <io.h>
 // MH: these functions are present in msvcrt.dll
 #define stat _stati64
 #define fstat _fstati64
+extern void NET_InterruptSleep (void);
+#else
+#include <pthread.h>
+#include <unistd.h>
+#include <errno.h>
 #endif
+
+#define DLCACHE_PENDING		0
+#define DLCACHE_RUNNING		1
+#define DLCACHE_DONE		2
+#define DLCACHE_FAILED		3
+
+#define DL_POOL_MAX_WORKERS	2
+#define DL_WORKER_IDLE_MS	10000
+
+typedef struct
+{
+	intptr_t		thread;
+	volatile int	active;
+	volatile int	exited;
+} dl_worker_t;
+
+static struct
+{
+	qboolean		initialized;
+	qboolean		shutdown;
+#ifdef _WIN32
+	CRITICAL_SECTION lock;
+	HANDLE			sem;
+#else
+	pthread_mutex_t	lock;
+	pthread_cond_t	cond;
+#endif
+	download_t		*qhead;
+	download_t		*qtail;
+	int				queued;
+	int				busy_workers;
+	int				live_workers;
+	dl_worker_t		workers[DL_POOL_MAX_WORKERS];
+} dl_pool;
 
 download_t *downloads;
+static size_t dl_cache_bytes;
 
-#ifdef _WIN32
-static unsigned __stdcall CacheDownload(void *arg)
-#else
-static void *CacheDownload(void *arg)
-#endif
+static void DL_PoolLock (void)
 {
-	download_t *d = (download_t*)arg;
-	int c;
-	z_stream zs;
+#ifdef _WIN32
+	EnterCriticalSection (&dl_pool.lock);
+#else
+	pthread_mutex_lock (&dl_pool.lock);
+#endif
+}
+
+static void DL_PoolUnlock (void)
+{
+#ifdef _WIN32
+	LeaveCriticalSection (&dl_pool.lock);
+#else
+	pthread_mutex_unlock (&dl_pool.lock);
+#endif
+}
+
+static void DL_PoolInit (void)
+{
+	if (dl_pool.initialized)
+		return;
+
+	memset (&dl_pool, 0, sizeof(dl_pool));
+#ifdef _WIN32
+	InitializeCriticalSection (&dl_pool.lock);
+	dl_pool.sem = CreateSemaphoreA (NULL, 0, 1024, NULL);
+#else
+	pthread_mutex_init (&dl_pool.lock, NULL);
+	pthread_cond_init (&dl_pool.cond, NULL);
+#endif
+	dl_pool.initialized = true;
+}
+
+static void DL_RunJob (download_t *d)
+{
+	int			c;
+	int			comp_ok = 0;
+	qboolean	first_block = false;
+	qboolean	z_inited = false;
+	z_stream	zs;
 
 	c = d->size - d->offset;
 
+	if (d->cancel || d->fd < 0 || c <= 0)
+		goto finish;
+
 	if (d->compbuf)
 	{
-		memset(&zs, 0, sizeof(zs));
-		deflateInit2(&zs, sv_compress_downloads->intvalue, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+		memset (&zs, 0, sizeof(zs));
+		if (deflateInit2 (&zs, d->comp_level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+		{
+			d->compres = Z_MEM_ERROR;
+			goto finish;
+		}
+		z_inited = true;
 		zs.next_out = d->compbuf;
-		zs.avail_out = c - 1;
+		zs.avail_out = (uInt)(c - 1);
 	}
 
 	do
 	{
-		char buf[0x4000];
-		int r = read(d->fd, buf, c < sizeof(buf) ? c : sizeof(buf));
+		char	buf[0x4000];
+		int		to_read;
+		int		r;
+
+		if (d->cancel)
+			break;
+
+		to_read = c < (int)sizeof(buf) ? c : (int)sizeof(buf);
+		r = (int)read (d->fd, buf, (unsigned int)to_read);
 		if (r <= 0)
 			break;
+
+		if (d->cancel)
+			break;
+
 		c -= r;
 		if (d->compbuf)
 		{
-			if (!zs.next_in)
-			{ // make the first 1KB available as soon as possible
-				zs.next_in = buf;
+			if (!first_block && r > 1024)
+			{
+				// make the first 1KB available as soon as possible (only when r > 1024 to prevent avail_in underflow)
+				zs.next_in = (Bytef *)buf;
 				zs.avail_in = 1024;
-				deflate(&zs, Z_BLOCK);
-				zs.avail_in += r - 1024;
+				deflate (&zs, Z_BLOCK);
+				zs.avail_in += (uInt)(r - 1024);
+				first_block = true;
 			}
 			else
 			{
-				zs.next_in = buf;
-				zs.avail_in = r;
+				zs.next_in = (Bytef *)buf;
+				zs.avail_in = (uInt)r;
+				first_block = true;
 			}
-			d->compres = deflate(&zs, 0);
-			if (d->compres || !zs.avail_out)
+			d->compres = deflate (&zs, 0);
+			if (d->compres != Z_OK || !zs.avail_out)
 				break;
 		}
-	}
-	while (c > 0);
-	if (d->compbuf)
+	} while (c > 0);
+
+	if (d->compbuf && z_inited)
 	{
-		if (!c && (d->compres = deflate(&zs, Z_FINISH)) == Z_STREAM_END)
-			d->compsize = zs.total_out;
-		deflateEnd(&zs);
+		if (!d->cancel && c == 0 && (d->compres = deflate (&zs, Z_FINISH)) == Z_STREAM_END)
+		{
+			d->compsize = (int)zs.total_out;
+			comp_ok = 1;
+		}
+		deflateEnd (&zs);
 	}
-	close(d->fd);
-	d->fd = -1;
-	return 0;
+	else if (!d->compbuf && !d->cancel && c == 0)
+	{
+		comp_ok = 1;
+	}
+
+finish:
+	if (d->fd >= 0)
+	{
+		close (d->fd);
+		d->fd = -1;
+	}
+
+	DL_PoolLock ();
+	d->state = comp_ok ? DLCACHE_DONE : DLCACHE_FAILED;
+	DL_PoolUnlock ();
+
+#ifdef _WIN32
+	NET_InterruptSleep ();
+#endif
 }
 
-qboolean CheckCachedDownload(download_t *download)
+#ifdef _WIN32
+static unsigned long __stdcall DL_PoolWorker (void *arg)
+#else
+static void *DL_PoolWorker (void *arg)
+#endif
 {
-	if (download->fd != -1)
+	dl_worker_t *w = (dl_worker_t *)arg;
+
+	for (;;)
+	{
+		download_t *d = NULL;
+
+		DL_PoolLock ();
+		while (!dl_pool.qhead && !dl_pool.shutdown)
+		{
+#ifdef _WIN32
+			DWORD wr;
+			DL_PoolUnlock ();
+			wr = WaitForSingleObject (dl_pool.sem, DL_WORKER_IDLE_MS);
+			DL_PoolLock ();
+			if (wr == WAIT_TIMEOUT && !dl_pool.qhead)
+				break;
+#else
+			struct timespec ts;
+			int rc;
+			clock_gettime (CLOCK_REALTIME, &ts);
+			ts.tv_sec += DL_WORKER_IDLE_MS / 1000;
+			ts.tv_nsec += (DL_WORKER_IDLE_MS % 1000) * 1000000L;
+			if (ts.tv_nsec >= 1000000000L)
+			{
+				ts.tv_sec++;
+				ts.tv_nsec -= 1000000000L;
+			}
+			rc = pthread_cond_timedwait (&dl_pool.cond, &dl_pool.lock, &ts);
+			if (rc == ETIMEDOUT && !dl_pool.qhead)
+				break;
+#endif
+		}
+
+		if (!dl_pool.qhead)
+		{
+			dl_pool.live_workers--;
+			w->exited = 1;
+			DL_PoolUnlock ();
+			return 0;
+		}
+
+		d = dl_pool.qhead;
+		dl_pool.qhead = d->qnext;
+		if (!dl_pool.qhead)
+			dl_pool.qtail = NULL;
+		d->qnext = NULL;
+		dl_pool.queued--;
+		dl_pool.busy_workers++;
+		d->state = DLCACHE_RUNNING;
+		DL_PoolUnlock ();
+
+		DL_RunJob (d);
+
+		DL_PoolLock ();
+		dl_pool.busy_workers--;
+		DL_PoolUnlock ();
+	}
+}
+
+static void DL_ReapExitedWorkers (void)
+{
+	intptr_t	to_reap[DL_POOL_MAX_WORKERS];
+	int			nreap = 0;
+	int			i;
+
+	if (!dl_pool.initialized)
+		return;
+
+	DL_PoolLock ();
+	for (i = 0; i < DL_POOL_MAX_WORKERS; i++)
+	{
+		if (dl_pool.workers[i].active && dl_pool.workers[i].exited)
+		{
+			to_reap[nreap++] = dl_pool.workers[i].thread;
+			dl_pool.workers[i].thread = 0;
+			dl_pool.workers[i].active = 0;
+			dl_pool.workers[i].exited = 0;
+		}
+	}
+	DL_PoolUnlock ();
+
+	for (i = 0; i < nreap; i++)
+		Sys_WaitThread (to_reap[i]);
+}
+
+static size_t DL_CacheMaxBytes (void)
+{
+	int mb = sv_download_cache_maxmb ? sv_download_cache_maxmb->intvalue : 24;
+	if (mb <= 0)
+		return 0;
+	if (mb > 512)
+		mb = 512;
+	return (size_t)mb * 1024u * 1024u;
+}
+
+static void DL_FreeEntry (download_t *d)
+{
+	if (d->fd >= 0)
+	{
+		close (d->fd);
+		d->fd = -1;
+	}
+	if (d->alloc_size > 0)
+	{
+		if (dl_cache_bytes >= (size_t)d->alloc_size)
+			dl_cache_bytes -= (size_t)d->alloc_size;
+		else
+			dl_cache_bytes = 0;
+		d->alloc_size = 0;
+	}
+	if (d->compbuf)
+	{
+		Z_Free (d->compbuf);
+		d->compbuf = NULL;
+	}
+	if (d->name)
+	{
+		Z_Free (d->name);
+		d->name = NULL;
+	}
+	Z_Free (d);
+}
+
+static qboolean DL_EvictOneLRU (void)
+{
+	download_t **best_p = NULL;
+	download_t **p = &downloads;
+	download_t *d;
+	uint32 oldest_age = 0;
+
+	while ((d = *p) != NULL)
+	{
+		if (d->refc == 0 && d->state >= DLCACHE_DONE)
+		{
+			uint32 age = curtime - d->last_used;
+			if (!best_p || age >= oldest_age)
+			{
+				oldest_age = age;
+				best_p = p;
+			}
+		}
+		p = &d->next;
+	}
+
+	if (!best_p)
 		return false;
+
+	d = *best_p;
+	*best_p = d->next;
+	DL_FreeEntry (d);
+	return true;
+}
+
+static void DL_EnforceLRUCap (size_t reserve_bytes)
+{
+	size_t max_bytes = DL_CacheMaxBytes ();
+
+	while (dl_cache_bytes + reserve_bytes > max_bytes)
+	{
+		if (!DL_EvictOneLRU ())
+			break;
+	}
+}
+
+static qboolean DL_EnqueueJob (download_t *d)
+{
+	int			i;
+	qboolean	need_worker = false;
+	qboolean	enqueued = true;
+
+	DL_PoolInit ();
+	DL_ReapExitedWorkers ();
+
+	DL_PoolLock ();
+	d->qnext = NULL;
+	if (dl_pool.qtail)
+		dl_pool.qtail->qnext = d;
+	else
+		dl_pool.qhead = d;
+	dl_pool.qtail = d;
+	dl_pool.queued++;
+
+	if (dl_pool.live_workers < DL_POOL_MAX_WORKERS &&
+		(dl_pool.busy_workers + dl_pool.queued) > dl_pool.live_workers)
+	{
+		need_worker = true;
+	}
+
+	if (need_worker)
+	{
+		for (i = 0; i < DL_POOL_MAX_WORKERS; i++)
+		{
+			if (!dl_pool.workers[i].active)
+			{
+				dl_pool.workers[i].active = 1;
+				dl_pool.workers[i].exited = 0;
+				dl_pool.live_workers++;
+				dl_pool.workers[i].thread = Sys_StartThread (DL_PoolWorker, &dl_pool.workers[i], -1);
+				if (!dl_pool.workers[i].thread)
+				{
+					dl_pool.workers[i].active = 0;
+					dl_pool.live_workers--;
+				}
+				break;
+			}
+		}
+	}
+
+	if (dl_pool.live_workers == 0)
+	{
+		// Thread creation failed with no workers running; dequeue and fail gracefully
+		download_t **qp = &dl_pool.qhead;
+		download_t *prev = NULL;
+		while (*qp)
+		{
+			if (*qp == d)
+			{
+				*qp = d->qnext;
+				if (dl_pool.qtail == d)
+					dl_pool.qtail = prev;
+				dl_pool.queued--;
+				break;
+			}
+			prev = *qp;
+			qp = &(*qp)->qnext;
+		}
+		d->qnext = NULL;
+		d->state = DLCACHE_FAILED;
+		enqueued = false;
+	}
+	else
+	{
+#ifdef _WIN32
+		if (dl_pool.sem)
+			ReleaseSemaphore (dl_pool.sem, 1, NULL);
+#else
+		pthread_cond_signal (&dl_pool.cond);
+#endif
+	}
+	DL_PoolUnlock ();
+
+	return enqueued;
+}
+
+qboolean CheckCachedDownload (download_t *download)
+{
+	int st;
+
+	if (!download)
+		return true;
+
+	DL_PoolLock ();
+	st = download->state;
+	DL_PoolUnlock ();
+
+	if (st < DLCACHE_DONE)
+		return false;
+
+	download->last_used = curtime;
 
 	if (download->compbuf)
 	{
-		if (download->compsize)
+		if (st == DLCACHE_DONE && download->compsize > 0)
 		{
-			if (download->compres)
+			if (!download->shrunk)
 			{
-				download->compbuf = Z_Realloc(download->compbuf, download->compsize);
-				Com_Printf("Compressed %s from %d to %d (%d%%)\n", LOG_SERVER | LOG_DOWNLOAD | LOG_NOTICE,
-					download->name, download->size - download->offset, download->compsize, 100 * download->compsize / (download->size - download->offset));
+				int old_alloc = download->alloc_size;
+				download->compbuf = Z_Realloc (download->compbuf, download->compsize);
+				download->alloc_size = download->compsize;
+				download->shrunk = true;
+				if (old_alloc > download->compsize && dl_cache_bytes >= (size_t)(old_alloc - download->compsize))
+					dl_cache_bytes -= (size_t)(old_alloc - download->compsize);
+				Com_Printf ("Compressed %s from %d to %d (%d%%)\n", LOG_SERVER | LOG_DOWNLOAD | LOG_NOTICE,
+					download->name, download->size - download->offset, download->compsize,
+					100 * download->compsize / (download->size - download->offset));
 			}
 		}
 		else
 		{
-			if (download->compbuf)
+			if (download->alloc_size > 0)
 			{
-				Z_Free(download->compbuf);
-				download->compbuf = NULL;
+				if (dl_cache_bytes >= (size_t)download->alloc_size)
+					dl_cache_bytes -= (size_t)download->alloc_size;
+				else
+					dl_cache_bytes = 0;
+				download->alloc_size = 0;
 			}
-			if (download->compres)
-				Com_Printf("Download compression error (%d)\n", LOG_SERVER | LOG_DOWNLOAD | LOG_WARNING, download->compres);
+			Z_Free (download->compbuf);
+			download->compbuf = NULL;
+			if (download->compres && !download->cancel)
+				Com_Printf ("Download compression error (%d)\n", LOG_SERVER | LOG_DOWNLOAD | LOG_WARNING, download->compres);
 		}
 		download->compres = 0;
 	}
@@ -132,111 +520,263 @@ qboolean CheckCachedDownload(download_t *download)
 	return true;
 }
 
-download_t *NewCachedDownload(client_t *cl, qboolean compress)
+download_t *NewCachedDownload (client_t *cl, qboolean compress)
 {
 	struct stat	s;
-	download_t *d = downloads;
+	download_t	*d;
+	size_t		max_bytes;
+	int			fd;
+
+	// Only cache/compress full files (offset == 0); resumes stream cleanly via fseek.
+	if (cl->downloadoffset != 0 || cl->downloadsize <= 0)
+		return NULL;
+
+	DL_PoolInit ();
+	SV_ReapDownloadCache ();
+
+	max_bytes = DL_CacheMaxBytes ();
+	if (compress && (max_bytes == 0 || (size_t)cl->downloadsize > max_bytes))
+		return NULL;
+
+	memset (&s, 0, sizeof(s));
 	if (compress)
-		fstat(fileno(cl->download), &s);
-	while (d)
+		fstat (fileno (cl->download), &s);
+
+	for (d = downloads; d; d = d->next)
 	{
-		if (!strcmp(d->name, cl->downloadFileName))
+		if (d->evict_pending || d->cancel)
+			continue;
+		if (!strcmp (d->name, cl->downloadFileName))
 		{
 			if (compress)
 			{
-				if (d->compbuf && d->offset == cl->downloadoffset)
+				if (d->compbuf && d->offset == 0 && d->mtime == s.st_mtime && d->size == cl->downloadsize)
 				{
-					if (d->mtime == s.st_mtime)
-					{
-						d->refc++;
-						return d;
-					}
-					if (!d->refc)
-					{
-						d->refc = 1;
-						d->size = cl->downloadsize;
-						d->mtime = s.st_mtime;
-						d->compsize = 0;
-						d->compbuf = Z_Realloc(d->compbuf, d->size - d->offset);
-						d->fd = dup(fileno(cl->download));
-						d->thread = Sys_StartThread(CacheDownload, d, -1);
-						return d;
-					}
+					d->refc++;
+					d->last_used = curtime;
+					return d;
 				}
 			}
-			else if (d->offset <= cl->downloadoffset)
+			else if (d->offset == 0 && d->state < DLCACHE_DONE)
 			{
-				if (d->fd == -1)
-					return NULL;
 				d->refc++;
+				d->last_used = curtime;
 				return d;
 			}
 		}
-		d = d->next;
 	}
 
-	d = Z_TagMalloc(sizeof(*d), TAGMALLOC_DOWNLOAD_CACHE);
-	memset(d, 0, sizeof(*d));
+	if (compress)
+	{
+		DL_EnforceLRUCap ((size_t)cl->downloadsize);
+		if (dl_cache_bytes + (size_t)cl->downloadsize > max_bytes)
+			return NULL;
+	}
+
+	fflush (cl->download);
+	fd = dup (fileno (cl->download));
+	if (fd < 0)
+		return NULL;
+	if (lseek (fd, cl->downloadstart, SEEK_SET) < 0)
+	{
+		close (fd);
+		return NULL;
+	}
+
+	d = Z_TagMalloc (sizeof(*d), TAGMALLOC_DOWNLOAD_CACHE);
+	memset (d, 0, sizeof(*d));
 	d->refc = 1;
 	d->size = cl->downloadsize;
-	d->offset = cl->downloadoffset;
+	d->offset = 0;
+	d->state = DLCACHE_PENDING;
+	d->last_used = curtime;
+	d->fd = fd;
+	d->comp_level = sv_compress_downloads->intvalue;
+	if (d->comp_level < 1)
+		d->comp_level = 1;
+	else if (d->comp_level > Z_BEST_COMPRESSION)
+		d->comp_level = Z_BEST_COMPRESSION;
+
 	if (compress)
 	{
 		d->mtime = s.st_mtime;
-		d->compbuf = Z_TagMalloc(d->size - d->offset, TAGMALLOC_DOWNLOAD_CACHE);
+		d->compbuf = Z_TagMalloc (d->size, TAGMALLOC_DOWNLOAD_CACHE);
 		if (!d->compbuf)
 		{
-			Z_Free(d);
+			close (d->fd);
+			Z_Free (d);
 			return NULL;
 		}
+		d->alloc_size = d->size;
+		dl_cache_bytes += (size_t)d->alloc_size;
 	}
+
 	d->name = CopyString (cl->downloadFileName, TAGMALLOC_DOWNLOAD_CACHE);
-	d->fd = dup(fileno(cl->download));
-	d->thread = Sys_StartThread(CacheDownload, d, -1);
 	d->next = downloads;
 	downloads = d;
+
+	if (!DL_EnqueueJob (d))
+	{
+		downloads = d->next;
+		DL_FreeEntry (d);
+		return NULL;
+	}
 	return d;
 }
 
-void ReleaseCachedDownload(download_t *download)
+void ReleaseCachedDownload (download_t *download)
 {
-	download_t **p = &downloads, *d;
-	while (d = *p)
+	download_t *d;
+
+	if (!download)
+		return;
+
+	for (d = downloads; d; d = d->next)
 	{
 		if (d == download)
 		{
-			d->refc--;
-			if (!d->refc && d->compbuf && d->offset)
+			if (d->refc > 0)
+				d->refc--;
+			d->last_used = curtime;
+			if (d->refc == 0)
 			{
-				*p = d->next;
-				Sys_WaitThread(d->thread);
-				Z_Free(d->compbuf);
-				Z_Free(d->name);
-				Z_Free(d);
+				int st;
+				DL_PoolLock ();
+				st = d->state;
+				if (st < DLCACHE_DONE)
+				{
+					// Async cancel: never block main thread with Sys_WaitThread!
+					d->cancel = 1;
+					d->evict_pending = 1;
+				}
+				else if (!d->compbuf || st == DLCACHE_FAILED)
+				{
+					d->evict_pending = 1;
+				}
+				DL_PoolUnlock ();
 			}
 			return;
 		}
-		p = &d->next;
 	}
 }
 
-void ClearCachedDownloads()
+void SV_ReapDownloadCache (void)
 {
-	download_t **p = &downloads, *d;
-	while (d = *p)
+	download_t **p = &downloads;
+	download_t *d;
+
+	if (!dl_pool.initialized && !downloads)
+		return;
+
+	DL_ReapExitedWorkers ();
+
+	while ((d = *p) != NULL)
 	{
-		if (!d->refc)
+		int st;
+
+		DL_PoolLock ();
+		st = d->state;
+		DL_PoolUnlock ();
+
+		if (st == DLCACHE_DONE && d->compbuf && !d->shrunk && d->compsize > 0)
+		{
+			int old_alloc = d->alloc_size;
+			d->compbuf = Z_Realloc (d->compbuf, d->compsize);
+			d->alloc_size = d->compsize;
+			d->shrunk = true;
+			if (old_alloc > d->compsize && dl_cache_bytes >= (size_t)(old_alloc - d->compsize))
+				dl_cache_bytes -= (size_t)(old_alloc - d->compsize);
+		}
+
+		if (d->refc == 0 && st >= DLCACHE_DONE && (d->evict_pending || st == DLCACHE_FAILED || !d->compbuf))
 		{
 			*p = d->next;
-			Sys_WaitThread(d->thread);
-			if (d->compbuf)
-				Z_Free(d->compbuf);
-			Z_Free(d->name);
-			Z_Free(d);
+			DL_FreeEntry (d);
+			continue;
 		}
-		else
-			p = &d->next;
+
+		p = &d->next;
 	}
+
+	DL_EnforceLRUCap (0);
+}
+
+void ClearCachedDownloads (void)
+{
+	download_t *d;
+
+	if (!downloads)
+		return;
+
+	for (d = downloads; d; d = d->next)
+	{
+		if (d->refc == 0)
+		{
+			DL_PoolLock ();
+			if (d->state < DLCACHE_DONE)
+				d->cancel = 1;
+			d->evict_pending = 1;
+			DL_PoolUnlock ();
+		}
+	}
+
+	// Free already-finished entries immediately; any running cancelled job is reaped asynchronously.
+	SV_ReapDownloadCache ();
+}
+
+void SV_ShutdownDownloadCache (void)
+{
+	download_t	*d;
+	int			i;
+
+	if (dl_pool.initialized)
+	{
+		DL_PoolLock ();
+		dl_pool.shutdown = true;
+		for (d = downloads; d; d = d->next)
+		{
+			d->cancel = 1;
+			d->evict_pending = 1;
+		}
+#ifdef _WIN32
+		if (dl_pool.sem)
+			ReleaseSemaphore (dl_pool.sem, DL_POOL_MAX_WORKERS + 4, NULL);
+#else
+		pthread_cond_broadcast (&dl_pool.cond);
+#endif
+		DL_PoolUnlock ();
+
+		for (i = 0; i < DL_POOL_MAX_WORKERS; i++)
+		{
+			if (dl_pool.workers[i].active)
+			{
+				Sys_WaitThread (dl_pool.workers[i].thread);
+				dl_pool.workers[i].thread = 0;
+				dl_pool.workers[i].active = 0;
+				dl_pool.workers[i].exited = 0;
+			}
+		}
+
+#ifdef _WIN32
+		if (dl_pool.sem)
+		{
+			CloseHandle (dl_pool.sem);
+			dl_pool.sem = NULL;
+		}
+		DeleteCriticalSection (&dl_pool.lock);
+#else
+		pthread_cond_destroy (&dl_pool.cond);
+		pthread_mutex_destroy (&dl_pool.lock);
+#endif
+		dl_pool.initialized = false;
+	}
+
+	while ((d = downloads) != NULL)
+	{
+		downloads = d->next;
+		DL_FreeEntry (d);
+	}
+	dl_cache_bytes = 0;
 }
 #endif
 
@@ -1516,6 +2056,8 @@ olddownload:
 		SV_AddMessage (sv_client, true);
 	}
 
+	sv_client->download_last_progress = curtime;
+
 	if (sv_client->downloadcount != sv_client->downloadsize)
 		return;
 
@@ -1592,6 +2134,7 @@ void PushDownload (client_t *cl, qboolean start)
 	cl->downloadpos += r;
 	if (cl->downloadcount < cl->downloadpos)
 		cl->downloadcount = cl->downloadpos;
+	cl->download_last_progress = curtime;
 
 	// first block is sent in a reliable message
 	if (!start)
@@ -1630,13 +2173,14 @@ void SV_NextPushDownload_f (void)
 	if (!sv_client->download || (sv_client->downloadcache && sv_client->downloadsize != sv_client->downloadcache->compsize))
 		return;
 
-	for (n=1;; n++)
+	// Cap chunks per packet to 16 to prevent single-packet UDP amplification.
+	for (n = 1; n <= 16; n++)
 	{
 		if (!Cmd_Argv(n)[0])
 			break;
 
-		// check that the client has tokens available if bandwidth is limited
-		if (sv_bandwidth->intvalue > 0)
+		// check that the client has tokens available if bandwidth or maxrate is limited
+		if (sv_bandwidth->intvalue > 0 || sv_download_maxrate->intvalue > 0)
 		{
 			if (sv_client->downloadtokens < 1)
 				return;
@@ -1671,8 +2215,9 @@ void SV_NextPushDownload_f (void)
 }
 
 // MH: calculate per-client download speed limit
-int GetDownloadRate()
+int GetDownloadRate (void)
 {
+	int maxrate = (sv_download_maxrate && sv_download_maxrate->intvalue > 0) ? sv_download_maxrate->intvalue : 1000;
 	int dlrate;
 	if (sv_bandwidth->intvalue)
 	{
@@ -1695,14 +2240,14 @@ int GetDownloadRate()
 		if (dlrate > 200 && cp)
 		{
 			dlrate = (bw - (c - cp) * 200) / cp;
-			if (dlrate > 1000) // no higher than 1MB/s
-				dlrate = 1000;
+			if (dlrate > maxrate)
+				dlrate = maxrate;
 		}
 		else if (dlrate < 30) // no lower than 30KB/s
 			dlrate = 30;
 	}
 	else
-		dlrate = 1000; // default to 1MB/s
+		dlrate = maxrate;
 	return dlrate;
 }
 
@@ -1871,57 +2416,47 @@ static void SV_BeginDownload_f(void)
 
 	length = strlen(name);
 
+	// Reject ".." before normalizing "./" so malformed inputs like ".../" cannot slip past.
+	// Refuse cleanly without blackholing the IP (NAT-safe).
+	if (strstr (name, ".."))
+	{
+		Com_Printf ("Refusing illegal download path %s to %s\n", LOG_SERVER|LOG_DOWNLOAD|LOG_WARNING, name, sv_client->name);
+		MSG_BeginWriting (svc_download);
+		MSG_WriteShort (-1);
+		MSG_WriteByte (0);
+		SV_AddMessage (sv_client, true);
+		return;
+	}
+
 	//fix some ./ references in maps, eg ./textures/map/file
 	p = name;
 	while ((p = strstr (p, "./")))
 	{
-		memmove (p, p+2, length - (p - name) - 1);
-		length -= 2;
+		if (p == name || p[-1] == '/')
+		{
+			memmove (p, p+2, length - (p - name) - 1);
+			length -= 2;
+		}
+		else
+			p += 2;
 	}
 
-	//block the really nasty ones - \server.cfg will download from mod root on win32, .. is obvious
-	if (/*name[0] == '\\' ||*/ strstr (name, "..")) // MH: disabled '\' blackholing (still refused below)
+	//negative offset will crash on read (refuse cleanly without blackholing IP)
+	if (offset < 0)
 	{
-		Com_Printf ("Refusing illegal download path %s to %s\n", LOG_SERVER|LOG_DOWNLOAD|LOG_EXPLOIT, name, sv_client->name);
+		Com_Printf ("Refusing illegal download offset %d to %s\n", LOG_SERVER|LOG_DOWNLOAD|LOG_WARNING, offset, sv_client->name);
 		MSG_BeginWriting (svc_download);
 		MSG_WriteShort (-1);
 		MSG_WriteByte (0);
 		SV_AddMessage (sv_client, true);
-		Com_Printf ("EXPLOIT: Client %s[%s] tried to download illegal path: %s\n", LOG_EXPLOIT|LOG_SERVER, sv_client->name, NET_AdrToString (&sv_client->netchan.remote_address), name);
-		Blackhole (&sv_client->netchan.remote_address, true, sv_blackhole_mask->intvalue, BLACKHOLE_SILENT, "download exploit (path %s)", name);
-		SV_DropClient (sv_client, false);
 		return;
 	}
-	//negative offset will crash on read
-	else if (offset < 0)
-	{
-		Com_Printf ("Refusing illegal download offset %d to %s\n", LOG_SERVER|LOG_DOWNLOAD|LOG_EXPLOIT, offset, sv_client->name);
-		MSG_BeginWriting (svc_download);
-		MSG_WriteShort (-1);
-		MSG_WriteByte (0);
-		SV_AddMessage (sv_client, true);
-		Com_Printf ("EXPLOIT: Client %s[%s] supplied illegal download offset for %s: %d\n", LOG_EXPLOIT|LOG_SERVER, sv_client->name, NET_AdrToString (&sv_client->netchan.remote_address), name, offset);
-		Blackhole (&sv_client->netchan.remote_address, true, sv_blackhole_mask->intvalue, BLACKHOLE_SILENT, "download exploit (offset %d)", offset);
-		SV_DropClient (sv_client, false);
-		return;
-	}
-	else if (!length || name[0] == 0 //empty name, maybe as result of ./ normalize
-		//|| name[0] == '.' 
-		// leading slash bad as well, must be in subdir
-		//|| name[0] == '/'
+	else if (!SV_IsSafeRelPath (name, true)
 		|| !isvalidchar (name[0])
-		// r1: \ is bad in general, client won't even write properly if we do sent it
-		|| strchr (name, '\\')
 #if !KINGPIN
 		// MUST be in a subdirectory	
 		|| !strchr (name, '/')
 #endif
-		//fix for / at eof causing dir open -> crash (note, we don't blackhole this one because original q2 client
-		//with allow_download_players 1 will scan entire CS_PLAYERSKINS. since some mods overload it, this may result
-		//in example "download players/\nsomething/\n".
-		//|| name[length-1] == '/'
-		// r1: another bug, maps/. will fopen(".") -> crash
-		//|| name[length-1] == '.'
 		|| !isvalidchar (name[length-1])
 		)
 	{
@@ -2171,6 +2706,7 @@ fail:
 	sv_client->downloadoffset = sv_client->downloadpos =
 #endif
 	sv_client->downloadcount = offset;
+	sv_client->download_last_progress = curtime;
 
 	if (strncmp(name, "maps/", 5) == 0)
 	{
@@ -2253,15 +2789,15 @@ fail:
 		SV_AddMessage (sv_client, true);
 	}
 
-	// MH: compress it if compression is available and the download is over 100KB and not a WAV/PNG
-	if (sv_compress_downloads->intvalue > 0 && sv_client->has_xdownload && sv_client->downloadsize - offset >= 100000 && !strstr(name, ".wav") && !strstr(name, ".png"))
+	// MH: compress full files (offset == 0) over 100KB if compression is available and not a WAV/PNG
+	if (offset == 0 && sv_compress_downloads->intvalue > 0 && sv_client->has_xdownload && sv_client->downloadsize >= 100000 && !strstr(name, ".wav") && !strstr(name, ".png"))
 	{
 		if (sv_compress_downloads->intvalue > Z_BEST_COMPRESSION)
 			Cvar_Set("sv_compress_downloads", va("%d", Z_BEST_COMPRESSION));
 		sv_client->downloadcache = NewCachedDownload(sv_client, true);
 	}
-	// MH: if enabled, cache the file in memory for download (map should already be cached)
-	if (!sv_client->downloadcache && sv_download_precache->intvalue && strncmp(name, "maps/", 5))
+	// MH: if enabled, cache full file in memory for download (map should already be cached)
+	if (offset == 0 && !sv_client->downloadcache && sv_download_precache->intvalue && strncmp(name, "maps/", 5))
 		sv_client->downloadcache = NewCachedDownload(sv_client, false);
 	// MH: if not compressing/caching, begin sending the file immediately
 	if (!sv_client->downloadcache || CheckCachedDownload(sv_client->downloadcache))
