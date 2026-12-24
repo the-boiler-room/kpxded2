@@ -38,7 +38,7 @@
     <ClCompile>
       <Optimization>MaxSpeed</Optimization>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <AdditionalIncludeDirectories>zlib;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>zlib;third_party\kpnp\include;third_party\kpnp\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>KINGPIN;DEDICATED_ONLY;WIN32;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <StringPooling>true</StringPooling>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
@@ -83,12 +83,16 @@
     <ClCompile Include="server\sv_antilag_ext.c" />
     <ClCompile Include="server\sv_ccmds.c" />
     <ClCompile Include="server\sv_codec_kpx1.c" />
+    <ClCompile Include="server\sv_codec_kpnp.c">
+      <AdditionalOptions>/std:c11 /permissive- /utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
     <ClCompile Include="server\sv_codec_legacy.c" />
     <ClCompile Include="server\sv_dlpolicy.c" />
     <ClCompile Include="server\sv_ents.c" />
     <ClCompile Include="server\sv_game.c" />
     <ClCompile Include="server\sv_httpdl.c" />
     <ClCompile Include="server\sv_init.c" />
+    <ClCompile Include="server\sv_kpnp_bridge.c" />
     <ClCompile Include="server\sv_main.c" />
     <ClCompile Include="server\sv_plugin.c" />
     <ClCompile Include="server\sv_security.c" />
@@ -101,6 +105,11 @@
     <ClCompile Include="win32\net_wins.c" />
     <ClCompile Include="win32\q_shwin.c" />
     <ClCompile Include="win32\sys_win.c" />
+    <ClCompile Include="third_party\kpnp\src\**\*.c">
+      <PreprocessorDefinitions>KPNP_BUILDING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/std:c11 /permissive- /utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <FloatingPointModel>Precise</FloatingPointModel>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="build.h" />
@@ -116,8 +125,10 @@
     <ClInclude Include="server\server.h" />
     <ClInclude Include="server\sv_antilag_ext.h" />
     <ClInclude Include="server\sv_codec.h" />
+    <ClInclude Include="server\sv_codec_kpnp.h" />
     <ClInclude Include="server\sv_dlpolicy.h" />
     <ClInclude Include="server\sv_httpdl.h" />
+    <ClInclude Include="server\sv_kpnp_bridge.h" />
     <ClInclude Include="server\sv_perf.h" />
     <ClInclude Include="server\sv_plugin.h" />
     <ClInclude Include="server\sv_security.h" />

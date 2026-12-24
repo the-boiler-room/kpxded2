@@ -215,6 +215,26 @@ const sv_codec_t sv_codec_kpx1_p33 = {
 	KPX1_ClampLayoutP33
 };
 
+const sv_codec_t sv_codec_kpnp = {
+	SV_CODEC_KPNP,
+	"kpnp-v1",
+	PROTOCOL_KPNP,
+	KPX_P33_MAX_VISIBLE_ENTS,
+	KPX_MAX_LAYOUT,
+	true,	/* accepts_kpx_patch (intercepted to native KPNP TABLESET/EVENT, 0 stuffed text!) */
+	true,	/* allow_team_outline_pvs */
+	true,	/* keep_rf2_high_bits */
+	true,	/* allow_modern_audio_dl */
+	true,	/* allow_modstack_dl */
+	KPX1_CheckMapCompatP33,
+	KPX1_SanitizeEntityStateP33,
+	KPX1_FormatKillerStats,
+	KPX1_TranslateTempEntity,
+	KPX1_HandleFilteredKPXPatch,
+	KPX1_FilterDlConfigstring,
+	KPX1_ClampLayoutP33
+};
+
 const sv_codec_t *SV_Codec_Get (sv_codec_id_t id)
 {
 	switch (id)
@@ -223,6 +243,7 @@ const sv_codec_t *SV_Codec_Get (sv_codec_id_t id)
 	case SV_CODEC_LEGACY_MH:    return &sv_codec_legacy_mh;
 	case SV_CODEC_KPX1_P32:     return &sv_codec_kpx1_p32;
 	case SV_CODEC_KPX1_P33:     return &sv_codec_kpx1_p33;
+	case SV_CODEC_KPNP:         return &sv_codec_kpnp;
 	default:                    return &sv_codec_legacy_stock;
 	}
 }
@@ -231,6 +252,9 @@ const sv_codec_t *SV_Codec_SelectForClient (const client_t *cl)
 {
 	if (!cl)
 		return &sv_codec_legacy_stock;
+
+	if (cl->protocol == PROTOCOL_KPNP)
+		return &sv_codec_kpnp;
 
 	if (cl->protocol == PROTOCOL_KPX)
 		return &sv_codec_kpx1_p33;

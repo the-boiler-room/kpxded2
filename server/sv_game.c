@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "server.h"
 #include "sv_antilag_ext.h"
+#include "sv_kpnp_bridge.h"
 #include "sv_plugin.h"
 #include <stddef.h>
 
@@ -846,7 +847,10 @@ fixed:
 	}
 
 	if (index != -1)
+	{
 		strcpy (sv.configstrings[index], val);
+		SV_KPNP_OnConfigstring (index, val);
+	}
 
 	// send the update to everyone
 	if (sv.state != ss_loading)

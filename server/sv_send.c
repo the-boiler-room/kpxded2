@@ -20,6 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // sv_main.c -- server main program
 
 #include "server.h"
+#include "sv_kpnp_bridge.h"
 
 #if KINGPIN
 // MH: compress a buffer into a svc_cpacket message
@@ -307,6 +308,13 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 	if (cl->state <= cs_zombie)
 	{
 		Com_Printf ("WARNING: SV_AddMessage to zombie/free client %d.\n", LOG_SERVER|LOG_WARNING, (int)(cl - svs.clients));
+		return;
+	}
+
+	/* Route KPNP clients to native TABLESET/EVENT sideband translation (0 stuffed-text bytes!) */
+	if (cl->protocol == PROTOCOL_KPNP)
+	{
+		SV_KPNP_InterceptEngineMessage (cl, MSG_GetData (), MSG_GetLength (), reliable);
 		return;
 	}
 
@@ -1765,6 +1773,12 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 			if (client->nocurse && is_curse_sound)
 				continue;
 #endif
+			if (client->protocol == PROTOCOL_KPNP)
+			{
+				SV_KPNP_SendSoundForClient (client, soundindex, ent, channel, clientflags,
+					origin, volume, attenuation, timeofs, (channel & CHAN_RELIABLE) ? true : false);
+				continue;
+			}
 			{
 				int prev_proto = MSG_GetWriteProtocol ();
 				int cf = clientflags;
@@ -2629,6 +2643,9 @@ void SV_SendClientMessages (void)
 	if (sv.state == ss_game)
 		SV_PrepareTickEntities ();
 
+	// Phase D KPNP v1 per-tick state push (strict 1-branch no-op when active_kpnp_clients == 0)
+	SV_KPNP_BeginTick ();
+
 	// read the next demo message if needed
 	if (sv.demofile && sv.state == ss_demo)
 	{
@@ -2670,6 +2687,13 @@ void SV_SendClientMessages (void)
 	{
 		if (c->state == cs_free)
 			continue;
+
+		if (c->protocol == PROTOCOL_KPNP)
+		{
+			if (c->state == cs_spawned && sv.state == ss_game)
+				SV_KPNP_SendSnapshotForClient (c);
+			continue;
+		}
 
 		// client requested / needs lower frame rate, skip this frame
 		if (c->state == cs_spawned && sv.framenum % c->framediv) // MH: use client's framenum divisor
@@ -2723,6 +2747,7 @@ void SV_SendClientMessages (void)
 				Netchan_Transmit (&c->netchan, 0, NULL);
 		}
 	}
+	SV_KPNP_PollTx ();
 	NET_FlushSendBatch ();
 }
 

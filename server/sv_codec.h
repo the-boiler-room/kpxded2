@@ -47,12 +47,17 @@ struct client_s;
 #define RF2_TEAM2					(1u << 27)
 #endif
 
+#ifndef PROTOCOL_KPNP
+#define PROTOCOL_KPNP				34
+#endif
+
 typedef enum
 {
 	SV_CODEC_LEGACY_STOCK = 0,	/* Unpatched Kingpin 1.21 */
 	SV_CODEC_LEGACY_MH,			/* MH Patch (patched >= 4) or SilentDuck (has_xdownload) without KPX */
 	SV_CODEC_KPX1_P32,			/* KPX client connected on Protocol 32 */
 	SV_CODEC_KPX1_P33,			/* KPX client connected on Protocol 33 */
+	SV_CODEC_KPNP,				/* KPNP v1 (libkpnp) client coexisting on same UDP port */
 	SV_CODEC_COUNT
 } sv_codec_id_t;
 
@@ -150,5 +155,6 @@ const char	*SV_KPXSyncOptDefault (int index);
 void		SV_PrepareTickEntities (void);
 void		SV_PurgeTickEntities (void);
 const sv_tick_ent_t *SV_GetTickEntities (int *out_count);
+const byte	*SV_ComputeFatPVS (vec3_t org);
 
 #endif /* SV_CODEC_H */

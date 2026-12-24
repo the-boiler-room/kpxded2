@@ -826,6 +826,10 @@ static void test_step7_misc_and_dispatch (void)
 	CHECK (SV_Codec_SelectForClient (&cl)->id == SV_CODEC_KPX1_P32, "KPX P32 has_kpxopts -> SV_CODEC_KPX1_P32");
 	cl.protocol = PROTOCOL_KPX;
 	CHECK (SV_Codec_SelectForClient (&cl)->id == SV_CODEC_KPX1_P33, "KPX P33 -> SV_CODEC_KPX1_P33");
+	cl.protocol = PROTOCOL_KPNP;
+	CHECK (SV_Codec_SelectForClient (&cl)->id == SV_CODEC_KPNP
+		&& SV_Codec_Get (SV_CODEC_KPNP)->wire_protocol == PROTOCOL_KPNP,
+		"KPNP v1 -> SV_CODEC_KPNP");
 }
 
 /*

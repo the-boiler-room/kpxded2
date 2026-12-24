@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "server.h"
 #include "sv_antilag_ext.h"
 #include "sv_httpdl.h"
+#include "sv_kpnp_bridge.h"
 #include "sv_plugin.h"
 #include "sv_watchdog.h"
 #include "../qcommon/pmove_rules.h"
@@ -428,7 +429,11 @@ void SV_DropClient (client_t *drop, qboolean notify)
 	qboolean was_human = (drop->state >= cs_connected && !SV_IsBotClientName (drop->name)) ? true : false;
 
 	// add/force the disconnect
-	if (notify)
+	if (drop->protocol == PROTOCOL_KPNP)
+	{
+		SV_KPNP_CloseClient (drop, kpnp_close_reason_of (KPNP_CLOSE_REMOVED), notify ? "disconnected" : NULL);
+	}
+	else if (notify)
 	{
 		MSG_BeginWriting (svc_disconnect);
 		SV_AddMessage (drop, true);
@@ -484,6 +489,10 @@ void SV_KickClient (client_t *cl, const char /*@null@*/*reason, const char /*@nu
 //r1: this does the final cleaning up of a client after zombie state.
 void SV_CleanClient (client_t *drop)
 {
+	if (drop->protocol == PROTOCOL_KPNP && drop->kpnp_slot >= 0)
+		SV_KPNP_CloseClient (drop, kpnp_close_reason_of (KPNP_CLOSE_FINISHED), NULL);
+	drop->kpnp_slot = -1;
+
 	//r1: drop message list
 	if (drop->messageListData)
 	{
@@ -906,6 +915,7 @@ void SV_EnterIdle (void)
 	SV_World_PurgeTransient ();
 	SV_Vote_PurgeTransient ();
 	AntiLagExt_PurgeTransient ();
+	SV_KPNP_OnIdle ();
 
 #ifdef _WIN32
 	_heapmin ();
@@ -1052,7 +1062,7 @@ static qboolean CheckUserInfoFields (char *userinfo)
 }
 #endif
 
-static qboolean SV_UserinfoValidate (const char *userinfo)
+qboolean SV_UserinfoValidate (const char *userinfo)
 {
 	const char		*s;
 	const char		*p;
@@ -1182,7 +1192,7 @@ static qboolean SV_IsValidSkinPart (const char *p)
 }
 #endif
 
-static void SV_UpdateUserinfo (client_t *cl, qboolean notifyGame)
+void SV_UpdateUserinfo (client_t *cl, qboolean notifyGame)
 {
 	char	*val;
 	int		i;
@@ -1469,6 +1479,11 @@ static void SVC_DirectConnect (void)
 	//r1: check version first of all
 	offered_proto = atoi(Cmd_Argv(1));
 	protocol = offered_proto;
+	if (offered_proto == PROTOCOL_KPNP && sv_kpnp && sv_kpnp->intvalue
+		&& SV_KPNP_RequestMentionsKPNP (net_message_buffer, net_message.cursize))
+	{
+		protocol = PROTOCOL_ORIGINAL;
+	}
 	opt_kpx_capable = (offered_proto == PROTOCOL_KPX || kpx_requested) ? true : false;
 	if (sv.kpx_active)
 	{
@@ -1813,6 +1828,10 @@ static void SVC_DirectConnect (void)
 
 		if (NET_CompareAdr (adr, &cl->netchan.remote_address))
 		{
+			/* RFC 0003 REQ-XLOSS-001: pending KPNP connect retry reuses existing slot */
+			if (SV_KPNP_RetryPendingConnect (cl, adr, net_message_buffer, net_message.cursize))
+				return;
+
 			//r1: !! fix nasty bug where non-disconnected clients (from dropped disconnect
 			//packets) could be overwritten!
 			if (cl->state != cs_zombie)
@@ -2096,6 +2115,7 @@ gotnewcl:
 	}
 
 	memset (newcl, 0, sizeof(*newcl));
+	newcl->kpnp_slot = -1;
 
 	edictnum = (int)(newcl-svs.clients)+1;
 	ent = EDICT_NUM(edictnum);
@@ -2185,6 +2205,32 @@ gotnewcl:
 	}
 
 	newcl->protocol_version = version;
+
+	/* Phase D KPNP v1 coexistence handshake — strictly AFTER SV_Sec_VerifyChallenge,
+	 * IP/userinfo bans, sv_iplimit, slot allocation, and ge->ClientConnect! */
+	if (sv_kpnp && sv_kpnp->intvalue)
+	{
+		sv_kpnp_connect_res_t kres = SV_KPNP_TryAcceptConnect (newcl, adr,
+			net_message_buffer, net_message.cursize, edictnum);
+		if (kres == SV_KPNP_CONNECT_ACCEPTED)
+		{
+			strcpy (newcl->userinfo, userinfo);
+			SV_UpdateUserinfo (newcl, true);
+			SV_InvalidateStatusCache ();
+			if (!SV_IsBotClientName (newcl->name))
+				svs.last_human_disconnect_time = 0;
+			SV_ExitIdle ();
+			return;
+		}
+		if (kres == SV_KPNP_CONNECT_REJECTED)
+		{
+			if ((svs.game_features & GMF_WANT_ALL_DISCONNECTS) && ge && ge->ClientDisconnect && newcl->edict)
+				ge->ClientDisconnect (newcl->edict);
+			newcl->state = cs_free;
+			newcl->kpnp_slot = -1;
+			return;
+		}
+	}
 
 	//moved netchan to here so userinfo changes can see remote address
 	Netchan_Setup (NS_SERVER, &newcl->netchan, adr, protocol, qport, msglen);
@@ -2992,6 +3038,14 @@ static void SV_ReadPackets (void)
 		{
 			SV_ConnectionlessPacket (&connects_this_frame);
 			continue;
+		}
+
+		// Phase D same-UDP-port KPNP v1 demux (strict 1-branch no-op when 0 KPNP peers)
+		if (SV_KPNP_HasLivePeers ())
+		{
+			sv_kpnp_demux_t dres = SV_KPNP_RouteDatagram (&net_from, net_message_buffer, net_message.cursize);
+			if (dres == SV_KPNP_DEMUX_CONSUMED || dres == SV_KPNP_DEMUX_DISCARDED)
+				continue;
 		}
 
 		// read the qport out of the message so we can fix up
@@ -4782,6 +4836,7 @@ void SV_Init (void)
 
 	SV_Vote_Init ();
 	SV_PluginInitCvars ();
+	SV_KPNP_Init ();
 #endif
 }
 
@@ -4819,12 +4874,14 @@ static void SV_FinalMessage (const char *message, qboolean reconnect)
 	for (i=0, cl = svs.clients ; i<maxclients->intvalue ; i++, cl++)
 		if (cl->state >= cs_connected)
 		{
-			Netchan_Transmit (&cl->netchan, net_message.cursize
-			, net_message_buffer);
+			if (cl->protocol == PROTOCOL_KPNP)
+				SV_KPNP_CloseClient (cl, kpnp_close_reason_of (reconnect ? KPNP_CLOSE_RESTART : KPNP_CLOSE_FINISHED), message);
+			else
+				Netchan_Transmit (&cl->netchan, net_message.cursize, net_message_buffer);
 		}
 
 	for (i=0, cl = svs.clients ; i<maxclients->intvalue ; i++, cl++)
-		if (cl->state >= cs_connected)
+		if (cl->state >= cs_connected && cl->protocol != PROTOCOL_KPNP)
 		{
 			Netchan_Transmit (&cl->netchan, net_message.cursize
 			, net_message_buffer);
@@ -4886,6 +4943,7 @@ void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing)
 #if KINGPIN
 	SV_ShutdownDownloadCache ();
 #endif
+	SV_KPNP_Shutdown ();
 
 	if (svs.demofile)
 		fclose (svs.demofile);

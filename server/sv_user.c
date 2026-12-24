@@ -3628,7 +3628,7 @@ const char *SV_GetClientName (void)
 SV_ExecuteUserCommand
 ==================
 */
-static void SV_ExecuteUserCommand (char *s)
+void SV_ExecuteUserCommand (char *s)
 {
 	const char			*teststring;
 	const char			*flattened;
@@ -3916,7 +3916,7 @@ USER CMD EXECUTION
 
 ===========================================================================
 */
-static void SV_ClientThink (client_t *cl, usercmd_t *cmd)
+void SV_ClientThink (client_t *cl, usercmd_t *cmd)
 {
 	qboolean	interpolate;
 

@@ -1729,6 +1729,12 @@ static void SV_FatPVS (vec3_t org)
 	}
 }
 
+const byte *SV_ComputeFatPVS (vec3_t org)
+{
+	SV_FatPVS (org);
+	return fatpvs;
+}
+
 // MH: get the predicted position for a client after some time
 static float SV_PredictClientPosition(const edict_t *ent, float time, vec3_t out)
 {

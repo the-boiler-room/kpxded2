@@ -19,6 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "server.h"
+#include "sv_kpnp_bridge.h"
 #include "sv_plugin.h"
 
 #ifdef _WIN32
@@ -1034,6 +1035,7 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 	Com_SetServerState (sv.state);
 	if (sv.state == ss_game)
 		SV_ItemTimers_RunFrame ();
+	SV_KPNP_OnLevelStart ();
 
 	// check for a savegame
 	SV_CheckForSavegame ();

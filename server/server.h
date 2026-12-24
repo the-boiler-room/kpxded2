@@ -470,6 +470,9 @@ typedef struct client_s
 	double			rate_tokens;
 	int64			rate_ewma_us;
 	double			rate_bps_ewma;
+
+	/* Phase D KPNP v1 adapter slot (-1 for P32/P33 clients) */
+	int				kpnp_slot;
 } client_t;
 
 // a client can leave the server in one of four ways:
@@ -724,7 +727,10 @@ int EXPORT SV_SkinIndex (int modelindex, const char *name);
 
 void SV_WriteClientdataToMessage (client_t *client, sizebuf_t *msg);
 
-//void SV_ExecuteUserCommand (char *s);
+void SV_ExecuteUserCommand (char *s);
+void SV_ClientThink (client_t *cl, usercmd_t *cmd);
+void SV_UpdateUserinfo (client_t *cl, qboolean notifyGame);
+qboolean SV_UserinfoValidate (const char *userinfo);
 void SV_InitOperatorCommands (void);
 void SV_AutoRecordOnMapStart (void);
 void SV_AutoRecordCheckHumans (void);
