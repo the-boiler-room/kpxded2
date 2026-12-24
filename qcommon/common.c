@@ -31,7 +31,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #define	MAXPRINTMSG	4096
 
-#define MAX_NUM_ARGVS	50
+#define MAX_NUM_ARGVS	256
 
 qboolean		q2_initialized = false;
 
@@ -71,6 +71,8 @@ static cvar_t	*con_filterlevel = &uninitialized_cvar;
 
 // MH: reopen the logfile
 volatile int	logfile_restart;
+cvar_t	*kp_extlimits_world;
+cvar_t	*kp_extlimits_game;
 
 #ifndef DEDICATED_ONLY
 cvar_t	*showtrace;
@@ -912,16 +914,99 @@ void MSG_EndWrite (messagelist_t *out)
 	out->cursize = msgbuff.cursize;
 }
 
+static int kpx_msg_read_protocol = PROTOCOL_ORIGINAL;
+static int kpx_msg_write_protocol = PROTOCOL_ORIGINAL;
+
+void MSG_SetReadProtocol (int protocol)
+{
+	kpx_msg_read_protocol = (protocol == PROTOCOL_KPX) ? PROTOCOL_KPX : PROTOCOL_ORIGINAL;
+}
+
+int MSG_GetReadProtocol (void)
+{
+	return kpx_msg_read_protocol;
+}
+
+void MSG_SetWriteProtocol (int protocol)
+{
+	kpx_msg_write_protocol = (protocol == PROTOCOL_KPX) ? PROTOCOL_KPX : PROTOCOL_ORIGINAL;
+}
+
+int MSG_GetWriteProtocol (void)
+{
+	return kpx_msg_write_protocol;
+}
+
+void KPX_WriteCaps (const kpx_caps_t *caps)
+{
+	MSG_WriteShort ((int)caps->version);
+	MSG_WriteShort ((int)caps->coord_bits);
+	MSG_WriteLong ((int)caps->max_edicts);
+	MSG_WriteLong ((int)caps->max_models);
+	MSG_WriteLong ((int)caps->max_sounds);
+	MSG_WriteLong ((int)caps->max_images);
+	MSG_WriteLong ((int)caps->max_lightflares);
+	MSG_WriteLong ((int)caps->max_juniors);
+	MSG_WriteLong ((int)caps->max_clients);
+	MSG_WriteLong ((int)caps->max_msglen);
+	MSG_WriteLong ((int)caps->flags);
+}
+
+void KPX_WriteCapsBuf (sizebuf_t *sb, const kpx_caps_t *caps)
+{
+	SZ_WriteShort (sb, (int)caps->version);
+	SZ_WriteShort (sb, (int)caps->coord_bits);
+	SZ_WriteLong (sb, (int)caps->max_edicts);
+	SZ_WriteLong (sb, (int)caps->max_models);
+	SZ_WriteLong (sb, (int)caps->max_sounds);
+	SZ_WriteLong (sb, (int)caps->max_images);
+	SZ_WriteLong (sb, (int)caps->max_lightflares);
+	SZ_WriteLong (sb, (int)caps->max_juniors);
+	SZ_WriteLong (sb, (int)caps->max_clients);
+	SZ_WriteLong (sb, (int)caps->max_msglen);
+	SZ_WriteLong (sb, (int)caps->flags);
+}
+
+void KPX_ReadCaps (sizebuf_t *sb, kpx_caps_t *caps)
+{
+	memset (caps, 0, sizeof(*caps));
+	caps->version         = (uint16)MSG_ReadShort (sb);
+	caps->coord_bits      = (uint16)MSG_ReadShort (sb);
+	caps->max_edicts      = (uint32)MSG_ReadLong (sb);
+	caps->max_models      = (uint32)MSG_ReadLong (sb);
+	caps->max_sounds      = (uint32)MSG_ReadLong (sb);
+	caps->max_images      = (uint32)MSG_ReadLong (sb);
+	caps->max_lightflares = (uint32)MSG_ReadLong (sb);
+	caps->max_juniors     = (uint32)MSG_ReadLong (sb);
+	caps->max_clients     = (uint32)MSG_ReadLong (sb);
+	caps->max_msglen      = (uint32)MSG_ReadLong (sb);
+	caps->flags           = (uint32)MSG_ReadLong (sb);
+	KPX_CapsComputeOffsets (caps);
+}
+
 void MSG_WriteCoord (float f)
 {
-	MSG_WriteShort ((int)(f*8));
+	int v = (int)(f >= 0.0f ? (f * 8.0f + 0.5f) : (f * 8.0f - 0.5f));
+	if (kpx_msg_write_protocol == PROTOCOL_KPX)
+		MSG_WriteLong (v);
+	else
+		MSG_WriteShort ((int)(f*8));
 }
 
 void MSG_WritePos (vec3_t pos)
 {
-	MSG_WriteShort ((int)(pos[0]*8));
-	MSG_WriteShort ((int)(pos[1]*8));
-	MSG_WriteShort ((int)(pos[2]*8));
+	if (kpx_msg_write_protocol == PROTOCOL_KPX)
+	{
+		MSG_WriteCoord (pos[0]);
+		MSG_WriteCoord (pos[1]);
+		MSG_WriteCoord (pos[2]);
+	}
+	else
+	{
+		MSG_WriteShort ((int)(pos[0]*8));
+		MSG_WriteShort ((int)(pos[1]*8));
+		MSG_WriteShort ((int)(pos[2]*8));
+	}
 }
 
 void MSG_WriteAngle (float f)
@@ -1233,14 +1318,25 @@ char *MSG_ReadStringLine (sizebuf_t *msg_read)
 
 float MSG_ReadCoord (sizebuf_t *msg_read)
 {
+	if (kpx_msg_read_protocol == PROTOCOL_KPX)
+		return MSG_ReadLong(msg_read) * 0.125f;
 	return MSG_ReadShort(msg_read) * 0.125f;
 }
 
 void MSG_ReadPos (sizebuf_t *msg_read, vec3_t pos)
 {
-	pos[0] = MSG_ReadShort(msg_read) * 0.125f;
-	pos[1] = MSG_ReadShort(msg_read) * 0.125f;
-	pos[2] = MSG_ReadShort(msg_read) * 0.125f;
+	if (kpx_msg_read_protocol == PROTOCOL_KPX)
+	{
+		pos[0] = MSG_ReadLong(msg_read) * 0.125f;
+		pos[1] = MSG_ReadLong(msg_read) * 0.125f;
+		pos[2] = MSG_ReadLong(msg_read) * 0.125f;
+	}
+	else
+	{
+		pos[0] = MSG_ReadShort(msg_read) * 0.125f;
+		pos[1] = MSG_ReadShort(msg_read) * 0.125f;
+		pos[2] = MSG_ReadShort(msg_read) * 0.125f;
+	}
 }
 
 float MSG_ReadAngle (sizebuf_t *msg_read)
@@ -2172,11 +2268,6 @@ void *Z_Realloc (void *ptr, int size)
 {
 	zhead_t	*z;
 
-	z = ((zhead_t *)ptr) - 1;
-
-	if (z->magic != Z_MAGIC && z->magic != Z_MAGIC_DEBUG)
-		Com_Error (ERR_DIE, "Z_Realloc: bad magic");
-
 	//malloc can crash if negative size is passed, woops.
 	if (size < 0)
 		Com_Error (ERR_DIE, "Z_Realloc: Illegal allocation size of %d bytes from %p", size,
@@ -2187,6 +2278,14 @@ void *Z_Realloc (void *ptr, int size)
 #else
 		NULL);
 #endif
+
+	if (!ptr)
+		return Z_TagMalloc (size, 0);
+
+	z = ((zhead_t *)ptr) - 1;
+
+	if (z->magic != Z_MAGIC && z->magic != Z_MAGIC_DEBUG)
+		Com_Error (ERR_DIE, "Z_Realloc: bad magic");
 
 	size = size + sizeof(zhead_t);
 	z = realloc(z, size);
@@ -2685,8 +2784,22 @@ void Qcommon_Init (int argc, char **argv)
 	Cbuf_AddText ("exec default.cfg\n");
 	Cbuf_AddText ("exec config.cfg\n");
 
+	{
+		cvar_t	*kp_profile = Cvar_Get ("kp_profile", "", CVAR_NOSET);
+		if (kp_profile && kp_profile->string[0])
+		{
+			if (strstr (kp_profile->string, "..") || strchr (kp_profile->string, ':'))
+				Com_Printf ("WARNING: ignoring unsafe kp_profile path \"%s\"\n", LOG_SERVER|LOG_WARNING, kp_profile->string);
+			else
+				Cbuf_AddText (va ("exec \"%s\"\n", kp_profile->string));
+		}
+	}
+
 	Cbuf_AddEarlyCommands (true);
 	Cbuf_Execute ();
+
+	kp_extlimits_world = Cvar_Get ("kp_extlimits_world", "0", CVAR_NOSET);
+	kp_extlimits_game = Cvar_Get ("kp_extlimits_game", "0", CVAR_NOSET);
 
 	//
 	// init commands and vars
@@ -2727,6 +2840,7 @@ void Qcommon_Init (int argc, char **argv)
 
 	//s = va("R1Q2 %s %s %s %s", VERSION, CPUSTRING, __DATE__, BUILDSTRING);
 	Cvar_Get ("version", R1Q2_VERSION_STRING, CVAR_SERVERINFO|CVAR_NOSET);
+	Cvar_Get ("kpx_version", KPX_VERSION_STR, CVAR_SERVERINFO|CVAR_NOSET);
 
 #ifndef NO_SERVER
 	if (dedicated->intvalue)

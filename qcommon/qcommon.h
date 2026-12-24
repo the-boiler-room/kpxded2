@@ -37,6 +37,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 #include "../game/q_shared.h"
+#include "kpx_proto.h"
 
 #define	BASEDIRNAME	"main"
 
@@ -174,7 +175,7 @@ typedef struct messagelist_s
 	struct messagelist_s	*next;
 
 	//message length
-	int16					cursize;
+	int						cursize;
 
 	//is it reliable?
 	byte					reliable;
@@ -197,6 +198,14 @@ void SZ_Print (sizebuf_t *buf, const char *data);	// strcats onto the sizebuf
 extern	entity_state_t	null_entity_state;
 extern	usercmd_t		null_usercmd;
 extern	cvar_t			uninitialized_cvar;
+
+void MSG_SetReadProtocol (int protocol);
+int  MSG_GetReadProtocol (void);
+void MSG_SetWriteProtocol (int protocol);
+int  MSG_GetWriteProtocol (void);
+void KPX_WriteCaps (const kpx_caps_t *caps);
+void KPX_WriteCapsBuf (sizebuf_t *sb, const kpx_caps_t *caps);
+void KPX_ReadCaps (sizebuf_t *sb, kpx_caps_t *caps);
 
 void MSG_WriteChar (int c);
 void MSG_BeginWriting (int c);
@@ -888,7 +897,22 @@ typedef struct
 	unsigned	in_dropped;
 
 	unsigned	packetdup;
+
+	uint32		kpx_magic;
+	qboolean	kpx_frag_enabled;
+	int			kpx_max_msglen;
+	byte		*kpx_message_buf;
+	byte		*kpx_reliable_buf;
+	byte		*kpx_frag_send_buf;
+	byte		*kpx_frag_recv_buf;
+	unsigned	kpx_frag_recv_seq;
+	int			kpx_frag_recv_len;
+	int			kpx_frag_recv_count;
+	unsigned	kpx_frag_recv_time;
+	qboolean	kpx_frag_recv_reliable;
 } netchan_t;
+
+#define KPX_NETCHAN_MAGIC	0x4B50584Eu
 
 extern	netadr_t	net_from;
 extern	sizebuf_t	net_message;
@@ -897,6 +921,8 @@ extern	byte		net_message_buffer[MAX_MSGLEN];
 
 void Netchan_Init (void);
 void Netchan_Setup (netsrc_t sock, netchan_t *chan, netadr_t *adr, int protocol, int qport, unsigned msglen);
+qboolean Netchan_EnableKPX (netchan_t *chan, int max_msglen);
+void Netchan_FreeKPX (netchan_t *chan);
 
 qboolean Netchan_NeedReliable (netchan_t *chan);
 int	 Netchan_Transmit (netchan_t *chan, int length, const byte /*@null@*/*data);
@@ -976,18 +1002,31 @@ typedef struct
 	int			contents;
 	int			cluster;
 	int			area;
-	uint16		firstleafbrush;
-	uint16		numleafbrushes;
+	uint32		firstleafbrush;
+	uint32		numleafbrushes;
 } cleaf_t;
 
 extern	int			numclusters;
 extern	int			numcmodels;
-extern	cleaf_t		map_leafs[MAX_MAP_LEAFS];
+extern	cleaf_t		*map_leafs;
+extern	mapsurface_t	*map_surfaces;
+extern	cvar_t		*kp_extlimits_world;
+extern	cvar_t		*kp_extlimits_game;
 
 #define	CM_NumClusters	(numclusters)
 #define	CM_NumInlineModels	(numcmodels)
 #define CM_LeafCluster(x) (map_leafs[x].cluster)
 #define CM_LeafArea(x) (map_leafs[x].area)
+
+qboolean	CM_IsQBSP (void);
+int			CM_NumAreas (void);
+void		CM_WorldBounds (vec3_t mins, vec3_t maxs);
+qboolean	CM_HasBSPX (void);
+int			CM_BSPXNumLumps (void);
+qboolean	CM_FindBSPXLump (const char *name, int *out_ofs, int *out_len);
+void		CM_GetRenderLimits (int *out_lighting_bytes, int *out_faces, int *out_verts);
+void		CM_PurgeVisCache (void);
+size_t		CM_VisCacheBytes (void);
 
 void		EXPORT CM_SetAreaPortalState (int portalnum, qboolean open);
 qboolean	EXPORT CM_AreasConnected (int area1, int area2);
@@ -1013,6 +1052,7 @@ extern qboolean pm_airaccelerate;
 #endif
 
 void Pmove (pmove_new_t *pmove);
+void PmoveEx (pmove_new_t *pmove, int origin32[3], int velocity32[3]);
 
 // MH: used in SV_BuildClientFrame
 void PM_ClipVelocity (vec3_t in, vec3_t normal, vec3_t out, float overbounce);
@@ -1042,6 +1082,20 @@ void	FS_SetGamedir (const char *dir);
 char	*EXPORT FS_Gamedir (void);
 char	*FS_NextPath (const char *prevpath);
 void	FS_ExecConfig (const char *filename);
+
+qboolean	FS_ModDirSafe (const char *dir);
+const char	*FS_Basedir (void);
+void		FS_AddPackDirs (void);
+int			FS_GetPackDirCount (void);
+const char	*FS_GetPackDir (int index);
+const char	*FS_GetModStackString (void);
+qboolean	FS_IsMountedPackDir (const char *dir);
+int			FS_OpenFileInModDir (const char *moddir, const char *relpath, FILE **file, int openHandle, qboolean *closeHandle);
+qboolean	FS_FindFileOwnerModDir (const char *relpath, char *out_moddir, int out_size);
+char		**FS_ListMapsAll (int *out_num);
+qboolean	FS_ReadBspMeta (const char *bspname, char *out_title, int title_size, int *out_flags);
+qboolean	FS_ReadBspMetaEx (const char *bspname, char *out_title, int title_size, int *out_flags, unsigned int *out_mtime);
+qboolean	FS_StatBsp (const char *bspname, unsigned int *out_size, unsigned int *out_mtime);
 
 qboolean FS_ExistsInGameDir (char *filename);
 
@@ -1256,6 +1310,7 @@ void	Sys_AppActivate (void);
 #ifndef NO_SERVER
 void	Sys_UnloadGame (void);
 void *Sys_GetGameAPI (void *parms, int baseq2DLL);
+void *Sys_GetGameAPIEx (void *parms, int baseq2DLL, qboolean *found_ex);
 // loads the game dll and calls the api init function
 
 char	*Sys_ConsoleInput (void);

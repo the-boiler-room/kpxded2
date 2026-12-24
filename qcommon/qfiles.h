@@ -215,6 +215,10 @@ typedef struct miptex_s
 
 #define IDBSPHEADER	(('P'<<24)+('S'<<16)+('B'<<8)+'I')
 		// little-endian "IBSP"
+#define IDQBSPHEADER	(('P'<<24)+('S'<<16)+('B'<<8)+'Q')
+		// little-endian "QBSP" (extended 32-bit limits)
+#define IDBSPXHEADER	(('X'<<24)+('P'<<16)+('S'<<8)+'B')
+		// little-endian "BSPX" (ericw-tools 2.0 extension lumps)
 
 #define BSPVERSION	38
 
@@ -243,6 +247,12 @@ typedef struct miptex_s
 #define	MAX_MAP_SURFEDGES	256000
 #define	MAX_MAP_LIGHTING	0x200000
 #define	MAX_MAP_VISIBILITY	0x100000
+
+// Extended (kp_extlimits_world 1) anti-OOM sanity guards for dynamic map loading
+#define	KPX_MAX_MAP_LUMP_ELEMS	(1 << 24)
+#define	KPX_MAX_MAP_VISIBILITY	(256 << 20)
+#define	KPX_MAX_MAP_ENTSTRING	(64 << 20)
+#define	KPX_MAX_BSPX_LUMPS		128
 
 // key / value pair sizes
 
@@ -393,6 +403,64 @@ typedef struct
 	int32		numsides;
 	int32		contents;
 } dbrush_t;
+
+typedef struct
+{
+	int32		planenum;
+	int32		children[2];
+	float		mins[3];
+	float		maxs[3];
+	uint32		firstface;
+	uint32		numfaces;
+} PACKED_STRUCT dnode_q_t;
+
+typedef struct
+{
+	uint32		v[2];
+} PACKED_STRUCT dedge_q_t;
+
+typedef struct
+{
+	uint32		planenum;
+	int32		side;
+	int32		firstedge;
+	int32		numedges;
+	int32		texinfo;
+	byte		styles[MAXLIGHTMAPS];
+	int32		lightofs;
+} PACKED_STRUCT dface_q_t;
+
+typedef struct
+{
+	int32		contents;
+	int32		cluster;
+	int32		area;
+	float		mins[3];
+	float		maxs[3];
+	uint32		firstleafface;
+	uint32		numleaffaces;
+	uint32		firstleafbrush;
+	uint32		numleafbrushes;
+} PACKED_STRUCT dleaf_q_t;
+
+typedef struct
+{
+	uint32		planenum;
+	int32		texinfo;
+} PACKED_STRUCT dbrushside_q_t;
+
+typedef struct
+{
+	int32		ident;		// IDBSPXHEADER ("BSPX")
+	int32		numlumps;
+} PACKED_STRUCT bspx_header_t;
+
+typedef struct
+{
+	char		lumpname[24];
+	int32		fileofs;
+	int32		filelen;
+} PACKED_STRUCT bspx_lump_t;
 
 #define	ANGLE_UP	-1
 #define	ANGLE_DOWN	-2

@@ -46,12 +46,25 @@ typedef struct
 	cplane_t	groundplane;
 	int			groundcontents;
 
-	int16		previous_origin[3];
+	int			previous_origin[3];
 	qboolean	ladder;
+	vec3_t		ladder_normal;
+	qboolean	ladder_detach;
 } pml_t;
+
+static qboolean PM_EasyLaddersEnabled (void)
+{
+	static cvar_t *cv_easy_ladders = NULL;
+	if (!cv_easy_ladders)
+		cv_easy_ladders = Cvar_Get ("sv_easy_ladders", "1", 0);
+	return (cv_easy_ladders && cv_easy_ladders->value != 0.0f) ? true : false;
+}
 
 static pmove_new_t		*pm;
 static pml_t			pml;
+static int				pm_origin32[3];
+static int				pm_velocity32[3];
+static qboolean			pm_has_ex;
 
 
 // movement parameters
@@ -568,27 +581,102 @@ static void PM_AddCurrents (vec3_t	wishvel)
 
 	if (pml.ladder && fabs(pml.velocity[2]) <= 200)
 	{
-		if ((pm->viewangles[PITCH] <= -15) && (pm->cmd.forwardmove > 0))
-			wishvel[2] = 200;
-		else if ((pm->viewangles[PITCH] >= 15) && (pm->cmd.forwardmove > 0))
-			wishvel[2] = -200;
-		else if (pm->cmd.upmove > 0)
-			wishvel[2] = 200;
-		else if (pm->cmd.upmove < 0)
-			wishvel[2] = -200;
+		if (PM_EasyLaddersEnabled ())
+		{
+			float		nx = pml.ladder_normal[0];
+			float		ny = pml.ladder_normal[1];
+			float		tx_u = -ny;
+			float		ty_u = nx;
+			float		away = wishvel[0] * nx + wishvel[1] * ny;
+			float		wish_horiz = (float)sqrt (wishvel[0] * wishvel[0] + wishvel[1] * wishvel[1]);
+
+			/* Require a deliberate push away from the ladder (e.g. S backpedal or turning away + W)
+			 * so small aim wobbles (away 10..60 u/s) never cause hair-trigger drops. */
+			pml.ladder_detach = (away > 80.0f && away > 0.35f * wish_horiz) ? true : false;
+			if (pml.ladder_detach)
+			{
+				if (pm->cmd.upmove > 0)
+					wishvel[2] = 200;
+				else if (pm->cmd.upmove < 0)
+					wishvel[2] = -200;
+				else
+					wishvel[2] = 0;
+			}
+			else
+			{
+				const float	into_limit = -25.0f;
+				const float	fwd_tan_limit = 28.0f;
+				const float	strafe_tan_limit = 64.0f;
+				float		fwd_tan = (pml.forward[0] * tx_u + pml.forward[1] * ty_u) * pm->cmd.forwardmove;
+				float		side_tan = (pml.right[0] * tx_u + pml.right[1] * ty_u) * pm->cmd.sidemove;
+				float		tan_out, tan_max, clamped_away;
+
+				if ((pm->viewangles[PITCH] <= -5) && (pm->cmd.forwardmove > 0))
+					wishvel[2] = 200;
+				else if ((pm->viewangles[PITCH] >= 15) && (pm->cmd.forwardmove > 0))
+					wishvel[2] = -200;
+				else if (pm->cmd.upmove > 0)
+					wishvel[2] = 200;
+				else if (pm->cmd.upmove < 0)
+					wishvel[2] = -200;
+				else
+					wishvel[2] = 0;
+
+				/* Separate unintentional tangential slide from angled W (tight ~28 u/s rung grip)
+				 * from deliberate A/D strafing (controlled ~64 u/s sideways speed). */
+				if (fwd_tan > fwd_tan_limit)
+					fwd_tan = fwd_tan_limit;
+				else if (fwd_tan < -fwd_tan_limit)
+					fwd_tan = -fwd_tan_limit;
+
+				if (side_tan > strafe_tan_limit)
+					side_tan = strafe_tan_limit;
+				else if (side_tan < -strafe_tan_limit)
+					side_tan = -strafe_tan_limit;
+
+				tan_out = fwd_tan + side_tan;
+				tan_max = (pm->cmd.sidemove != 0) ? strafe_tan_limit : fwd_tan_limit;
+				if (tan_out > tan_max)
+					tan_out = tan_max;
+				else if (tan_out < -tan_max)
+					tan_out = -tan_max;
+
+				/* Clamp normal component to [-25, 0] while latched: gentle push into rungs for
+				 * clean climb/ledge top-out, and zero outward drift from small aim wobbles. */
+				clamped_away = away;
+				if (clamped_away < into_limit)
+					clamped_away = into_limit;
+				else if (clamped_away > 0.0f)
+					clamped_away = 0.0f;
+
+				wishvel[0] = clamped_away * nx + tan_out * tx_u;
+				wishvel[1] = clamped_away * ny + tan_out * ty_u;
+			}
+		}
 		else
-			wishvel[2] = 0;
+		{
+			if ((pm->viewangles[PITCH] <= -15) && (pm->cmd.forwardmove > 0))
+				wishvel[2] = 200;
+			else if ((pm->viewangles[PITCH] >= 15) && (pm->cmd.forwardmove > 0))
+				wishvel[2] = -200;
+			else if (pm->cmd.upmove > 0)
+				wishvel[2] = 200;
+			else if (pm->cmd.upmove < 0)
+				wishvel[2] = -200;
+			else
+				wishvel[2] = 0;
 
-		// limit horizontal speed when on a ladder
-		if (wishvel[0] < -25)
-			wishvel[0] = -25;
-		else if (wishvel[0] > 25)
-			wishvel[0] = 25;
+			// limit horizontal speed when on a ladder
+			if (wishvel[0] < -25)
+				wishvel[0] = -25;
+			else if (wishvel[0] > 25)
+				wishvel[0] = 25;
 
-		if (wishvel[1] < -25)
-			wishvel[1] = -25;
-		else if (wishvel[1] > 25)
-			wishvel[1] = 25;
+			if (wishvel[1] < -25)
+				wishvel[1] = -25;
+			else if (wishvel[1] > 25)
+				wishvel[1] = 25;
+		}
 	}
 
 
@@ -805,10 +893,22 @@ static void PM_AirMove (void)
 
 	if ( pml.ladder )
 	{
-		PM_Accelerate (wishdir, wishspeed, pm_accelerate);
+		float	ladder_accel = pm_accelerate;
+		if (PM_EasyLaddersEnabled () && !pml.ladder_detach && pm->cmd.sidemove != 0
+			&& wishspeed > 0.0f && wishspeed < pm_stopspeed)
+		{
+			/* Compensate for pm_stopspeed friction floor (600 u/s^2) so deliberate stationary
+			 * A/D ladder strafing reaches its controlled ~64 u/s cap crisply instead of sluggishly. */
+			ladder_accel = pm_accelerate * (pm_stopspeed / wishspeed);
+		}
+		PM_Accelerate (wishdir, wishspeed, ladder_accel);
 		if (FLOAT_EQ_ZERO(wishvel[2]))
 		{
-			if (FLOAT_GT_ZERO(pml.velocity[2]))
+			if (pml.ladder_detach && PM_EasyLaddersEnabled ())
+			{
+				pml.velocity[2] -= pm->s.gravity * pml.frametime;
+			}
+			else if (FLOAT_GT_ZERO(pml.velocity[2]))
 			{
 				pml.velocity[2] -= pm->s.gravity * pml.frametime;
 				if (FLOAT_LT_ZERO(pml.velocity[2]))
@@ -1108,6 +1208,8 @@ static void PM_CheckSpecialMovement (void)
 		return;
 
 	pml.ladder = false;
+	pml.ladder_detach = false;
+	VectorClear (pml.ladder_normal);
 
 	// check for ladder
 	flatforward[0] = pml.forward[0];
@@ -1117,8 +1219,84 @@ static void PM_CheckSpecialMovement (void)
 
 	VectorMA (pml.origin, 1, flatforward, spot);
 	trace = pm->trace (pml.origin, pm->mins, pm->maxs, spot);
+	if (!((trace.fraction < 1) && (trace.contents & CONTENTS_LADDER))
+		&& PM_EasyLaddersEnabled () && !pm->groundentity && fabs (pml.velocity[2]) <= 200.0)
+	{
+		/* Airborne side-glance / angled-approach retention: probe 1.5u at +/-45 deg from flatforward
+		 * so glancing sideways mid-climb never drops you, while never grabbing ladders behind your back. */
+		static const float	diag_s = 0.70710678f;
+		vec3_t				flatright, probe_dir;
+		int					k;
+
+		flatright[0] = flatforward[1];
+		flatright[1] = -flatforward[0];
+		flatright[2] = 0;
+
+		for (k = 0; k < 2; k++)
+		{
+			float	sgn = (k == 0) ? 1.0f : -1.0f;
+			trace_t	dtrace;
+
+			probe_dir[0] = (flatforward[0] + sgn * flatright[0]) * diag_s;
+			probe_dir[1] = (flatforward[1] + sgn * flatright[1]) * diag_s;
+			probe_dir[2] = 0;
+			VectorMA (pml.origin, 1.5f, probe_dir, spot);
+			dtrace = pm->trace (pml.origin, pm->mins, pm->maxs, spot);
+			if ((dtrace.fraction < 1) && (dtrace.contents & CONTENTS_LADDER))
+			{
+				float	hnx = dtrace.plane.normal[0];
+				float	hny = dtrace.plane.normal[1];
+				float	hlen = (float)sqrt (hnx * hnx + hny * hny);
+				if (hlen >= 0.001f)
+				{
+					hnx /= hlen;
+					hny /= hlen;
+					/* Front-hemisphere check: ladder face must not be behind the player's back */
+					if (flatforward[0] * hnx + flatforward[1] * hny <= 0.05f)
+					{
+						trace = dtrace;
+						break;
+					}
+				}
+			}
+		}
+	}
 	if ((trace.fraction < 1) && (trace.contents & CONTENTS_LADDER))
+	{
 		pml.ladder = true;
+		pml.ladder_normal[0] = trace.plane.normal[0];
+		pml.ladder_normal[1] = trace.plane.normal[1];
+		pml.ladder_normal[2] = 0;
+		if (VectorNormalize (pml.ladder_normal) < 0.001f)
+		{
+			pml.ladder_normal[0] = -flatforward[0];
+			pml.ladder_normal[1] = -flatforward[1];
+			pml.ladder_normal[2] = 0;
+		}
+		if (PM_EasyLaddersEnabled () && pm->groundentity)
+		{
+			float		raw_x = flatforward[0] * pm->cmd.forwardmove + pml.right[0] * pm->cmd.sidemove;
+			float		raw_y = flatforward[1] * pm->cmd.forwardmove + pml.right[1] * pm->cmd.sidemove;
+			float		away = raw_x * pml.ladder_normal[0] + raw_y * pml.ladder_normal[1];
+			float		tx = raw_x - away * pml.ladder_normal[0];
+			float		ty = raw_y - away * pml.ladder_normal[1];
+			float		side = (float)sqrt (tx * tx + ty * ty);
+			qboolean	want_up = ((pm->viewangles[PITCH] <= -5) && (pm->cmd.forwardmove > 0)) || (pm->cmd.upmove > 0);
+			qboolean	want_down = ((pm->viewangles[PITCH] >= 15) && (pm->cmd.forwardmove > 0)) || (pm->cmd.upmove < 0);
+			qboolean	push_into = (-away > 40.0f && -away >= side * 0.7f) ? true : false;
+			qboolean	walking_away = (away > 20.0f) ? true : false;
+			qboolean	passing_sideways = (side > 25.0f && -away < side * 0.85f) ? true : false;
+
+			/* On the ground, latch cleanly when actively pressing into the ladder face to climb,
+			 * while refusing to glue when walking away, brushing past sideways, or walking level. */
+			if (walking_away)
+				pml.ladder = false;
+			else if (push_into && (want_up || want_down))
+				pml.ladder = true;
+			else if (passing_sideways || (!want_up && !want_down))
+				pml.ladder = false;
+		}
+	}
 
 	// check for water jump
 	if (pm->waterlevel != 2)
@@ -1428,6 +1606,15 @@ static void PM_DeadMove (void)
 }
 
 
+static int16 PM_ClampShort32 (int v)
+{
+	if (v < -32768)
+		return -32768;
+	if (v > 32767)
+		return 32767;
+	return (int16)v;
+}
+
 static qboolean	PM_GoodPosition (void)
 {
 	trace_t	trace;
@@ -1436,9 +1623,9 @@ static qboolean	PM_GoodPosition (void)
 	if (pm->s.pm_type == PM_SPECTATOR)
 		return true;
 
-	origin[0] = end[0] = pm->s.origin[0]*0.125f;
-	origin[1] = end[1] = pm->s.origin[1]*0.125f;
-	origin[2] = end[2] = pm->s.origin[2]*0.125f;
+	origin[0] = end[0] = (pm_has_ex ? pm_origin32[0] : pm->s.origin[0])*0.125f;
+	origin[1] = end[1] = (pm_has_ex ? pm_origin32[1] : pm->s.origin[1])*0.125f;
+	origin[2] = end[2] = (pm_has_ex ? pm_origin32[2] : pm->s.origin[2])*0.125f;
 	trace = pm->trace (origin, pm->mins, pm->maxs, end);
 
 	return !trace.allsolid;
@@ -1456,72 +1643,74 @@ static void PM_SnapPosition (void)
 {
 	int		sign[3];
 	int		i, j, bits;
-	int16	base[3];
+	int		base[3];
 	// try all single bits first
 	const static int jitterbits[8] = {0,4,1,2,3,5,6,7};
 
-#if KINGPIN
 	qboolean fix = false;
 	client_t *cl;
-	for (i = 0, cl = svs.clients; i < maxclients->intvalue; i++, cl++)
+	for (i = 0, cl = svs.clients; cl && i < maxclients->intvalue; i++, cl++)
 	{
-		if (cl->edict->inuse
-			&& pm->s.origin[0] * 0.125f == cl->edict->s.origin[0]
-			&& pm->s.origin[1] * 0.125f == cl->edict->s.origin[1]
-			&& pm->s.origin[2] * 0.125f == cl->edict->s.origin[2])
+		if (cl->edict && cl->edict->inuse
+			&& (pm_has_ex ? pm_origin32[0] : pm->s.origin[0]) * 0.125f == cl->edict->s.origin[0]
+			&& (pm_has_ex ? pm_origin32[1] : pm->s.origin[1]) * 0.125f == cl->edict->s.origin[1]
+			&& (pm_has_ex ? pm_origin32[2] : pm->s.origin[2]) * 0.125f == cl->edict->s.origin[2])
 		{
 			fix = cl->has_snapfix;
 			break;
 		}
 	}
-#endif
 
 	// snap velocity to eigths
-	pm->s.velocity[0] = (int)(pml.velocity[0]*8);
-	pm->s.velocity[1] = (int)(pml.velocity[1]*8);
-	pm->s.velocity[2] = (int)(pml.velocity[2]*8);
+	pm_velocity32[0] = (int)(pml.velocity[0]*8);
+	pm_velocity32[1] = (int)(pml.velocity[1]*8);
+	pm_velocity32[2] = (int)(pml.velocity[2]*8);
+	pm->s.velocity[0] = PM_ClampShort32 (pm_velocity32[0]);
+	pm->s.velocity[1] = PM_ClampShort32 (pm_velocity32[1]);
+	pm->s.velocity[2] = PM_ClampShort32 (pm_velocity32[2]);
 
 	for (i=0 ; i<3 ; i++)
 	{
-#if KINGPIN
 		if (fix)
-			pm->s.origin[i] = (int)(pml.origin[i] * 8 + (pml.origin[i] < 0 ? -0.5f : 0.5f)); // MH: round to nearest instead of 0
+			pm_origin32[i] = (int)(pml.origin[i] * 8 + (pml.origin[i] < 0 ? -0.5f : 0.5f)); // MH: round to nearest instead of 0
 		else
-#endif
-			pm->s.origin[i] = (int)(pml.origin[i] * 8);
+			pm_origin32[i] = (int)(pml.origin[i] * 8);
+		pm->s.origin[i] = PM_ClampShort32 (pm_origin32[i]);
 		// MH: rounding-agnostic jitter
-		if (pm->s.origin[i] * 0.125f == pml.origin[i])
+		if (pm_origin32[i] * 0.125f == pml.origin[i])
 			sign[i] = 0;
-		else if (pm->s.origin[i] * 0.125f < pml.origin[i])
+		else if (pm_origin32[i] * 0.125f < pml.origin[i])
 			sign[i] = 1;
 		else
 			sign[i] = -1;
 	}
-	//VectorCopy (pm->s.origin, base);
-	base[0] = pm->s.origin[0];
-	base[1] = pm->s.origin[1];
-	base[2] = pm->s.origin[2];
+	base[0] = pm_origin32[0];
+	base[1] = pm_origin32[1];
+	base[2] = pm_origin32[2];
 
 	// try all combinations
 	for (j=0 ; j<8 ; j++)
 	{
 		bits = jitterbits[j];
-		VectorCopy (base, pm->s.origin);
+		VectorCopy (base, pm_origin32);
 		for (i=0 ; i<3 ; i++)
 			if (bits & (1<<i) )
-				pm->s.origin[i] += sign[i];
+				pm_origin32[i] += sign[i];
+		pm->s.origin[0] = PM_ClampShort32 (pm_origin32[0]);
+		pm->s.origin[1] = PM_ClampShort32 (pm_origin32[1]);
+		pm->s.origin[2] = PM_ClampShort32 (pm_origin32[2]);
 
 		if (PM_GoodPosition ())
 			return;
 	}
 
 	// go back to the last position
-	//XXXXXXXXXXXXXXXXXXXXX this is short -> float !!!!!
-	//VectorCopy (pml.previous_origin, pm->s.origin);
-	pm->s.origin[0] = pml.previous_origin[0];
-	pm->s.origin[1] = pml.previous_origin[1];
-	pm->s.origin[2] = pml.previous_origin[2];
-//	Com_DPrintf ("using previous_origin\n");
+	pm_origin32[0] = pml.previous_origin[0];
+	pm_origin32[1] = pml.previous_origin[1];
+	pm_origin32[2] = pml.previous_origin[2];
+	pm->s.origin[0] = PM_ClampShort32 (pm_origin32[0]);
+	pm->s.origin[1] = PM_ClampShort32 (pm_origin32[1]);
+	pm->s.origin[2] = PM_ClampShort32 (pm_origin32[2]);
 }
 
 #if 0
@@ -1572,26 +1761,29 @@ PM_InitialSnapPosition
 static void PM_InitialSnapPosition(void)
 {
 	int        x, y, z;
-	int16      base[3];
+	int        base[3];
 	const static int offset[3] = { 0, -1, 1 };
 
-	VectorCopy (pm->s.origin, base);
+	VectorCopy (pm_origin32, base);
 
 	for ( z = 0; z < 3; z++ )
 	{
-		pm->s.origin[2] = base[2] + offset[ z ];
+		pm_origin32[2] = base[2] + offset[ z ];
+		pm->s.origin[2] = PM_ClampShort32 (pm_origin32[2]);
 		for ( y = 0; y < 3; y++ )
 		{
-			pm->s.origin[1] = base[1] + offset[ y ];
+			pm_origin32[1] = base[1] + offset[ y ];
+			pm->s.origin[1] = PM_ClampShort32 (pm_origin32[1]);
 			for ( x = 0; x < 3; x++ )
 			{
-				pm->s.origin[0] = base[0] + offset[ x ];
+				pm_origin32[0] = base[0] + offset[ x ];
+				pm->s.origin[0] = PM_ClampShort32 (pm_origin32[0]);
 				if (PM_GoodPosition ())
 				{
-					pml.origin[0] = pm->s.origin[0]*0.125f;
-					pml.origin[1] = pm->s.origin[1]*0.125f;
-					pml.origin[2] = pm->s.origin[2]*0.125f;
-					VectorCopy (pm->s.origin, pml.previous_origin);
+					pml.origin[0] = pm_origin32[0]*0.125f;
+					pml.origin[1] = pm_origin32[1]*0.125f;
+					pml.origin[2] = pm_origin32[2]*0.125f;
+					VectorCopy (pm_origin32, pml.previous_origin);
 					return;
 				}
 			}
@@ -1645,9 +1837,10 @@ Pmove
 Can be called by either the server or the client
 ================
 */
-void Pmove (pmove_new_t *pmove)
+void PmoveEx (pmove_new_t *pmove, int origin32[3], int velocity32[3])
 {
 	pm = pmove;
+	pm_has_ex = origin32 && velocity32;
 
 	// clear results
 	pm->numtouch = 0;
@@ -1656,30 +1849,44 @@ void Pmove (pmove_new_t *pmove)
 	pm->groundentity = 0;
 	pm->watertype = 0;
 	pm->waterlevel = 0;
-#if KINGPIN
 	pm->footsteptype = 0;
 	pm->wall_collision = 0;
-#endif
-
-	//pm->
 
 	// clear all pmove local vars
 	memset (&pml, 0, sizeof(pml));
 
-	// convert origin and velocity to float values
-	pml.origin[0] = pm->s.origin[0]*0.125f;
-	pml.origin[1] = pm->s.origin[1]*0.125f;
-	pml.origin[2] = pm->s.origin[2]*0.125f;
+	if (pm_has_ex)
+	{
+		pm_origin32[0] = origin32[0];
+		pm_origin32[1] = origin32[1];
+		pm_origin32[2] = origin32[2];
+		pm_velocity32[0] = velocity32[0];
+		pm_velocity32[1] = velocity32[1];
+		pm_velocity32[2] = velocity32[2];
+	}
+	else
+	{
+		pm_origin32[0] = pm->s.origin[0];
+		pm_origin32[1] = pm->s.origin[1];
+		pm_origin32[2] = pm->s.origin[2];
+		pm_velocity32[0] = pm->s.velocity[0];
+		pm_velocity32[1] = pm->s.velocity[1];
+		pm_velocity32[2] = pm->s.velocity[2];
+	}
 
-	pml.velocity[0] = pm->s.velocity[0]*0.125f;
-	pml.velocity[1] = pm->s.velocity[1]*0.125f;
-	pml.velocity[2] = pm->s.velocity[2]*0.125f;
+	// convert origin and velocity to float values
+	pml.origin[0] = pm_origin32[0]*0.125f;
+	pml.origin[1] = pm_origin32[1]*0.125f;
+	pml.origin[2] = pm_origin32[2]*0.125f;
+
+	pml.velocity[0] = pm_velocity32[0]*0.125f;
+	pml.velocity[1] = pm_velocity32[1]*0.125f;
+	pml.velocity[2] = pm_velocity32[2]*0.125f;
 
 	// save old org in case we get stuck
-	//VectorCopy (pm->s.origin, pml.previous_origin);
-	pml.previous_origin[0] = pm->s.origin[0];
-	pml.previous_origin[1] = pm->s.origin[1];
-	pml.previous_origin[2] = pm->s.origin[2];
+	pml.previous_origin[0] = pm_origin32[0];
+	pml.previous_origin[1] = pm_origin32[1];
+	pml.previous_origin[2] = pm_origin32[2];
 
 	pml.frametime = pm->cmd.msec * 0.001f;
 
@@ -1687,12 +1894,13 @@ void Pmove (pmove_new_t *pmove)
 
 	if (pm->s.pm_type == PM_SPECTATOR)
 	{
-#if !KINGPIN
-		pml.frametime *= pm->multiplier;
-#endif
-		//PM_FlyMove (false);
 		PM_FlyMove ();
 		PM_SnapPosition ();
+		if (pm_has_ex)
+		{
+			VectorCopy (pm_origin32, origin32);
+			VectorCopy (pm_velocity32, velocity32);
+		}
 		return;
 	}
 
@@ -1704,7 +1912,14 @@ void Pmove (pmove_new_t *pmove)
 	}
 
 	if (pm->s.pm_type == PM_FREEZE)
+	{
+		if (pm_has_ex)
+		{
+			VectorCopy (pm_origin32, origin32);
+			VectorCopy (pm_velocity32, velocity32);
+		}
 		return;		// no movement at all
+	}
 
 	// set mins, maxs, and viewheight
 	PM_CheckDuck ();
@@ -1779,5 +1994,15 @@ void Pmove (pmove_new_t *pmove)
 	PM_CatagorizePosition ();
 
 	PM_SnapPosition ();
+	if (pm_has_ex)
+	{
+		VectorCopy (pm_origin32, origin32);
+		VectorCopy (pm_velocity32, velocity32);
+	}
+}
+
+void Pmove (pmove_new_t *pmove)
+{
+	PmoveEx (pmove, NULL, NULL);
 }
 

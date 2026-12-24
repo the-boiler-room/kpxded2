@@ -339,10 +339,16 @@ void Cbuf_AddEarlyCommands (qboolean clear)
 
 	for (i=0 ; i<COM_Argc() ; i++)
 	{
+		const char *var, *val;
 		s = COM_Argv(i);
 		if (strcmp (s, "+set"))
 			continue;
-		Cbuf_AddText (va("set %s %s\n", COM_Argv(i+1), COM_Argv(i+2)));
+		var = COM_Argv(i+1);
+		val = COM_Argv(i+2);
+		if (var[0] && val[0] && strchr(val, ';') && !strchr(val, '"'))
+			Cbuf_AddText (va("set %s \"%s\"\n", var, val));
+		else
+			Cbuf_AddText (va("set %s %s\n", var, val));
 		if (clear)
 		{
 			COM_ClearArgv(i);

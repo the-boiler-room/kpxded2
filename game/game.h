@@ -307,3 +307,61 @@ typedef struct
 } game_export_t;
 
 game_export_t * IMPORT GetGameApi (game_import_t *import);
+
+#ifndef GMF_KPX_LIMITS
+#define GMF_KPX_LIMITS		0x00010000u
+#endif
+#ifndef GMF_KPX_COORD32
+#define GMF_KPX_COORD32		0x00020000u
+#endif
+
+typedef struct
+{
+	int			origin[3];
+	int			velocity[3];
+} kpx_pmove_coords_t;
+
+typedef struct
+{
+	int			max_edicts;
+	int			max_models;
+	int			max_sounds;
+	int			max_images;
+	int			max_lightflares;
+	int			max_juniors;
+	int			max_clients;
+	int			max_object_bounds;
+	int			coord_bits;
+	int			cs_models;
+	int			cs_sounds;
+	int			cs_images;
+	int			cs_modelskins;
+	int			cs_lights;
+	int			cs_items;
+	int			cs_playerskins;
+	int			cs_lightflares;
+	int			cs_juniors;
+	int			cs_general;
+	int			max_configstrings;
+} kpx_game_limits_t;
+
+typedef struct
+{
+	int					apiversion;
+	int					struct_size;
+	game_import_t		base;
+	kpx_game_limits_t	limits;
+	void				(EXPORT *PmoveEx) (pmove_new_t *pmove, int origin32[3], int velocity32[3]);
+} game_import_ex_t;
+
+typedef struct
+{
+	int					apiversion;
+	int					struct_size;
+	game_export_t		base;
+	unsigned int		kpx_flags;
+	int					client_pmove_ex_offset;
+	void				(EXPORT *SetLevelMode) (qboolean kpx_level_active, const kpx_game_limits_t *limits);
+} game_export_ex_t;
+
+game_export_ex_t * IMPORT GetGameAPIEx (game_import_ex_t *import);

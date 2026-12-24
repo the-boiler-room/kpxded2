@@ -55,43 +55,56 @@ static int			checkcount;
 static char		map_name[MAX_QPATH];
 
 static int			numbrushsides;
-static cbrushside_t map_brushsides[MAX_MAP_BRUSHSIDES];
+static cbrushside_t *map_brushsides;
+static int			cap_brushsides;
 
 int			numtexinfo;
-mapsurface_t	map_surfaces[MAX_MAP_TEXINFO];
+mapsurface_t	*map_surfaces;
+static int			cap_surfaces;
 
 static int			numplanes;
-static cplane_t	map_planes[MAX_MAP_PLANES+6];		// extra for box hull
-static fplane_t	map_fastplanes[MAX_MAP_PLANES+6];		// extra for box hull
+static cplane_t		*map_planes;		// extra +12 for box hull
+static fplane_t		*map_fastplanes;	// extra +12 for box hull
+static int			cap_planes;
 
 static int			numnodes;
-static cnode_t		map_nodes[MAX_MAP_NODES+6];		// extra for box hull
+static cnode_t		*map_nodes;			// extra +12 for box hull
+static int			cap_nodes;
 
 static int			numleafs = 1;	// allow leaf funcs to be called without a map
-cleaf_t				map_leafs[MAX_MAP_LEAFS];
+cleaf_t				*map_leafs;
+static int			cap_leafs;
 static int			emptyleaf, solidleaf;
 
 static int			numleafbrushes;
-static uint16		map_leafbrushes[MAX_MAP_LEAFBRUSHES];
+static uint32		*map_leafbrushes;
+static int			cap_leafbrushes;
 
 int					numcmodels;
-static cmodel_t		map_cmodels[MAX_MAP_MODELS];
+static cmodel_t		*map_cmodels;
+static int			cap_cmodels;
 
 static int			numbrushes;
-static cbrush_t		map_brushes[MAX_MAP_BRUSHES];
+static cbrush_t		*map_brushes;
+static int			cap_brushes;
 
 static int			numvisibility;
-static byte			map_visibility[MAX_MAP_VISIBILITY];
-static dvis_t		*map_vis = (dvis_t *)map_visibility;
+static byte			*map_visibility;
+static int			cap_visibility;
+static dvis_t		*map_vis;
 
 static int			numentitychars;
-static char			map_entitystring[MAX_MAP_ENTSTRING];
+static char			*map_entitystring;
+static int			cap_entitystring;
+static char			cm_empty_entstring[1] = {0};
 
 static int			numareas = 1;
-static carea_t		map_areas[MAX_MAP_AREAS];
+static carea_t		*map_areas;
+static int			cap_areas;
 
 static int			numareaportals;
-static dareaportal_t map_areaportals[MAX_MAP_AREAPORTALS];
+static dareaportal_t *map_areaportals;
+static int			cap_areaportals;
 
 int			numclusters = 1;
 
@@ -99,7 +112,21 @@ static mapsurface_t	nullsurface;
 
 static int			floodvalid;
 
-static qboolean		portalopen[MAX_MAP_AREAPORTALS];
+static qboolean		*portalopen;
+static int			cap_portalopen;
+
+static byte			*pvsrow;
+static byte			*phsrow;
+static byte			*vis_emptyrow;
+static int			visrow_cap;
+
+static qboolean		cmod_is_qbsp;
+static qboolean		cmod_has_bspx;
+static bspx_lump_t	*cmod_bspx_lumps;
+static int			cmod_bspx_numlumps;
+static int			cmod_lump_lighting_len;
+static int			cmod_num_faces;
+static int			cmod_num_verts;
 
 
 static	cvar_t		*map_noareas;
@@ -108,6 +135,160 @@ void	CM_InitBoxHull (void);
 void	FloodAreaConnections (void);
 void	CM_PurgeVisCache (void);
 static void CM_InitVisCache (void);
+
+static qboolean CM_ExtEnabled (void)
+{
+	return kp_extlimits_world && kp_extlimits_world->intvalue != 0;
+}
+
+static void *CM_Calloc (int count, size_t elemsize, const char *label)
+{
+	void	*p;
+	size_t	bytes = (size_t)(count > 0 ? count : 1) * elemsize;
+
+	p = calloc (1, bytes);
+	if (!p)
+		Com_Error (ERR_FATAL, "cmodel: out of memory allocating %s (%u bytes)", label, (unsigned)bytes);
+	return p;
+}
+
+static void CM_EnsureVisRows (int clusters)
+{
+	int	need;
+
+	if (clusters < 1)
+		clusters = 1;
+	need = ((clusters + 31) >> 5) * 4;
+	if (need < 4)
+		need = 4;
+	if (need <= visrow_cap && pvsrow && phsrow && vis_emptyrow)
+		return;
+	free (pvsrow);
+	free (phsrow);
+	free (vis_emptyrow);
+	pvsrow = (byte *)CM_Calloc (need, 1, "pvsrow");
+	phsrow = (byte *)CM_Calloc (need, 1, "phsrow");
+	vis_emptyrow = (byte *)CM_Calloc (need, 1, "vis_emptyrow");
+	visrow_cap = need;
+}
+
+static void CM_FreeMapData (void)
+{
+	CM_PurgeVisCache ();
+	free (map_brushsides);	map_brushsides = NULL;	cap_brushsides = 0;
+	free (map_surfaces);	map_surfaces = NULL;	cap_surfaces = 0;
+	free (map_planes);		map_planes = NULL;		cap_planes = 0;
+	free (map_fastplanes);	map_fastplanes = NULL;
+	free (map_nodes);		map_nodes = NULL;		cap_nodes = 0;
+	free (map_leafs);		map_leafs = NULL;		cap_leafs = 0;
+	free (map_leafbrushes);	map_leafbrushes = NULL;	cap_leafbrushes = 0;
+	free (map_cmodels);		map_cmodels = NULL;		cap_cmodels = 0;
+	free (map_brushes);		map_brushes = NULL;		cap_brushes = 0;
+	free (map_visibility);	map_visibility = NULL;	cap_visibility = 0;
+	map_vis = NULL;
+	free (map_entitystring); map_entitystring = NULL; cap_entitystring = 0;
+	free (map_areas);		map_areas = NULL;		cap_areas = 0;
+	free (map_areaportals);	map_areaportals = NULL;	cap_areaportals = 0;
+	free (portalopen);		portalopen = NULL;		cap_portalopen = 0;
+	free (cmod_bspx_lumps);	cmod_bspx_lumps = NULL;	cmod_bspx_numlumps = 0;
+	cmod_has_bspx = false;
+	cmod_is_qbsp = false;
+	cmod_lump_lighting_len = 0;
+	cmod_num_faces = 0;
+	cmod_num_verts = 0;
+}
+
+static void CM_EnsureNullMap (void)
+{
+	if (!map_cmodels)
+	{
+		cap_cmodels = 1;
+		map_cmodels = (cmodel_t *)CM_Calloc (cap_cmodels, sizeof(*map_cmodels), "map_cmodels");
+	}
+	if (!map_leafs)
+	{
+		cap_leafs = 1;
+		map_leafs = (cleaf_t *)CM_Calloc (cap_leafs, sizeof(*map_leafs), "map_leafs");
+	}
+	if (!map_areas)
+	{
+		cap_areas = 1;
+		map_areas = (carea_t *)CM_Calloc (cap_areas, sizeof(*map_areas), "map_areas");
+	}
+	if (!portalopen)
+	{
+		cap_portalopen = MAX_MAP_AREAPORTALS;
+		portalopen = (qboolean *)CM_Calloc (cap_portalopen, sizeof(*portalopen), "portalopen");
+	}
+	CM_EnsureVisRows (numclusters);
+}
+
+byte	*cmod_base;
+int		cmod_size;
+
+static void CMod_ParseBSPX (const dheader_t *header)
+{
+	int		i;
+	int		max_end = (int)sizeof(dheader_t);
+	int		bspx_ofs;
+	bspx_header_t	bh;
+	int		numlumps;
+	size_t	dir_bytes;
+
+	cmod_has_bspx = false;
+	cmod_bspx_numlumps = 0;
+	free (cmod_bspx_lumps);
+	cmod_bspx_lumps = NULL;
+
+	for (i = 0; i < MAX_LUMPS; i++)
+	{
+		int end;
+		if (i == LUMP_POP)
+			continue;
+		if (header->lumps[i].filelen <= 0)
+			continue;
+		end = header->lumps[i].fileofs + header->lumps[i].filelen;
+		if (end > max_end)
+			max_end = end;
+	}
+
+	bspx_ofs = (max_end + 3) & ~3;
+	if (bspx_ofs < 0 || bspx_ofs + (int)sizeof(bspx_header_t) > cmod_size)
+		return;
+
+	memcpy (&bh, cmod_base + bspx_ofs, sizeof(bh));
+	bh.ident = LittleLong (bh.ident);
+	bh.numlumps = LittleLong (bh.numlumps);
+	if (bh.ident != IDBSPXHEADER)
+		return;
+
+	numlumps = bh.numlumps;
+	if (numlumps <= 0 || numlumps > KPX_MAX_BSPX_LUMPS)
+		return;
+
+	dir_bytes = (size_t)numlumps * sizeof(bspx_lump_t);
+	if ((size_t)bspx_ofs + sizeof(bspx_header_t) + dir_bytes > (size_t)cmod_size)
+		return;
+
+	cmod_bspx_lumps = (bspx_lump_t *)CM_Calloc (numlumps, sizeof(bspx_lump_t), "bspx_lumps");
+	for (i = 0; i < numlumps; i++)
+	{
+		bspx_lump_t in_lump;
+		memcpy (&in_lump, cmod_base + bspx_ofs + sizeof(bspx_header_t) + (size_t)i * sizeof(bspx_lump_t), sizeof(in_lump));
+		in_lump.lumpname[sizeof(in_lump.lumpname) - 1] = 0;
+		in_lump.fileofs = LittleLong (in_lump.fileofs);
+		in_lump.filelen = LittleLong (in_lump.filelen);
+		if (in_lump.fileofs < 0 || in_lump.filelen < 0 || in_lump.fileofs > cmod_size || in_lump.filelen > cmod_size - in_lump.fileofs)
+		{
+			free (cmod_bspx_lumps);
+			cmod_bspx_lumps = NULL;
+			return;
+		}
+		cmod_bspx_lumps[i] = in_lump;
+	}
+	cmod_bspx_numlumps = numlumps;
+	cmod_has_bspx = true;
+}
 
 #ifndef DEDICATED_ONLY
 int		c_pointcontents;
@@ -122,9 +303,6 @@ int		c_traces, c_brush_traces;
 ===============================================================================
 */
 
-byte	*cmod_base;
-int		cmod_size;
-
 /*
 =================
 CMod_LoadSubmodels
@@ -135,6 +313,7 @@ void CMod_LoadSubmodels (lump_t *l)
 	dmodel_t	*in;
 	cmodel_t	*out;
 	int			i, j, count;
+	int			limit = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : (MAX_MAP_MODELS - 1);
 
 	in = (void *)(cmod_base + l->fileofs);
 	if (l->filelen % sizeof(*in))
@@ -145,12 +324,14 @@ void CMod_LoadSubmodels (lump_t *l)
 	if (count < 1)
 		Com_Error (ERR_DROP, "Map with no models");
 
-	if (count >= MAX_MAP_MODELS)
+	if (count > limit)
 		Com_Error (ERR_DROP, "Map has too many models");
 
+	cap_cmodels = count;
+	map_cmodels = (cmodel_t *)CM_Calloc (cap_cmodels, sizeof(*map_cmodels), "map_cmodels");
 	numcmodels = count;
 
-	for ( i=0 ; i<count ; i++, in++, out++)
+	for ( i=0 ; i<count ; i++, in++)
 	{
 		out = &map_cmodels[i];
 
@@ -175,6 +356,7 @@ void CMod_LoadSurfaces (lump_t *l)
 	texinfo_t	*in;
 	mapsurface_t	*out;
 	int			i, count;
+	int			limit = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : MAX_MAP_TEXINFO;
 
 	in = (void *)(cmod_base + l->fileofs);
 	if (l->filelen % sizeof(*in))
@@ -182,15 +364,16 @@ void CMod_LoadSurfaces (lump_t *l)
 	count = l->filelen / sizeof(*in);
 	if (count < 1)
 		Com_Error (ERR_DROP, "CMod_LoadSurfaces: Map with no surfaces");
-	if (count > MAX_MAP_TEXINFO)
+	if (count > limit)
 		Com_Error (ERR_DROP, "CMod_LoadSurfaces: Map has too many surfaces");
 
+	cap_surfaces = count;
+	map_surfaces = (mapsurface_t *)CM_Calloc (cap_surfaces, sizeof(*map_surfaces), "map_surfaces");
 	numtexinfo = count;
 	out = map_surfaces;
 
 	for ( i=0 ; i<count ; i++, in++, out++)
 	{
-		//FIXME CRASH: crashreport here due to illegal texture pointer.
 		strncpy (out->c.name, in->texture, sizeof(out->c.name)-1);
 		strncpy (out->rname, in->texture, sizeof(out->rname)-1);
 		out->c.flags = LittleLong (in->flags);
@@ -207,36 +390,73 @@ CMod_LoadNodes
 */
 void CMod_LoadNodes (lump_t *l)
 {
-	dnode_t		*in;
-	int			child;
+	int			child, pnum;
 	cnode_t		*out;
 	int			i, j, count;
-	
-	in = (void *)(cmod_base + l->fileofs);
-	if (l->filelen % sizeof(*in))
-		Com_Error (ERR_DROP, "CMod_LoadNodes: funny lump size");
-	count = l->filelen / sizeof(*in);
+	int			limit = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : MAX_MAP_NODES;
 
-	if (count < 1)
-		Com_Error (ERR_DROP, "Map has no nodes");
-	if (count > MAX_MAP_NODES)
-		Com_Error (ERR_DROP, "Map has too many nodes");
-
-	out = map_nodes;
-
-	numnodes = count;
-
-	for (i=0 ; i<count ; i++, out++, in++)
+	if (cmod_is_qbsp)
 	{
-		out->plane = map_planes + LittleLong (in->planenum);
-		out->fastplane = map_fastplanes + LittleLong (in->planenum);
-		for (j=0 ; j<2 ; j++)
+		dnode_q_t	*in = (void *)(cmod_base + l->fileofs);
+
+		if (l->filelen % sizeof(*in))
+			Com_Error (ERR_DROP, "CMod_LoadNodes: funny lump size");
+		count = l->filelen / sizeof(*in);
+		if (count < 1)
+			Com_Error (ERR_DROP, "Map has no nodes");
+		if (count > limit)
+			Com_Error (ERR_DROP, "Map has too many nodes");
+
+		cap_nodes = count + 12;
+		map_nodes = (cnode_t *)CM_Calloc (cap_nodes, sizeof(*map_nodes), "map_nodes");
+		out = map_nodes;
+		numnodes = count;
+
+		for (i=0 ; i<count ; i++, out++, in++)
 		{
-			child = LittleLong (in->children[j]);
-			out->children[j] = child;
+			pnum = LittleLong (in->planenum);
+			if (pnum < 0 || pnum >= numplanes)
+				Com_Error (ERR_DROP, "CMod_LoadNodes: bad planenum");
+			out->plane = map_planes + pnum;
+			out->fastplane = map_fastplanes + pnum;
+			for (j=0 ; j<2 ; j++)
+			{
+				child = LittleLong (in->children[j]);
+				out->children[j] = child;
+			}
 		}
 	}
+	else
+	{
+		dnode_t		*in = (void *)(cmod_base + l->fileofs);
 
+		if (l->filelen % sizeof(*in))
+			Com_Error (ERR_DROP, "CMod_LoadNodes: funny lump size");
+		count = l->filelen / sizeof(*in);
+		if (count < 1)
+			Com_Error (ERR_DROP, "Map has no nodes");
+		if (count > limit)
+			Com_Error (ERR_DROP, "Map has too many nodes");
+
+		cap_nodes = count + 12;
+		map_nodes = (cnode_t *)CM_Calloc (cap_nodes, sizeof(*map_nodes), "map_nodes");
+		out = map_nodes;
+		numnodes = count;
+
+		for (i=0 ; i<count ; i++, out++, in++)
+		{
+			pnum = LittleLong (in->planenum);
+			if (pnum < 0 || pnum >= numplanes)
+				Com_Error (ERR_DROP, "CMod_LoadNodes: bad planenum");
+			out->plane = map_planes + pnum;
+			out->fastplane = map_fastplanes + pnum;
+			for (j=0 ; j<2 ; j++)
+			{
+				child = LittleLong (in->children[j]);
+				out->children[j] = child;
+			}
+		}
+	}
 }
 
 /*
@@ -250,17 +470,19 @@ void CMod_LoadBrushes (lump_t *l)
 	dbrush_t	*in;
 	cbrush_t	*out;
 	int			i, count;
-	
+	int			limit = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : MAX_MAP_BRUSHES;
+
 	in = (void *)(cmod_base + l->fileofs);
 	if (l->filelen % sizeof(*in))
 		Com_Error (ERR_DROP, "CMod_LoadBrushes: funny lump size");
 	count = l->filelen / sizeof(*in);
 
-	if (count > MAX_MAP_BRUSHES)
+	if (count > limit)
 		Com_Error (ERR_DROP, "Map has too many brushes");
 
+	cap_brushes = count + 1;
+	map_brushes = (cbrush_t *)CM_Calloc (cap_brushes, sizeof(*map_brushes), "map_brushes");
 	out = map_brushes;
-
 	numbrushes = count;
 
 	for (i=0 ; i<count ; i++, out++, in++)
@@ -269,7 +491,6 @@ void CMod_LoadBrushes (lump_t *l)
 		out->numsides = LittleLong(in->numsides);
 		out->contents = LittleLong(in->contents);
 	}
-
 }
 
 /*
@@ -281,34 +502,68 @@ void CMod_LoadLeafs (lump_t *l)
 {
 	int			i;
 	cleaf_t		*out;
-	dleaf_t 	*in;
 	int			count;
-	
-	in = (void *)(cmod_base + l->fileofs);
-	if (l->filelen % sizeof(*in))
-		Com_Error (ERR_DROP, "CMod_LoadLeafs: funny lump size");
-	count = l->filelen / sizeof(*in);
+	int			limit = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : MAX_MAP_LEAFS;
 
-	if (count < 1)
-		Com_Error (ERR_DROP, "Map with no leafs");
-	// need to save space for box planes
-	if (count > MAX_MAP_PLANES)
-		Com_Error (ERR_DROP, "Map has too many planes");
-
-	out = map_leafs;	
-	numleafs = count;
-	numclusters = 0;
-
-	for ( i=0 ; i<count ; i++, in++, out++)
+	if (cmod_is_qbsp)
 	{
-		out->contents = LittleLong (in->contents);
-		out->cluster = LittleShort (in->cluster);
-		out->area = LittleShort (in->area);
-		out->firstleafbrush = LittleShort (in->firstleafbrush);
-		out->numleafbrushes = LittleShort (in->numleafbrushes);
+		dleaf_q_t	*in = (void *)(cmod_base + l->fileofs);
 
-		if (out->cluster >= numclusters)
-			numclusters = out->cluster + 1;
+		if (l->filelen % sizeof(*in))
+			Com_Error (ERR_DROP, "CMod_LoadLeafs: funny lump size");
+		count = l->filelen / sizeof(*in);
+		if (count < 1)
+			Com_Error (ERR_DROP, "Map with no leafs");
+		if (count > limit)
+			Com_Error (ERR_DROP, "Map has too many leafs");
+
+		cap_leafs = count + 1;
+		map_leafs = (cleaf_t *)CM_Calloc (cap_leafs, sizeof(*map_leafs), "map_leafs");
+		out = map_leafs;
+		numleafs = count;
+		numclusters = 0;
+
+		for ( i=0 ; i<count ; i++, in++, out++)
+		{
+			out->contents = LittleLong (in->contents);
+			out->cluster = LittleLong (in->cluster);
+			out->area = LittleLong (in->area);
+			out->firstleafbrush = (uint32)LittleLong (in->firstleafbrush);
+			out->numleafbrushes = (uint32)LittleLong (in->numleafbrushes);
+
+			if (out->cluster >= numclusters)
+				numclusters = out->cluster + 1;
+		}
+	}
+	else
+	{
+		dleaf_t		*in = (void *)(cmod_base + l->fileofs);
+
+		if (l->filelen % sizeof(*in))
+			Com_Error (ERR_DROP, "CMod_LoadLeafs: funny lump size");
+		count = l->filelen / sizeof(*in);
+		if (count < 1)
+			Com_Error (ERR_DROP, "Map with no leafs");
+		if (count > limit)
+			Com_Error (ERR_DROP, "Map has too many leafs");
+
+		cap_leafs = count + 1;
+		map_leafs = (cleaf_t *)CM_Calloc (cap_leafs, sizeof(*map_leafs), "map_leafs");
+		out = map_leafs;
+		numleafs = count;
+		numclusters = 0;
+
+		for ( i=0 ; i<count ; i++, in++, out++)
+		{
+			out->contents = LittleLong (in->contents);
+			out->cluster = LittleShort (in->cluster);
+			out->area = LittleShort (in->area);
+			out->firstleafbrush = (uint16)LittleShort (in->firstleafbrush);
+			out->numleafbrushes = (uint16)LittleShort (in->numleafbrushes);
+
+			if (out->cluster >= numclusters)
+				numclusters = out->cluster + 1;
+		}
 	}
 
 	if (map_leafs[0].contents != CONTENTS_SOLID)
@@ -341,7 +596,8 @@ void CMod_LoadPlanes (lump_t *l)
 	dplane_t 	*in;
 	int			count;
 	int			bits;
-	
+	int			limit = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : MAX_MAP_PLANES;
+
 	in = (void *)(cmod_base + l->fileofs);
 	if (l->filelen % sizeof(*in))
 		Com_Error (ERR_DROP, "CMod_LoadPlanes: funny lump size");
@@ -349,11 +605,12 @@ void CMod_LoadPlanes (lump_t *l)
 
 	if (count < 1)
 		Com_Error (ERR_DROP, "Map with no planes");
-
-	// need to save space for box planes
-	if (count > MAX_MAP_PLANES)
+	if (count > limit)
 		Com_Error (ERR_DROP, "Map has too many planes");
 
+	cap_planes = count + 12;
+	map_planes = (cplane_t *)CM_Calloc (cap_planes, sizeof(*map_planes), "map_planes");
+	map_fastplanes = (fplane_t *)CM_Calloc (cap_planes, sizeof(*map_fastplanes), "map_fastplanes");
 	out = map_planes;
 	fout = map_fastplanes;
 	numplanes = count;
@@ -369,8 +626,8 @@ void CMod_LoadPlanes (lump_t *l)
 		}
 
 		out->dist = LittleFloat (in->dist);
-		if (in->type > 5)
-			Com_Error (ERR_DROP, "CMod_LoadPlanes: bad plane type %u (expected 0-5)", in->type);
+		if (LittleLong (in->type) > 5)
+			Com_Error (ERR_DROP, "CMod_LoadPlanes: bad plane type %u (expected 0-5)", LittleLong (in->type));
 		out->type = (byte)LittleLong (in->type);
 		out->signbits = (byte)bits;
 
@@ -390,29 +647,50 @@ CMod_LoadLeafBrushes
 void CMod_LoadLeafBrushes (lump_t *l)
 {
 	int			i;
-	uint16		*out;
-	uint16		*in;
+	uint32		*out;
 	int			count;
-	
-	in = (void *)(cmod_base + l->fileofs);
+	int			limit = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : (MAX_MAP_LEAFBRUSHES - 1);
 
-	if (l->filelen % sizeof(*in))
-		Com_Error (ERR_DROP, "CMod_LoadLeafBrushes: funny lump size");
+	if (cmod_is_qbsp)
+	{
+		uint32 *in = (void *)(cmod_base + l->fileofs);
 
-	count = l->filelen / sizeof(*in);
+		if (l->filelen % sizeof(*in))
+			Com_Error (ERR_DROP, "CMod_LoadLeafBrushes: funny lump size");
+		count = l->filelen / sizeof(*in);
+		if (count < 1)
+			Com_Error (ERR_DROP, "Map with no leafbrushes");
+		if (count > limit)
+			Com_Error (ERR_DROP, "Map has too many leafbrushes");
 
-	if (count < 1)
-		Com_Error (ERR_DROP, "Map with no planes");
+		cap_leafbrushes = count + 1;
+		map_leafbrushes = (uint32 *)CM_Calloc (cap_leafbrushes, sizeof(*map_leafbrushes), "map_leafbrushes");
+		out = map_leafbrushes;
+		numleafbrushes = count;
 
-	// need to save space for box planes
-	if (count >= MAX_MAP_LEAFBRUSHES)
-		Com_Error (ERR_DROP, "Map has too many leafbrushes");
+		for ( i=0 ; i<count ; i++, in++, out++)
+			*out = (uint32)LittleLong (*in);
+	}
+	else
+	{
+		uint16 *in = (void *)(cmod_base + l->fileofs);
 
-	out = map_leafbrushes;
-	numleafbrushes = count;
+		if (l->filelen % sizeof(*in))
+			Com_Error (ERR_DROP, "CMod_LoadLeafBrushes: funny lump size");
+		count = l->filelen / sizeof(*in);
+		if (count < 1)
+			Com_Error (ERR_DROP, "Map with no planes");
+		if (count > limit)
+			Com_Error (ERR_DROP, "Map has too many leafbrushes");
 
-	for ( i=0 ; i<count ; i++, in++, out++)
-		*out = LittleShort (*in);
+		cap_leafbrushes = count + 1;
+		map_leafbrushes = (uint32 *)CM_Calloc (cap_leafbrushes, sizeof(*map_leafbrushes), "map_leafbrushes");
+		out = map_leafbrushes;
+		numleafbrushes = count;
+
+		for ( i=0 ; i<count ; i++, in++, out++)
+			*out = (uint16)LittleShort (*in);
+	}
 }
 
 /*
@@ -423,33 +701,70 @@ CMod_LoadBrushSides
 void CMod_LoadBrushSides (lump_t *l)
 {
 	int			i, j;
-	cbrushside_t	*out;
-	dbrushside_t 	*in;
+	cbrushside_t *out;
 	int			count;
 	int			num;
+	int			limit = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : MAX_MAP_BRUSHSIDES;
 
-	in = (void *)(cmod_base + l->fileofs);
-	if (l->filelen % sizeof(*in))
-		Com_Error (ERR_DROP, "CMod_LoadBrushSides: funny lump size");
-	count = l->filelen / sizeof(*in);
-
-	// need to save space for box planes
-	if (count > MAX_MAP_BRUSHSIDES)
-		Com_Error (ERR_DROP, "Map has too many planes (%d > 65536)", count);
-
-	out = map_brushsides;	
-	numbrushsides = count;
-
-	for ( i=0 ; i<count ; i++, in++, out++)
+	if (cmod_is_qbsp)
 	{
-		num = LittleShort (in->planenum);
-		out->plane = &map_planes[num];
-		j = LittleShort (in->texinfo);
-		if (j >= numtexinfo)
-			Com_Error (ERR_DROP, "Bad brushside texinfo (%d > %d)", j, numtexinfo);
-		else if (j < 0)
-			j = 0;
-		out->surface = &map_surfaces[j];
+		dbrushside_q_t *in = (void *)(cmod_base + l->fileofs);
+
+		if (l->filelen % sizeof(*in))
+			Com_Error (ERR_DROP, "CMod_LoadBrushSides: funny lump size");
+		count = l->filelen / sizeof(*in);
+		if (count > limit)
+			Com_Error (ERR_DROP, "Map has too many brushsides (%d)", count);
+
+		cap_brushsides = count + 6;
+		map_brushsides = (cbrushside_t *)CM_Calloc (cap_brushsides, sizeof(*map_brushsides), "map_brushsides");
+		out = map_brushsides;
+		numbrushsides = count;
+
+		for ( i=0 ; i<count ; i++, in++, out++)
+		{
+			num = LittleLong (in->planenum);
+			if (num < 0 || num >= numplanes)
+				Com_Error (ERR_DROP, "Bad brushside planenum");
+			out->plane = &map_planes[num];
+			j = LittleLong (in->texinfo);
+			if (j >= numtexinfo)
+				Com_Error (ERR_DROP, "Bad brushside texinfo (%d > %d)", j, numtexinfo);
+			else if (j < 0)
+				out->surface = &nullsurface;
+			else
+				out->surface = &map_surfaces[j];
+		}
+	}
+	else
+	{
+		dbrushside_t *in = (void *)(cmod_base + l->fileofs);
+
+		if (l->filelen % sizeof(*in))
+			Com_Error (ERR_DROP, "CMod_LoadBrushSides: funny lump size");
+		count = l->filelen / sizeof(*in);
+		if (count > limit)
+			Com_Error (ERR_DROP, "Map has too many planes (%d > 65536)", count);
+
+		cap_brushsides = count + 6;
+		map_brushsides = (cbrushside_t *)CM_Calloc (cap_brushsides, sizeof(*map_brushsides), "map_brushsides");
+		out = map_brushsides;
+		numbrushsides = count;
+
+		for ( i=0 ; i<count ; i++, in++, out++)
+		{
+			num = (uint16)LittleShort (in->planenum);
+			if (num < 0 || num >= numplanes)
+				Com_Error (ERR_DROP, "Bad brushside planenum");
+			out->plane = &map_planes[num];
+			j = LittleShort (in->texinfo);
+			if (j >= numtexinfo)
+				Com_Error (ERR_DROP, "Bad brushside texinfo (%d > %d)", j, numtexinfo);
+			else if (j < 0)
+				out->surface = &nullsurface;
+			else
+				out->surface = &map_surfaces[j];
+		}
 	}
 }
 
@@ -464,17 +779,20 @@ void CMod_LoadAreas (lump_t *l)
 	carea_t		*out;
 	darea_t 	*in;
 	int			count;
+	int			limit = (CM_ExtEnabled () && kp_extlimits_game && kp_extlimits_game->intvalue) ? KPX_MAX_MAP_LUMP_ELEMS : MAX_MAP_AREAS;
 
 	in = (void *)(cmod_base + l->fileofs);
 	if (l->filelen % sizeof(*in))
 		Com_Error (ERR_DROP, "CMod_LoadAreas: funny lump size");
 	count = l->filelen / sizeof(*in);
 
-	if (count > MAX_MAP_AREAS)
+	if (count > limit)
 		Com_Error (ERR_DROP, "Map has too many areas");
 
+	cap_areas = count > 0 ? count : 1;
+	map_areas = (carea_t *)CM_Calloc (cap_areas, sizeof(*map_areas), "map_areas");
 	out = map_areas;
-	numareas = count;
+	numareas = count > 0 ? count : 1;
 
 	for ( i=0 ; i<count ; i++, in++, out++)
 	{
@@ -492,12 +810,11 @@ CMod_LoadAreaPortals
 */
 void CMod_LoadAreaPortals (lump_t *l)
 {
-#if Q_BIGENDIAN
 	int			i;
-#endif
 	dareaportal_t		*out;
 	dareaportal_t 	*in;
 	int			count;
+	int			limit = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : MAX_MAP_AREAPORTALS;
 
 	in = (void *)(cmod_base + l->fileofs);
 	if (l->filelen % sizeof(*in))
@@ -505,21 +822,22 @@ void CMod_LoadAreaPortals (lump_t *l)
 
 	count = l->filelen / sizeof(*in);
 
-	if (count > MAX_MAP_AREAS)
-		Com_Error (ERR_DROP, "Map has too many areas");
+	if (count > limit)
+		Com_Error (ERR_DROP, "Map has too many areaportals");
 
+	cap_areaportals = count > 0 ? count : 1;
+	map_areaportals = (dareaportal_t *)CM_Calloc (cap_areaportals, sizeof(*map_areaportals), "map_areaportals");
 	out = map_areaportals;
 	numareaportals = count;
 
-#if Q_BIGENDIAN
+	cap_portalopen = (count + 1 > MAX_MAP_AREAPORTALS) ? (count + 1) : MAX_MAP_AREAPORTALS;
+	portalopen = (qboolean *)CM_Calloc (cap_portalopen, sizeof(*portalopen), "portalopen");
+
 	for ( i=0 ; i<count ; i++, in++, out++)
 	{
 		out->portalnum = LittleLong (in->portalnum);
 		out->otherarea = LittleLong (in->otherarea);
 	}
-#else
-	memcpy (out, in, sizeof(dareaportal_t)*count);
-#endif
 }
 
 /*
@@ -529,24 +847,36 @@ CMod_LoadVisibility
 */
 void CMod_LoadVisibility (lump_t *l)
 {
-#if Q_BIGENDIAN
 	int		i;
-#endif
+	int		limit = CM_ExtEnabled () ? KPX_MAX_MAP_VISIBILITY : MAX_MAP_VISIBILITY;
+
+	CM_PurgeVisCache ();
+	free (map_visibility);
+	map_visibility = NULL;
+	cap_visibility = 0;
+	map_vis = NULL;
 
 	numvisibility = l->filelen;
-	if (l->filelen > MAX_MAP_VISIBILITY)
+	if (l->filelen > limit)
 		Com_Error (ERR_DROP, "Map has too large visibility lump");
 
-	memcpy (map_visibility, cmod_base + l->fileofs, l->filelen);
+	cap_visibility = l->filelen > (int)sizeof(dvis_t) ? l->filelen : (int)sizeof(dvis_t);
+	map_visibility = (byte *)CM_Calloc (cap_visibility, 1, "map_visibility");
+	map_vis = (dvis_t *)map_visibility;
 
-#if Q_BIGENDIAN
-	map_vis->numclusters = LittleLong (map_vis->numclusters);
-	for (i=0 ; i<map_vis->numclusters ; i++)
+	if (l->filelen > 0)
 	{
-		map_vis->bitofs[i][0] = LittleLong (map_vis->bitofs[i][0]);
-		map_vis->bitofs[i][1] = LittleLong (map_vis->bitofs[i][1]);
+		memcpy (map_visibility, cmod_base + l->fileofs, l->filelen);
+
+		map_vis->numclusters = LittleLong (map_vis->numclusters);
+		for (i=0 ; i<map_vis->numclusters ; i++)
+		{
+			map_vis->bitofs[i][0] = LittleLong (map_vis->bitofs[i][0]);
+			map_vis->bitofs[i][1] = LittleLong (map_vis->bitofs[i][1]);
+		}
+		if (map_vis->numclusters > numclusters)
+			numclusters = map_vis->numclusters;
 	}
-#endif
 }
 
 
@@ -557,11 +887,17 @@ CMod_LoadEntityString
 */
 void CMod_LoadEntityString (lump_t *l)
 {
-	numentitychars = l->filelen;
-	if (l->filelen > MAX_MAP_ENTSTRING)
-		Com_Error (ERR_DROP, "Map has too large entity lump (%d > %d)", l->filelen, MAX_MAP_ENTSTRING);
+	int	limit = CM_ExtEnabled () ? KPX_MAX_MAP_ENTSTRING : MAX_MAP_ENTSTRING;
 
-	memcpy (map_entitystring, cmod_base + l->fileofs, l->filelen);
+	numentitychars = l->filelen;
+	if (l->filelen > limit)
+		Com_Error (ERR_DROP, "Map has too large entity lump (%d > %d)", l->filelen, limit);
+
+	cap_entitystring = l->filelen + 1;
+	map_entitystring = (char *)CM_Calloc (cap_entitystring, 1, "map_entitystring");
+	if (l->filelen > 0)
+		memcpy (map_entitystring, cmod_base + l->fileofs, l->filelen);
+	map_entitystring[l->filelen] = 0;
 }
 
 qboolean CM_MapWillLoad (const char *name)
@@ -600,12 +936,13 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 	static uint32	last_checksum;
 	map_noareas = Cvar_Get ("map_noareas", "0", 0);
 
-	if (!strcmp (map_name, name) && (clientload || !Cvar_IntValue ("flushmap")) )
+	if (name && !strcmp (map_name, name) && (clientload || !Cvar_IntValue ("flushmap")) )
 	{
+		CM_EnsureNullMap ();
 		*checksum = last_checksum;
 		if (!clientload)
 		{
-			memset (portalopen, 0, sizeof(portalopen));
+			memset (portalopen, 0, cap_portalopen * sizeof(*portalopen));
 			FloodAreaConnections ();
 		}
 		CM_InitVisCache ();
@@ -613,14 +950,19 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 	}
 
 	// free old stuff
-	CM_PurgeVisCache ();
+	CM_FreeMapData ();
+	numbrushsides = 0;
+	numtexinfo = 0;
 	numplanes = 0;
 	numnodes = 0;
 	numleafs = 0;
+	numleafbrushes = 0;
 	numcmodels = 0;
+	numbrushes = 0;
 	numvisibility = 0;
 	numentitychars = 0;
-	map_entitystring[0] = 0; // MH: put back
+	numareas = 0;
+	numareaportals = 0;
 	map_name[0] = 0; // MH: put back
 
 	if (!name || !name[0])
@@ -628,6 +970,7 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 		numleafs = 1;
 		numclusters = 1;
 		numareas = 1;
+		CM_EnsureNullMap ();
 		last_checksum = 0;
 		*checksum = 0;
 		return &map_cmodels[0];			// cinematic servers won't have anything at all
@@ -643,112 +986,35 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 	if (!clientload)
 	{
 		char			csname[MAX_QPATH];
-#if KINGPIN
 		char			*script;
-#else
-		FILE			*script;
-		qboolean		closeFile;
-#endif
 
 		Com_sprintf (csname, sizeof(csname), "%s.override", name);
 
-#if KINGPIN
 		// MH: Kingpin override files include the source map name in a first line comment
 		length = FS_LoadFile(csname, (void**)&script);
 		if (script)
 		{
 			char *p;
+			uint32 maxent = CM_ExtEnabled () ? KPX_MAX_MAP_ENTSTRING : MAX_MAP_ENTSTRING;
 			if (script[0] != '/' || script[1] != '/' || !(p = strpbrk(script, "\r\n")))
 				Com_Error (ERR_DROP, "CM_LoadMap: %s is missing source map name in first line", csname);
 			*p++ = 0;
-			length -= p - script;
-			if (!length || length >= MAX_MAP_ENTSTRING)
+			length -= (uint32)(p - script);
+			if (!length || length >= maxent)
 				Com_Error (ERR_DROP, "CM_LoadMap: bad entity string size %u in %s", length, csname);
 			Com_sprintf (newname, sizeof(newname), "maps/%s.bsp", script + 2);
 			name = newname;
+			cap_entitystring = (int)length + 1;
+			map_entitystring = (char *)CM_Calloc (cap_entitystring, 1, "map_entitystring");
 			memcpy(map_entitystring, p, length);
-			numentitychars = length;
+			map_entitystring[length] = 0;
+			numentitychars = (int)length;
 			FS_FreeFile(script);
 			override_bits = 5;
 		}
-#else
-		FS_FOpenFile (csname, &script, HANDLE_OPEN, &closeFile);
-
-		if (script)
-		{
-			Com_Printf ("Using override file: %s\n", LOG_GENERAL, name);
-			FS_Read (&override_bits, sizeof(override_bits), script);
-
-			if (override_bits & 1)
-				FS_Read (newname, sizeof(newname), script);
-
-			if (override_bits & 2)
-				FS_Read (&last_checksum, sizeof(last_checksum), script);
-
-			if (override_bits & 4)
-			{
-				FS_Read (&length, sizeof(length), script);
-				if (!length || length >= MAX_MAP_ENTSTRING)
-				{
-					FS_FCloseFile (script);
-					Com_Error (ERR_DROP, "CM_LoadMap: bad entity string size %u", length);
-				}
-				FS_Read (map_entitystring, length, script);
-				numentitychars = length; // MH: added
-			}
-
-			if (closeFile)
-				FS_FCloseFile (script);
-			name = newname;
-		}
-#endif
 	}
 
-	//FIXME: make this work clientside too... ugly fs hacks needed i guess :/
-	/*length = 0;
-
-#ifndef NO_ZLIB
-	{
-		char		gzName[MAX_QPATH];
-		FILE		*f;
-		gzFile		compressed;
-		qboolean	closeHandle;
-
-		Com_sprintf (gzName, sizeof(gzName), "%s.gz", name);
-		//compressed = gzopen (gzName, "rb");
-
-		length = FS_FOpenFile (gzName, &f, HANDLE_OPEN, &closeHandle);
-		if (length != -1)
-		{
-			int fd;
-
-			fseek (f, -4, SEEK_END);
-			fread (&length, sizeof(length), 1, f);
-			rewind (f);
-
-			fd = fileno (f);
-
-			compressed = gzdopen (_dup(fd), "rb");
-			if (compressed)
-			{
-				//length = gzseek (compressed, 0, SEEK_END);
-				//gzrewind (compressed);
-				buf = Z_TagMalloc (length, TAGMALLOC_FSLOADFILE);
-				if (gzread (compressed, buf, length) == -1)
-					length = 0;
-				gzclose (compressed);
-			}
-
-			if (closeHandle)
-				fclose (f);
-		}
-		else
-			length = 0;
-	}
-#endif
-
-	if (!length)*/
-		length = FS_LoadFile (name, (void **)&buf);
+	length = FS_LoadFile (name, (void **)&buf);
 
 	if (!buf)
 	{
@@ -764,10 +1030,17 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 			numleafs = 1;
 			numclusters = 1;
 			numareas = 1;
+			CM_EnsureNullMap ();
 			last_checksum = 0;
 			*checksum = 0;
 			return &map_cmodels[0];
 		}
+	}
+
+	if (length < sizeof(dheader_t))
+	{
+		FS_FreeFile (buf);
+		Com_Error (ERR_DROP, "CM_LoadMap: %s is truncated", name);
 	}
 
 	if (!(override_bits & 2))
@@ -778,7 +1051,7 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 	header = *(dheader_t *)buf;
 
 	cmod_base = (byte *)buf;
-	cmod_size = length;
+	cmod_size = (int)length;
 
 	//r1: check header pointers point within allocated data
 	for (i = 0; i < MAX_LUMPS; i++)
@@ -789,13 +1062,35 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 
 		if (header.lumps[i].fileofs < 0 || header.lumps[i].filelen < 0 ||
 			header.lumps[i].fileofs + header.lumps[i].filelen > cmod_size)
+		{
+			FS_FreeFile (buf);
 			Com_Error (ERR_DROP, "CM_LoadMap: lump %d offset %d of size %d is out of bounds\n%s is probably truncated or otherwise corrupted", i, header.lumps[i].fileofs, header.lumps[i].filelen, name);
+		}
 	}
 
 #if Q_BIGENDIAN
 	for (i=0 ; i<sizeof(dheader_t)/4 ; i++)
 		((int *)&header)[i] = LittleLong ( ((int *)&header)[i]);
 #endif
+
+	if (header.ident == IDQBSPHEADER)
+	{
+		if (!CM_ExtEnabled ())
+		{
+			FS_FreeFile (buf);
+			Com_Error (ERR_DROP, "CM_LoadMap: %s uses QBSP extended format (enable kp_extlimits_world 1)", name);
+		}
+		cmod_is_qbsp = true;
+	}
+	else if (header.ident == IDBSPHEADER)
+	{
+		cmod_is_qbsp = false;
+	}
+	else
+	{
+		FS_FreeFile (buf);
+		Com_Error (ERR_DROP, "CM_LoadMap: %s has unknown ident %i", name, header.ident);
+	}
 
 	if (header.version != BSPVERSION)
 	{
@@ -805,8 +1100,12 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 		, name, header.version, BSPVERSION);
 	}
 
+	cmod_lump_lighting_len = header.lumps[LUMP_LIGHTING].filelen;
+	cmod_num_faces = header.lumps[LUMP_FACES].filelen / (int)(cmod_is_qbsp ? sizeof(dface_q_t) : sizeof(dface_t));
+	cmod_num_verts = header.lumps[LUMP_VERTEXES].filelen / (int)sizeof(dvertex_t);
+	CMod_ParseBSPX (&header);
+
 	// load into heap
-	// FIXME: any of these functions can Com_Error, we need to free buf.
 	CMod_LoadSurfaces (&header.lumps[LUMP_TEXINFO]);
 	CMod_LoadLeafs (&header.lumps[LUMP_LEAFS]);
 	CMod_LoadLeafBrushes (&header.lumps[LUMP_LEAFBRUSHES]);
@@ -822,16 +1121,13 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 	if (!(override_bits & 4))
 		CMod_LoadEntityString (&header.lumps[LUMP_ENTITIES]);
 
-	// MH: add null terminator just in case it's missing
-	if (numentitychars < MAX_MAP_ENTSTRING)
-		map_entitystring[numentitychars] = 0;
-
 	Z_Free (buf);
 
+	CM_EnsureNullMap ();
 	CM_InitBoxHull ();
 	CM_InitVisCache ();
 
-	memset (portalopen, 0, sizeof(portalopen));
+	memset (portalopen, 0, cap_portalopen * sizeof(*portalopen));
 	FloodAreaConnections ();
 
 	strcpy (map_name, name);
@@ -842,6 +1138,64 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 const char *CM_MapName (void)
 {
 	return map_name;
+}
+
+qboolean CM_IsQBSP (void)
+{
+	return cmod_is_qbsp;
+}
+
+int CM_NumAreas (void)
+{
+	return numareas;
+}
+
+void CM_WorldBounds (vec3_t mins, vec3_t maxs)
+{
+	if (numcmodels > 0 && map_cmodels)
+	{
+		VectorCopy (map_cmodels[0].mins, mins);
+		VectorCopy (map_cmodels[0].maxs, maxs);
+	}
+	else
+	{
+		VectorClear (mins);
+		VectorClear (maxs);
+	}
+}
+
+qboolean CM_HasBSPX (void)
+{
+	return cmod_has_bspx;
+}
+
+int CM_BSPXNumLumps (void)
+{
+	return cmod_bspx_numlumps;
+}
+
+qboolean CM_FindBSPXLump (const char *name, int *out_ofs, int *out_len)
+{
+	int i;
+	if (!cmod_has_bspx || !cmod_bspx_lumps || !name || !name[0])
+		return false;
+	for (i = 0; i < cmod_bspx_numlumps; i++)
+	{
+		if (!Q_stricmp (cmod_bspx_lumps[i].lumpname, name))
+		{
+			if (out_ofs) *out_ofs = cmod_bspx_lumps[i].fileofs;
+			if (out_len) *out_len = cmod_bspx_lumps[i].filelen;
+			return true;
+		}
+	}
+	return false;
+}
+
+void CM_GetRenderLimits (int *out_lighting_bytes, int *out_faces, int *out_verts)
+{
+	if (out_lighting_bytes) *out_lighting_bytes = cmod_lump_lighting_len;
+	if (out_faces) *out_faces = cmod_num_faces;
+	if (out_verts) *out_verts = cmod_num_verts;
 }
 
 /*
@@ -874,7 +1228,7 @@ __inline int	CM_NumInlineModels (void)
 
 char	*CM_EntityString (void)
 {
-	return map_entitystring;
+	return map_entitystring ? map_entitystring : cm_empty_entstring;
 }
 
 /*int		CM_LeafContents (int leafnum)
@@ -933,11 +1287,11 @@ void CM_InitBoxHull (void)
 	box_planes = &map_planes[numplanes];
 	fbox_planes = &map_fastplanes[numplanes];
 
-	if (numnodes+6 > MAX_MAP_NODES
-		|| numbrushes+1 > MAX_MAP_BRUSHES
-		|| numleafbrushes+1 > MAX_MAP_LEAFBRUSHES
-		|| numbrushsides+6 > MAX_MAP_BRUSHSIDES
-		|| numplanes+12 > MAX_MAP_PLANES)
+	if (numnodes+6 > cap_nodes
+		|| numbrushes+1 > cap_brushes
+		|| numleafbrushes+1 > cap_leafbrushes
+		|| numbrushsides+6 > cap_brushsides
+		|| numplanes+12 > cap_planes)
 		Com_Error (ERR_DROP, "Not enough room for box tree");
 
 	box_brush = &map_brushes[numbrushes];
@@ -1139,6 +1493,7 @@ int	CM_BoxLeafnums_headnode (vec3_t mins, vec3_t maxs, int *list, int listsize, 
 
 int	CM_BoxLeafnums (vec3_t mins, vec3_t maxs, int *list, int listsize, int /*@null@*/*topnode)
 {
+	CM_EnsureNullMap ();
 	return CM_BoxLeafnums_headnode (mins, maxs, list,
 		listsize, map_cmodels[0].headnode, topnode);
 }
@@ -1404,7 +1759,7 @@ CM_TraceToLeaf
 */
 void CM_TraceToLeaf (int leafnum)
 {
-	int			k;
+	uint32		k;
 	int			brushnum;
 	cleaf_t		*leaf;
 	cbrush_t	*b;
@@ -1438,7 +1793,7 @@ CM_TestInLeaf
 */
 void CM_TestInLeaf (int leafnum)
 {
-	int			k;
+	uint32		k;
 	int			brushnum;
 	cleaf_t		*leaf;
 	cbrush_t	*b;
@@ -1644,7 +1999,7 @@ trace_t		CM_BoxTrace (vec3_t start, vec3_t end,
 	//
 	if (start[0] == end[0] && start[1] == end[1] && start[2] == end[2])
 	{
-		int		leafs[1024];
+		int		leafs[2048];
 		int		i, numleafs;
 		vec3_t	c1, c2;
 		int		topnode;
@@ -1659,7 +2014,7 @@ trace_t		CM_BoxTrace (vec3_t start, vec3_t end,
 		c1[2] -= 1;
 		c2[2] += 1;
 
-		numleafs = CM_BoxLeafnums_headnode (c1, c2, leafs, 1024, headnode, &topnode);
+		numleafs = CM_BoxLeafnums_headnode (c1, c2, leafs, 2048, headnode, &topnode);
 		for (i=0 ; i<numleafs ; i++)
 		{
 			CM_TestInLeaf (leafs[i]);
@@ -1840,21 +2195,17 @@ void CM_DecompressVis (byte *in, byte *out)
 	} while (out_p - out < row);
 }
 
-byte	pvsrow[MAX_MAP_LEAFS/8];
-byte	phsrow[MAX_MAP_LEAFS/8];
-
 /*
  * Adaptive <= 512 KB PVS/PHS decompression cache:
  * - Classic maps (numclusters <= 1536 and both tables <= 512 KB): flat pre-decompressed
  *   arrays built once at CM_LoadMap (zero runtime RLE decompression).
- * - Larger maps: direct-mapped slot cache capped strictly at <= 512 KB total.
+ * - Larger maps (including QBSP): direct-mapped slot cache capped strictly at <= 512 KB total.
  * - CM_PurgeVisCache() frees transient memory on idle or map change; rebuilt lazily if needed.
  */
 #define CM_VIS_CACHE_BUDGET_BYTES	(512 * 1024)
 #define CM_VIS_FLAT_MAX_CLUSTERS	1536
 #define CM_VIS_DM_DEFAULT_SLOTS		128
 
-static byte		vis_emptyrow[MAX_MAP_LEAFS/8];
 static byte		*vis_pvs_cache = NULL;
 static byte		*vis_phs_cache = NULL;
 static int		*vis_pvs_tags = NULL;
@@ -1910,7 +2261,7 @@ static void CM_DecompressClusterRow (int cluster, int which, byte *dst)
 	if (vis_rowstride > vis_rowbytes)
 		memset (dst + vis_rowbytes, 0, (size_t)(vis_rowstride - vis_rowbytes));
 
-	if (!numvisibility || cluster < 0 || cluster >= map_vis->numclusters)
+	if (!numvisibility || !map_vis || cluster < 0 || cluster >= map_vis->numclusters)
 	{
 		CM_DecompressVis (NULL, dst);
 		return;
@@ -1928,6 +2279,7 @@ static void CM_DecompressClusterRow (int cluster, int which, byte *dst)
 static void CM_InitVisCache (void)
 {
 	int rowbytes, rowstride;
+	int max_clusters;
 	size_t flat_bytes;
 
 	if (vis_cache_ready)
@@ -1935,8 +2287,11 @@ static void CM_InitVisCache (void)
 
 	CM_PurgeVisCache ();
 
-	if (numclusters <= 0 || numclusters > MAX_MAP_LEAFS)
+	max_clusters = CM_ExtEnabled () ? KPX_MAX_MAP_LUMP_ELEMS : MAX_MAP_LEAFS;
+	if (numclusters <= 0 || numclusters > max_clusters)
 		return;
+
+	CM_EnsureVisRows (numclusters);
 
 	rowbytes = (numclusters + 7) >> 3;
 	/* SV_FatPVS reads 32-bit longs ((numclusters + 31) >> 5), so pad stride to 4 bytes */
@@ -1975,6 +2330,9 @@ static void CM_InitVisCache (void)
 		while (slots > 1 && (size_t)slots * ((size_t)rowstride + sizeof(int)) * 2 > CM_VIS_CACHE_BUDGET_BYTES)
 			slots >>= 1;
 
+		if ((size_t)slots * ((size_t)rowstride + sizeof(int)) * 2 > CM_VIS_CACHE_BUDGET_BYTES)
+			return;
+
 		vis_pvs_cache = (byte *)malloc ((size_t)slots * (size_t)rowstride);
 		vis_phs_cache = (byte *)malloc ((size_t)slots * (size_t)rowstride);
 		vis_pvs_tags = (int *)malloc ((size_t)slots * sizeof(int));
@@ -1998,6 +2356,7 @@ static void CM_InitVisCache (void)
 
 byte	*CM_ClusterPVS (int cluster)
 {
+	CM_EnsureVisRows (numclusters);
 	if (cluster < 0 || cluster >= numclusters)
 		return vis_emptyrow;
 
@@ -2021,12 +2380,15 @@ byte	*CM_ClusterPVS (int cluster)
 		}
 	}
 
-	CM_DecompressVis (numvisibility ? (map_visibility + map_vis->bitofs[cluster][DVIS_PVS]) : NULL, pvsrow);
+	if (visrow_cap > ((numclusters+7)>>3))
+		memset (pvsrow + ((numclusters+7)>>3), 0, (size_t)(visrow_cap - ((numclusters+7)>>3)));
+	CM_DecompressVis ((numvisibility && map_vis && cluster < map_vis->numclusters) ? (map_visibility + map_vis->bitofs[cluster][DVIS_PVS]) : NULL, pvsrow);
 	return pvsrow;
 }
 
 byte	*CM_ClusterPHS (int cluster)
 {
+	CM_EnsureVisRows (numclusters);
 	if (cluster < 0 || cluster >= numclusters)
 		return vis_emptyrow;
 
@@ -2050,7 +2412,9 @@ byte	*CM_ClusterPHS (int cluster)
 		}
 	}
 
-	CM_DecompressVis (numvisibility ? (map_visibility + map_vis->bitofs[cluster][DVIS_PHS]) : NULL, phsrow);
+	if (visrow_cap > ((numclusters+7)>>3))
+		memset (phsrow + ((numclusters+7)>>3), 0, (size_t)(visrow_cap - ((numclusters+7)>>3)));
+	CM_DecompressVis ((numvisibility && map_vis && cluster < map_vis->numclusters) ? (map_visibility + map_vis->bitofs[cluster][DVIS_PHS]) : NULL, phsrow);
 	return phsrow;
 }
 
@@ -2116,7 +2480,8 @@ void	FloodAreaConnections (void)
 
 void	EXPORT CM_SetAreaPortalState (int portalnum, qboolean open)
 {
-	if (portalnum > numareaportals)
+	CM_EnsureNullMap ();
+	if (portalnum < 0 || portalnum > numareaportals || portalnum >= cap_portalopen)
 		Com_Error (ERR_DROP, "areaportal > numareaportals");
 
 	portalopen[portalnum] = open;
@@ -2187,7 +2552,8 @@ Writes the portal state to a savegame file
 */
 void	CM_WritePortalState (FILE *f)
 {
-	fwrite (portalopen, sizeof(portalopen), 1, f);
+	CM_EnsureNullMap ();
+	fwrite (portalopen, sizeof(qboolean) * (size_t)cap_portalopen, 1, f);
 }
 
 /*
@@ -2200,7 +2566,8 @@ and recalculates the area connections
 */
 void	CM_ReadPortalState (FILE *f)
 {
-	FS_Read (portalopen, sizeof(portalopen), f);
+	CM_EnsureNullMap ();
+	FS_Read (portalopen, sizeof(qboolean) * (size_t)cap_portalopen, f);
 	FloodAreaConnections ();
 }
 

@@ -195,30 +195,15 @@ called to open a channel to a remote system
 */
 void Netchan_Setup (netsrc_t sock, netchan_t *chan, netadr_t *adr, int protocol, int qport, unsigned msglen)
 {
+	if (chan->kpx_magic == KPX_NETCHAN_MAGIC)
+		Netchan_FreeKPX (chan);
 	memset (chan, 0, sizeof(*chan));
 	
 	chan->sock = sock;
 	chan->remote_address = *adr;
 
-#if !KINGPIN
-	if (protocol == PROTOCOL_R1Q2)
-	{
-		if (msglen)
-		{
-			if (msglen > MAX_USABLEMSG)
-				Com_Error (ERR_DROP, "msglen > MAX_USABLEMSG");
-			SZ_Init (&chan->message, chan->message_buf, msglen);
-		}
-		else
-		{
-			SZ_Init (&chan->message, chan->message_buf, MAX_USABLEMSG);	//fragmentation allows this
-		}
-	}
-	else
-#endif
-	{
-		SZ_Init (&chan->message, chan->message_buf, 1390);			//traditional limit
-	}
+	(void)msglen;
+	SZ_Init (&chan->message, chan->message_buf, 1390);			//traditional limit
 
 	chan->qport = qport;
 	chan->protocol = protocol;
@@ -228,6 +213,105 @@ void Netchan_Setup (netsrc_t sock, netchan_t *chan, netadr_t *adr, int protocol,
 	chan->message.allowoverflow = true;
 
 	chan->last_sent = curtime; // MH: initialize
+}
+
+void Netchan_FreeKPX (netchan_t *chan)
+{
+	if (!chan)
+		return;
+	if (chan->kpx_magic == KPX_NETCHAN_MAGIC)
+	{
+		free (chan->kpx_message_buf);
+		free (chan->kpx_reliable_buf);
+		free (chan->kpx_frag_send_buf);
+		free (chan->kpx_frag_recv_buf);
+	}
+	chan->kpx_magic = 0;
+	chan->kpx_message_buf = NULL;
+	chan->kpx_reliable_buf = NULL;
+	chan->kpx_frag_send_buf = NULL;
+	chan->kpx_frag_recv_buf = NULL;
+	chan->kpx_frag_enabled = false;
+	chan->kpx_max_msglen = 0;
+	chan->kpx_frag_recv_seq = 0;
+	chan->kpx_frag_recv_len = 0;
+	chan->kpx_frag_recv_count = 0;
+	chan->kpx_frag_recv_time = 0;
+	chan->kpx_frag_recv_reliable = false;
+	chan->message.data = chan->message_buf;
+	chan->message.maxsize = sizeof(chan->message_buf);
+	chan->message.buffsize = sizeof(chan->message_buf);
+	if (chan->message.cursize > chan->message.maxsize)
+		chan->message.cursize = chan->message.maxsize;
+}
+
+qboolean Netchan_EnableKPX (netchan_t *chan, int max_msglen)
+{
+	int usable;
+	byte *old_msg_data;
+	int old_msg_cur;
+	byte *new_msg, *new_rel, *new_snd, *new_rcv;
+
+	if (!chan)
+		return false;
+	if (max_msglen < MAX_MSGLEN)
+		max_msglen = MAX_MSGLEN;
+	if (max_msglen > 262144)
+		max_msglen = 262144;
+	if (chan->kpx_magic == KPX_NETCHAN_MAGIC && chan->kpx_frag_enabled && chan->kpx_max_msglen == max_msglen)
+		return true;
+
+	old_msg_data = chan->message.data;
+	old_msg_cur = chan->message.cursize;
+	usable = max_msglen - 16;
+
+	new_msg = (byte *)calloc (1, (size_t)max_msglen);
+	new_rel = (byte *)calloc (1, (size_t)max_msglen);
+	new_snd = (byte *)calloc (1, (size_t)max_msglen);
+	new_rcv = (byte *)calloc (1, (size_t)max_msglen);
+	if (!new_msg || !new_rel || !new_snd || !new_rcv)
+	{
+		free (new_msg);
+		free (new_rel);
+		free (new_snd);
+		free (new_rcv);
+		Com_Printf ("WARNING: Netchan_EnableKPX out of memory (%i bytes)\n", LOG_NET|LOG_WARNING, max_msglen);
+		return false;
+	}
+	if (old_msg_data && old_msg_cur > 0 && old_msg_cur <= usable)
+		memcpy (new_msg, old_msg_data, (size_t)old_msg_cur);
+	if (chan->reliable_length > 0 && chan->reliable_length <= usable)
+	{
+		byte *src_rel = (chan->kpx_magic == KPX_NETCHAN_MAGIC && chan->kpx_reliable_buf)
+			? chan->kpx_reliable_buf : chan->reliable_buf;
+		memcpy (new_rel, src_rel, (size_t)chan->reliable_length);
+	}
+	if (chan->kpx_magic == KPX_NETCHAN_MAGIC)
+	{
+		free (chan->kpx_message_buf);
+		free (chan->kpx_reliable_buf);
+		free (chan->kpx_frag_send_buf);
+		free (chan->kpx_frag_recv_buf);
+	}
+
+	chan->kpx_magic = KPX_NETCHAN_MAGIC;
+	chan->kpx_message_buf = new_msg;
+	chan->kpx_reliable_buf = new_rel;
+	chan->kpx_frag_send_buf = new_snd;
+	chan->kpx_frag_recv_buf = new_rcv;
+	chan->kpx_frag_enabled = true;
+	chan->kpx_max_msglen = max_msglen;
+	chan->kpx_frag_recv_seq = 0;
+	chan->kpx_frag_recv_len = 0;
+	chan->kpx_frag_recv_count = 0;
+	chan->kpx_frag_recv_time = 0;
+	chan->kpx_frag_recv_reliable = false;
+
+	chan->message.data = chan->kpx_message_buf;
+	chan->message.maxsize = usable;
+	chan->message.buffsize = usable;
+	chan->message.cursize = (old_msg_cur <= usable) ? old_msg_cur : 0;
+	return true;
 }
 
 /*
@@ -247,6 +331,7 @@ int Netchan_Transmit (netchan_t *chan, int length, const byte *data)
 	qboolean	send_reliable;
 	uint32		w1, w2;
 	unsigned	i;
+	byte		*rel_buf;
 
 	// check for message overflow (this is only for client now ?)
 	if (chan->message.overflowed)
@@ -257,6 +342,7 @@ int Netchan_Transmit (netchan_t *chan, int length, const byte *data)
 		return -2;
 	}
 
+	rel_buf = chan->kpx_frag_enabled ? chan->kpx_reliable_buf : chan->reliable_buf;
 	send_reliable =
 		(
 			(	chan->incoming_acknowledged > chan->last_reliable_sequence &&
@@ -270,23 +356,90 @@ int Netchan_Transmit (netchan_t *chan, int length, const byte *data)
 
 	if (!chan->reliable_length && chan->message.cursize)
 	{
-		memcpy (chan->reliable_buf, chan->message_buf, chan->message.cursize);
+		byte *msg_src = chan->kpx_frag_enabled ? chan->kpx_message_buf : chan->message_buf;
+		memcpy (rel_buf, msg_src, chan->message.cursize);
 		chan->reliable_length = chan->message.cursize;
 		chan->message.cursize = 0;
 		chan->reliable_sequence ^= 1;
 	}
 
+	{
+		int rel_len = send_reliable ? chan->reliable_length : 0;
+		int total_len = rel_len + length;
+
+		if (chan->kpx_frag_enabled && total_len > KPX_FRAG_MTU)
+		{
+			uint32	seq = chan->outgoing_sequence;
+			int		offset = 0;
+
+			if (total_len > chan->kpx_max_msglen)
+			{
+				length = chan->kpx_max_msglen - rel_len;
+				if (length < 0)
+					length = 0;
+				total_len = rel_len + length;
+			}
+			if (rel_len > 0)
+			{
+				memcpy (chan->kpx_frag_send_buf, rel_buf, (size_t)rel_len);
+				chan->last_reliable_sequence = seq;
+			}
+			if (length > 0 && data)
+				memcpy (chan->kpx_frag_send_buf + rel_len, data, (size_t)length);
+
+			chan->outgoing_sequence++;
+			chan->last_sent = curtime;
+
+			w1 = (seq & 0x3FFFFFFFu) | NETCHAN_FRAG_BIT | (send_reliable << 31);
+			w2 = (chan->incoming_sequence & 0x3FFFFFFFu) | (chan->incoming_reliable_sequence << 31);
+
+			while (offset < total_len)
+			{
+				int chunk = total_len - offset;
+				int more = 0;
+
+				if (chunk > KPX_FRAG_MTU)
+				{
+					chunk = KPX_FRAG_MTU;
+					more = 0x8000;
+				}
+				SZ_Init (&send, send_buf, sizeof(send_buf));
+				SZ_WriteLong (&send, (int)w1);
+				SZ_WriteLong (&send, (int)w2);
+				if (chan->sock == NS_CLIENT)
+					SZ_WriteShort (&send, (int)chan->qport);
+				SZ_WriteLong (&send, offset);
+				SZ_WriteShort (&send, chunk | more);
+				SZ_Write (&send, chan->kpx_frag_send_buf + offset, chunk);
+				for (i = 0; i <= chan->packetdup; i++)
+				{
+					if (NET_SendPacket (chan->sock, send.cursize, send_buf, &chan->remote_address) == -1)
+						return -1;
+					if (!chan->out_dropped)
+						break;
+				}
+				offset += chunk;
+			}
+
+			if (showpackets->intvalue)
+			{
+				Com_Printf ("send frag %4i : s=%i reliable=%i ack=%i rack=%i\n", LOG_NET
+					, total_len
+					, seq
+					, send_reliable ? chan->reliable_sequence : 0
+					, chan->incoming_sequence
+					, chan->incoming_reliable_sequence);
+			}
+			return 0;
+		}
+	}
+
 
 // write the packet header
-#if !KINGPIN
-	if (chan->protocol == PROTOCOL_R1Q2)
-		SZ_Init (&send, send_buf, sizeof(send_buf));
-	else
-#endif
-		SZ_Init (&send, send_buf, 1400);
+	SZ_Init (&send, send_buf, 1400);
 
-	w1 = ( chan->outgoing_sequence & ~(1<<31) ) | (send_reliable<<31);
-	w2 = ( chan->incoming_sequence & ~(1<<31) ) | (chan->incoming_reliable_sequence<<31);
+	w1 = ( chan->outgoing_sequence & 0x3FFFFFFFu ) | (send_reliable<<31);
+	w2 = ( chan->incoming_sequence & 0x3FFFFFFFu ) | (chan->incoming_reliable_sequence<<31);
 
 	chan->outgoing_sequence++;
 	chan->last_sent = curtime;
@@ -298,10 +451,7 @@ int Netchan_Transmit (netchan_t *chan, int length, const byte *data)
 	// send the qport if we are a client
 	if (chan->sock == NS_CLIENT)
 	{
-		if (chan->protocol != PROTOCOL_R1Q2)
-			SZ_WriteShort (&send, chan->qport);
-		else if (chan->qport)
-			SZ_WriteByte (&send, chan->qport);
+		SZ_WriteShort (&send, chan->qport);
 	}
 #endif
 
@@ -309,7 +459,7 @@ int Netchan_Transmit (netchan_t *chan, int length, const byte *data)
 	if (send_reliable)
 	{
 		if (chan->reliable_length)
-			SZ_Write (&send, chan->reliable_buf, chan->reliable_length);
+			SZ_Write (&send, rel_buf, chan->reliable_length);
 		else
 			Com_DPrintf ("Netchan_Transmit: send_reliable with empty buffer to %s!\n", NET_AdrToString (&chan->remote_address));
 		// MH: fixed to stop waiting for an extra packet before retransmitting
@@ -373,6 +523,7 @@ qboolean Netchan_Process (netchan_t *chan, sizebuf_t *msg)
 	uint32		sequence, sequence_ack;
 	int32		reliable_ack;
 	uint32		reliable_message;
+	qboolean	is_frag;
 
 	// get sequence numbers		
 	MSG_BeginReading (msg);
@@ -383,24 +534,17 @@ qboolean Netchan_Process (netchan_t *chan, sizebuf_t *msg)
 	// read the qport if we are a server
 	if (chan->sock == NS_SERVER)
 	{
-#if KINGPIN
 		MSG_ReadShort (msg);
-#else
-		//suck up 2 bytes for original and old r1q2
-		if (chan->protocol != PROTOCOL_R1Q2 || chan->qport > 0xFF)
-			MSG_ReadShort (msg);
-		else if (chan->qport)
-			MSG_ReadByte (msg);
-#endif
 	}
 
 	reliable_message = sequence >> 31;
 	reliable_ack = sequence_ack >> 31;
+	is_frag = (sequence & NETCHAN_FRAG_BIT) != 0;
 
 	chan->got_reliable = reliable_message;
 
-	sequence &= ~(1<<31);
-	sequence_ack &= ~(1<<31);	
+	sequence &= 0x3FFFFFFFu;
+	sequence_ack &= 0x3FFFFFFFu;
 
 	if (showpackets->intvalue)
 	{
@@ -431,6 +575,91 @@ qboolean Netchan_Process (netchan_t *chan, sizebuf_t *msg)
 				,  sequence
 				, chan->incoming_sequence);
 		return false;
+	}
+
+	if (is_frag)
+	{
+		uint32		frag_off;
+		uint16		frag_hdr;
+		int			frag_len;
+		qboolean	more;
+
+		if (!chan->kpx_frag_enabled || !chan->kpx_frag_recv_buf)
+			return false;
+
+		/* #14 hardening: verify 6-byte fragment header fits before reading */
+		if (msg->readcount + 6 > msg->cursize)
+		{
+			if (showdrop->intvalue)
+				Com_Printf ("%s:Truncated fragment header\n", LOG_NET, NET_AdrToString (&chan->remote_address));
+			return false;
+		}
+
+		frag_off = (uint32)MSG_ReadLong (msg);
+		frag_hdr = (uint16)MSG_ReadShort (msg);
+		frag_len = (int)(frag_hdr & 0x7FFFu);
+		more = (frag_hdr & 0x8000u) != 0;
+
+		/* #14 hardening: overflow-safe bounds check (prevents uint32 wrap) */
+		if (frag_len <= 0
+			|| msg->readcount + frag_len > msg->cursize
+			|| frag_off > (uint32)chan->kpx_max_msglen
+			|| (uint32)frag_len > (uint32)chan->kpx_max_msglen - frag_off)
+		{
+			if (showdrop->intvalue)
+				Com_Printf ("%s:Bad fragment header\n", LOG_NET, NET_AdrToString (&chan->remote_address));
+			return false;
+		}
+
+		/* #14 hardening: reset stale incomplete reassembly (>5s) or on new sequence */
+		if (sequence != chan->kpx_frag_recv_seq
+			|| (chan->kpx_frag_recv_seq != 0 && (curtime - chan->kpx_frag_recv_time) > KPX_FRAG_STALE_MS))
+		{
+			chan->kpx_frag_recv_seq = sequence;
+			chan->kpx_frag_recv_len = 0;
+			chan->kpx_frag_recv_count = 0;
+			chan->kpx_frag_recv_time = curtime;
+			chan->kpx_frag_recv_reliable = reliable_message ? true : false;
+		}
+
+		if (frag_off < (uint32)chan->kpx_frag_recv_len)
+			return false;	/* duplicate fragment */
+
+		if (frag_off != (uint32)chan->kpx_frag_recv_len)
+		{
+			if (showdrop->intvalue)
+				Com_Printf ("%s:Out-of-order fragment (%u != %i)\n", LOG_NET, NET_AdrToString (&chan->remote_address), frag_off, chan->kpx_frag_recv_len);
+			chan->kpx_frag_recv_seq = 0;
+			chan->kpx_frag_recv_len = 0;
+			chan->kpx_frag_recv_count = 0;
+			return false;
+		}
+
+		/* #14 hardening: enforce maximum fragment count per message */
+		if (chan->kpx_frag_recv_count >= KPX_MAX_FRAGS_PER_MSG)
+		{
+			if (showdrop->intvalue)
+				Com_Printf ("%s:Too many fragments for sequence %u\n", LOG_NET, NET_AdrToString (&chan->remote_address), sequence);
+			chan->kpx_frag_recv_seq = 0;
+			chan->kpx_frag_recv_len = 0;
+			chan->kpx_frag_recv_count = 0;
+			return false;
+		}
+
+		memcpy (chan->kpx_frag_recv_buf + frag_off, msg->data + msg->readcount, (size_t)frag_len);
+		chan->kpx_frag_recv_len += frag_len;
+		chan->kpx_frag_recv_count++;
+		chan->kpx_frag_recv_time = curtime;
+
+		if (more)
+			return false;
+
+		msg->data = chan->kpx_frag_recv_buf;
+		msg->maxsize = chan->kpx_max_msglen;
+		msg->cursize = chan->kpx_frag_recv_len;
+		msg->readcount = 0;
+		chan->kpx_frag_recv_seq = 0;
+		chan->kpx_frag_recv_count = 0;
 	}
 
 //

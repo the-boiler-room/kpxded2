@@ -60,6 +60,8 @@ cvar_t	*maxclients = &cvar_maxclients_val;
 cvar_t	*sv_fps = &cvar_sv_fps_val;
 cvar_t	*sv_antilag = &cvar_sv_antilag_val;
 cvar_t	*developer = &cvar_developer_val;
+cvar_t	*kp_extlimits_world = NULL;
+cvar_t	*kp_extlimits_game = NULL;
 
 static void EXPORT Stub_Z_Free (const void *buf)
 {
