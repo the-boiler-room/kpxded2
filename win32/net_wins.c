@@ -101,61 +101,63 @@ int	NET_GetPacket (netsrc_t sock, netadr_t *net_from, sizebuf_t *net_message)
 	if (!ip_sockets[sock])
 		return 0;
 
-	fromlen = sizeof(from);
-	ret = recvfrom (ip_sockets[sock], (char *)net_message->data, net_message->maxsize
-		, 0, (struct sockaddr *)&from, &fromlen);
-
-	if (ret == -1)
+	for (;;)
 	{
-		err = WSAGetLastError();
+		fromlen = sizeof(from);
+		ret = recvfrom (ip_sockets[sock], (char *)net_message->data, net_message->maxsize
+			, 0, (struct sockaddr *)&from, &fromlen);
 
-		if (err == WSAEWOULDBLOCK)// || (err == WSAECONNRESET && Com_ServerState()))
-			return 0;
-
-		if (err == WSAECONNRESET)
+		if (ret == -1)
 		{
-			if (net_ignore_icmp->intvalue)
-			{
-				return -2;
-			}
-			else
-			{
-				SockadrToNetadr (&from, net_from);
-				return -1; 
-			}
-		}
-#ifndef NO_SERVER
-		if (dedicated->intvalue)	// let dedicated servers continue after errors
-			Com_Printf ("NET_GetPacket: %s\n", LOG_NET, NET_ErrorString());
-		else
-#endif
+			err = WSAGetLastError();
 
-			//r1: WSAEMSGSIZE can be caused by someone UDP packeting a client.
-			//FIXME: somehow get the current clients connected server address
-			//       here and if any packets that didn't originate from the server
-			//       cause errors, silently ignore them.
-			if (err != WSAEMSGSIZE)
+			if (err == WSAEWOULDBLOCK)// || (err == WSAECONNRESET && Com_ServerState()))
+				return 0;
+
+			if (err == WSAECONNRESET)
+			{
+				if (net_ignore_icmp->intvalue)
+					continue;
+				SockadrToNetadr (&from, net_from);
+				return -1;
+			}
+
+			if (err == WSAEMSGSIZE)
+			{
+				Com_DPrintf ("NET_GetPacket: WSAEMSGSIZE\n");
+				continue;
+			}
+
+			if (err == WSAEINTR)
+				continue;
+
+#ifndef NO_SERVER
+			if (dedicated->intvalue)	// let dedicated servers continue after errors
+				Com_Printf ("NET_GetPacket: %s\n", LOG_NET, NET_ErrorString());
+			else
+#endif
 				Com_Printf ("WARNING! NET_GetPacket: %s\n", LOG_NET, NET_ErrorString());
 			return 0;
+		}
+
+		// MH: ignore 0 length packets (used by NET_InterruptSleep)
+		if (!ret)
+			continue;
+
+		net_packets_in++;
+		net_total_in += ret;
+
+		SockadrToNetadr (&from, net_from);
+
+		if (ret == net_message->maxsize)
+		{
+			Com_Printf ("Oversize packet from %s\n", LOG_NET, NET_AdrToString (net_from));
+			continue;
+		}
+
+		net_message->cursize = ret;
+		return 1;
 	}
-
-	// MH: ignore 0 length packets (used by NET_InterruptSleep)
-	if (!ret)
-		return -2;
-
-	net_packets_in++;
-	net_total_in += ret;
-
-	SockadrToNetadr (&from, net_from);
-
-	if (ret == net_message->maxsize)
-	{
-		Com_Printf ("Oversize packet from %s\n", LOG_NET, NET_AdrToString (net_from));
-		return 0;
-	}
-
-	net_message->cursize = ret;
-	return 1;
 }
 
 //=============================================================================
@@ -232,7 +234,7 @@ int NET_SendPacket (netsrc_t sock, int length, const void *data, netadr_t *to)
 			}
 
 			//r1: ignore "errors" from connectionless info packets (FUCKING UGLY HACK)
-			//    if the first 4 bytes are connectionless and len=11 (ÿÿÿÿinfo 34) ignore.
+			//    if the first 4 bytes are connectionless and len=11 (\xff\xff\xff\xffinfo 34) ignore.
 
 			//r1: also ignore 10053 (connection reset by peer) messages if we are running
 			//    a server. 2k/xp ip stack seems to send a bunch of these if a client disconnects

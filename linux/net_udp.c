@@ -326,7 +326,7 @@ int	NET_GetPacket (netsrc_t sock, netadr_t *net_from, sizebuf_t *net_message)
 	if (ret == net_message->maxsize)
 	{
 		Com_Printf ("Oversize packet from %s\n", LOG_NET, NET_AdrToString (net_from));
-		return 0;
+		return -2;
 	}
 
 	net_message->cursize = ret;

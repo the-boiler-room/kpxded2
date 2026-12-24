@@ -806,7 +806,7 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 		else
 			deltaHack = false;*/
 
-		if (*(int *)&ps->viewangles[0] != *(int *)&ops->viewangles[0] || *(int *)&ps->viewangles[1] != *(int *)&ops->viewangles[1])
+		if (!Float_RoughCompare(ps->viewangles[0], ops->viewangles[0]) || !Float_RoughCompare(ps->viewangles[1], ops->viewangles[1]))
 		{
 			if (ANGLE2SHORT(ps->viewangles[0]) != ANGLE2SHORT(ops->viewangles[0]) || ANGLE2SHORT(ps->viewangles[1]) != ANGLE2SHORT(ops->viewangles[1]))
 			{
@@ -825,7 +825,7 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 #endif
 		}
 		
-		if (!(extraflags & EPS_VIEWANGLE2) && *(int *)&ps->viewangles[2] != *(int *)&ops->viewangles[2])
+		if (!(extraflags & EPS_VIEWANGLE2) && !Float_RoughCompare(ps->viewangles[2], ops->viewangles[2]))
 		{
 			if (ANGLE2SHORT(ps->viewangles[2]) != ANGLE2SHORT(ops->viewangles[2]))
 			{
@@ -848,14 +848,14 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 	else
 	{
 #ifndef NPROFILE
-		if (*(int *)&ps->viewangles[0] != *(int *)&ops->viewangles[0] || *(int *)&ps->viewangles[1] != *(int *)&ops->viewangles[1])
+		if (!Float_RoughCompare(ps->viewangles[0], ops->viewangles[0]) || !Float_RoughCompare(ps->viewangles[1], ops->viewangles[1]))
 		{
 			if (!enhanced)
 				svs.r1q2CustomBytes += 6;
 			else
 				svs.r1q2CustomBytes += 4;
 		}
-		if (enhanced && *(int *)&ps->viewangles[2] != *(int *)&ops->viewangles[2])
+		if (enhanced && !Float_RoughCompare(ps->viewangles[2], ops->viewangles[2]))
 			svs.r1q2CustomBytes += 2;
 #endif
 		//force no delta if condition changes. this is really nasty...
@@ -887,10 +887,10 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 		|| ps->blend[3] != ops->blend[3] )*/
 
 	//we can afford to do this as float load/compares below are relatively expensive
-	if (*(int *)&ps->blend[0] != *(int *)&ops->blend[0] ||
-		*(int *)&ps->blend[1] != *(int *)&ops->blend[1] ||
-		*(int *)&ps->blend[2] != *(int *)&ops->blend[2] ||
-		*(int *)&ps->blend[3] != *(int *)&ops->blend[3])
+	if (!Float_RoughCompare(ps->blend[0], ops->blend[0]) ||
+		!Float_RoughCompare(ps->blend[1], ops->blend[1]) ||
+		!Float_RoughCompare(ps->blend[2], ops->blend[2]) ||
+		!Float_RoughCompare(ps->blend[3], ops->blend[3]))
 	{
 #if !KINGPIN
 		if (!client->settings[CLSET_NOBLEND] || client->settings[CLSET_RECORDING] || client->demofile)
@@ -1927,6 +1927,7 @@ void SV_BuildClientFrame (client_t *client)
 			// MH: use another entity to hide who it is, except when current POV
 			if (ent->client && !((svs.game_features & GMF_CLIENTNUM) && e == clent->client->clientNum + 1))
 			{
+#if KINGPIN
 				// don't use another entity if they were visible and using the flamethrower, to avoid a break in the flames
 				if ((ent->s.renderfx2 & RF2_FLAMETHROWER) && was_hidden != 2)
 				{
@@ -1940,6 +1941,7 @@ void SV_BuildClientFrame (client_t *client)
 							break;
 					}
 				}
+#endif
 
 				// find an unused entity for it
 				for (i = 0, j = -1; i < MAX_HIDDEN_ENTITIES; i++)

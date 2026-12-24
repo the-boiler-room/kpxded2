@@ -70,7 +70,7 @@ static cvar_t	*logfile_filterlevel = &uninitialized_cvar;
 static cvar_t	*con_filterlevel = &uninitialized_cvar;
 
 // MH: reopen the logfile
-qboolean	logfile_restart;
+volatile int	logfile_restart;
 
 #ifndef DEDICATED_ONLY
 cvar_t	*showtrace;
@@ -1713,7 +1713,7 @@ void EXPORT Z_FreeDebug (const void *ptr)
 	}
 
 	//we could segfault here if size is invalid :(
-	if (z->magic == Z_MAGIC_DEBUG && (*(byte **)&z)[z->size-1] != 0xCC)
+	if (z->magic == Z_MAGIC_DEBUG && ((byte *)z)[z->size-1] != 0xCC)
 	{
 		if (z_allowcorruption->intvalue)
 			Com_Printf ("Z_Free: buffer overrun detected in block sized %d (tagged as %d (%s)) from %s at %p allocated at %p", LOG_ERROR, z->size, z->tag, z->tag < TAGMALLOC_MAX_TAGS ? tagmalloc_tags[z->tag].name : "UNKNOWN TAG", free_from_game ? "GAME" : "EXECUTABLE", z, z->allocationLocation);
@@ -1852,7 +1852,7 @@ void Z_Verify (const char *format, ...)
 				}
 
 				//we could segfault here if size is invalid :(
-				if ((*(byte **)&z)[z->size-1] != 0xCC)
+				if (((byte *)z)[z->size-1] != 0xCC)
 				{
 					if (z_allowcorruption->intvalue)
 						Com_Printf ("Z_Verify: buffer overrun detected in block sized %d (tagged as %d (%s)) during '%s' at %p, allocated from %p", LOG_ERROR, z->size, z->tag, z->tag < TAGMALLOC_MAX_TAGS ? tagmalloc_tags[z->tag].name : "UNKNOWN TAG", string, z, z->allocationLocation);
@@ -1897,7 +1897,7 @@ RESTRICT void * EXPORT Z_TagMallocDebug (int size, int tag)
 
 	//memset (z, 0xCC, size);
 
-	(*(byte **)&z)[size-1] = 0xCC;
+	((byte *)z)[size-1] = 0xCC;
 
 	z_count++;
 
@@ -2424,33 +2424,38 @@ byte	COM_BlockSequenceCRCByte (byte *base, int length, int sequence)
 	if (sequence < 0)
 		Sys_Error("sequence < 0, this shouldn't happen\n");
 
-#if KINGPIN
-	p = chktbl + (((sequence/3)%162)*3+(sequence%3))*4;
-#else
-	p = chktbl + (sequence % (sizeof(chktbl) - 4));
-#endif
-
+	if (length < 0)
+		length = 0;
 	if (length > 60)
 		length = 60;
 	memcpy (chkb, base, length);
 
 #if KINGPIN
-	chkb[length] = p[0]^(sequence&0xff);
-	chkb[length+1] = p[1];
-	chkb[length+2] = p[2]^((sequence>>8)&0xff);
-	chkb[length+3] = p[3];
+	{
+		uint32 seq = (uint32)sequence;
+		uint32 sc = (uint32)sequence + (uint32)challenge;
 
-	p = chktbl + ((((sequence+challenge)/3)%162)*3+((sequence+challenge)%3))*4;
+		p = chktbl + (((seq / 3U) % 162U) * 3U + (seq % 3U)) * 4U;
 
-	chkb[length+4] = p[3]^(sequence&0xff);
-	chkb[length+5] = p[2]^(challenge&0xff);
-	chkb[length+6] = p[1]^((sequence>>8)&0xff);
-	chkb[length+7] = p[0]^((challenge>>7)&0xff);
+		chkb[length] = p[0]^(sequence&0xff);
+		chkb[length+1] = p[1];
+		chkb[length+2] = p[2]^((sequence>>8)&0xff);
+		chkb[length+3] = p[3];
 
-	length += 8;
+		p = chktbl + (((sc / 3U) % 162U) * 3U + (sc % 3U)) * 4U;
 
-	r = Com_BlockChecksum(chkb,length) & 0xff;
+		chkb[length+4] = p[3]^(sequence&0xff);
+		chkb[length+5] = p[2]^(challenge&0xff);
+		chkb[length+6] = p[1]^((sequence>>8)&0xff);
+		chkb[length+7] = p[0]^((challenge>>7)&0xff);
+
+		length += 8;
+
+		r = Com_BlockChecksum(chkb,length) & 0xff;
+	}
 #else
+	p = chktbl + ((uint32)sequence % (sizeof(chktbl) - 4));
+
 	chkb[length] = p[0];
 	chkb[length+1] = p[1];
 	chkb[length+2] = p[2];

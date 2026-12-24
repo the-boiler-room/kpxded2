@@ -287,7 +287,11 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 {
 	int				index;
 	messagelist_t	*next;
-	char			*data; // MH: added
+	byte			*data; // MH: added
+#if KINGPIN
+	qboolean		pad_modelskin = false;
+	int				orig_msgsize = 0;
+#endif
 
 	if (cl->state <= cs_zombie)
 	{
@@ -326,9 +330,9 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 			MSG_GetRawMsg()->cursize = 1025;
 		}
 
-		if (!strcmp(data + 1, cl->layout) && (!reliable || !cl->layout_unreliable))
+		if (!strcmp((char *)data + 1, cl->layout) && (!reliable || !cl->layout_unreliable))
 			return;
-		strncpy(cl->layout, data + 1, sizeof(cl->layout) - 1);
+		strncpy(cl->layout, (char *)data + 1, sizeof(cl->layout) - 1);
 		if (reliable)
 			cl->layout_unreliable = 0;
 	}
@@ -358,8 +362,40 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 
 	SV_MSGListIntegrityCheck (cl);
 
+#if KINGPIN
+/*
+	MH: CS_MODELSKINS configstring updates have an extra byte that the client will only read after
+	spawning. Before then it will be mistaken for the start of a svc_muzzleflash3 message. So pad
+	the message with 3 more bytes to satisfy that, and make those 3 bytes valid on their own in
+	case the extra byte is read.
+	Append before MSG_EndWrite so allocation/localbuff sizing includes the 3 padding bytes.
+*/
+	if (cl->state != cs_spawned && data[0] == svc_configstring && MSG_GetLength() >= 4)
+	{
+		int16 cs;
+		memcpy(&cs, data + 1, sizeof(cs));
+		if (cs > CS_MODELSKINS && cs < CS_MODELSKINS + MAX_MODELS && data[MSG_GetLength() - 1] == 3)
+		{
+			sizebuf_t *raw = MSG_GetRawMsg();
+			if (raw->cursize + 3 <= raw->maxsize)
+			{
+				orig_msgsize = raw->cursize;
+				MSG_WriteByte(svc_stufftext);
+				MSG_WriteByte(0);
+				MSG_WriteByte(svc_nop);
+				pad_modelskin = true;
+			}
+		}
+	}
+#endif
+
 	//write message to this buffer
 	MSG_EndWrite (next);
+
+#if KINGPIN
+	if (pad_modelskin)
+		MSG_GetRawMsg()->cursize = orig_msgsize;
+#endif
 
 	SV_MSGListIntegrityCheck (cl);
 
@@ -412,26 +448,6 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 		pos[1] += sv.antilag_lastdelta[1] * 8;
 		pos[2] += sv.antilag_lastdelta[2] * 8;
 	}
-
-#if KINGPIN
-/*
-	MH: CS_MODELSKINS configstring updates have an extra byte that the client will only read after
-	spawning. Before then it will be mistaken for the start of a svc_muzzleflash3 message. So pad
-	the message with 3 more bytes to satisfy that, and make those 3 bytes valid on their own in
-	case the extra byte is read.
-*/
-	if (cl->state != cs_spawned && next->data[0] == svc_configstring)
-	{
-		short cs = *(short*)(next->data + 1);
-		if (cs > CS_MODELSKINS && cs < CS_MODELSKINS + MAX_MODELS && next->data[next->cursize - 1] == 3)
-		{
-			next->data[next->cursize] = svc_stufftext;
-			next->data[next->cursize + 1] = 0;
-			next->data[next->cursize + 2] = svc_nop;
-			next->cursize += 3;
-		}
-	}
-#endif
 }
 
 /*

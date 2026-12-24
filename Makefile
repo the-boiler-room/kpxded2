@@ -14,11 +14,11 @@ Q2OBJ:=$(addprefix $(Q2BUILDPATH)/, $(ALLSRC:.c=.o) $(Q2SRC:.c=.o))
 TARGETS:=kpded2 q2ded2
 
 # need -fno-associative-math to avoid prediction misses
-CFLAGS+=-DDEDICATED_ONLY -DNDEBUG -DLINUX -std=gnu99 -m32 -O2 -flto=auto -ffast-math -fno-associative-math -MMD
+CFLAGS+=-DDEDICATED_ONLY -DNDEBUG -DLINUX -D_FILE_OFFSET_BITS=64 -std=gnu99 -m32 -O2 -flto=auto -ffast-math -fno-associative-math -MMD
 kpded2: CFLAGS+=-MF $(KPBUILDPATH)/$*.d -DKINGPIN
 q2ded2: CFLAGS+=-MF $(Q2BUILDPATH)/$*.d
 
-LDFLAGS=-m32 -lm -lz -ldl -lpthread -Wl,--gc-sections -Wl,--no-undefined
+LDFLAGS=-m32 -Wl,--no-as-needed -lm -Wl,--as-needed -lz -ldl -lpthread -Wl,--gc-sections -Wl,--no-undefined
 
 .PHONY: clean
 

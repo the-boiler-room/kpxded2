@@ -199,10 +199,31 @@ typedef enum {false, true}	qboolean;
 #define NULL ((void *)0)
 #endif
 
+// strict-aliasing-safe float bit conversions (compiles to a single register move on MSVC/GCC)
+#ifdef _MSC_VER
+#define Q_INLINE static __inline
+#else
+#define Q_INLINE static inline
+#endif
+
+Q_INLINE int32 Q_FloatToInt32 (float f)
+{
+	int32 i;
+	memcpy (&i, &f, sizeof(i));
+	return i;
+}
+
+Q_INLINE uint32 Q_FloatToUInt32 (float f)
+{
+	uint32 u;
+	memcpy (&u, &f, sizeof(u));
+	return u;
+}
+
 // MH: these seem fine with GCC/Linux too
 #if 1//def _WIN32
-#define FLOAT2INTCAST(f)(*((int32 *)(&f)))
-#define FLOAT2UINTCAST(f)(*((uint32 *)(&f)))
+#define FLOAT2INTCAST(f) Q_FloatToInt32((f))
+#define FLOAT2UINTCAST(f) Q_FloatToUInt32((f))
 #define FLOAT_LT_ZERO(f) (FLOAT2UINTCAST(f) > 0x80000000U)
 #define FLOAT_LE_ZERO(f) (FLOAT2INTCAST(f) <= 0)
 #define FLOAT_GT_ZERO(f) (FLOAT2INTCAST(f) > 0)
@@ -333,7 +354,7 @@ extern vec3_t vec3_origin;
 
 #define	nanmask (255<<23)
 
-#define	IS_NAN(x) (((*(int *)&x)&nanmask)==nanmask)
+#define	IS_NAN(x) ((Q_FloatToInt32((x))&nanmask)==nanmask)
 
 // microsoft's fabs seems to be ungodly slow...
 //float Q_fabs (float f);
@@ -363,7 +384,7 @@ void _Q_DEBUGBREAKPOINT (void);
 #define FastVectorCopy(src,dst)		memcpy(dst, src, sizeof(vec3_t)); // MH: old vectorhack_t method doesn't work reliably with GCC 6-9
 //#define VectorClear(a)			(a[0]=a[1]=a[2]=0)
 //#define VectorClear(a)			(memset ((&a), 0, sizeof((a))))
-#define VectorClear(a)			*(int *)&(a)[0] = 0, *(int *)&(a)[1] = 0, *(int *)&(a)[2] = 0
+#define VectorClear(a)			((a)[0] = 0.0f, (a)[1] = 0.0f, (a)[2] = 0.0f)
 #define VectorNegate(a,b)		(b[0]=-a[0],b[1]=-a[1],b[2]=-a[2])
 #define VectorSet(v, x, y, z)	(v[0]=(x), v[1]=(y), v[2]=(z))
 #define VectorAverage(a,b,o)	((o)[0]=((a)[0]+(b)[0])*0.5f,(o)[1]=((a)[1]+(b)[1])*0.5f,(o)[2]=((a)[2]+(b)[2])*0.5f)
@@ -383,15 +404,15 @@ void _Q_DEBUGBREAKPOINT (void);
 	(int)(v1[2]*4) == (int)(v2[2]*4))
 
 #define Vec_RoughCompare(v1,v2) \
-	(*(int *)&(v1[0])== *(int *)&(v2[0]) && \
-	*(int *)&(v1[1]) == *(int *)&(v2[1]) && \
-	*(int *)&(v1[2]) == *(int *)&(v2[2]))
+	(Q_FloatToInt32((v1)[0]) == Q_FloatToInt32((v2)[0]) && \
+	Q_FloatToInt32((v1)[1]) == Q_FloatToInt32((v2)[1]) && \
+	Q_FloatToInt32((v1)[2]) == Q_FloatToInt32((v2)[2]))
 
 #define Float_ByteCompare(v1,v2) \
 	((int)((v1)*8)==((int)((v2)*8)))
 
 #define Float_RoughCompare(v1,v2) \
-	(*(int *)&(v1) == *(int *)&(v2))
+	(Q_FloatToInt32((v1)) == Q_FloatToInt32((v2)))
 
 #define Float_AngleCompare(v1,v2) \
 	(((int)((v1)*256/360) & 255) == ((int)((v2)*256/360) & 255))

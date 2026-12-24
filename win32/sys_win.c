@@ -824,6 +824,8 @@ void Sys_Init (void)
 {
 	OSVERSIONINFO	vinfo;
 
+	(void)_setmaxstdio (2048);
+
 	timeBeginPeriod( 1 );
 
 	//initializes base time
@@ -2065,7 +2067,7 @@ DWORD R1Q2ExceptionHandler (DWORD exceptionCode, LPEXCEPTION_POINTERS exceptionI
 	}
 
 	strcpy (szModuleName, "<unknown>");
-	fnEnumerateLoadedModules64 (hProcess, (PENUMLOADED_MODULES_CALLBACK64)EnumerateLoadedModulesProcInfo, (VOID *)InstructionPtr);
+	fnEnumerateLoadedModules64 (hProcess, (PENUMLOADED_MODULES_CALLBACK64)EnumerateLoadedModulesProcInfo, (VOID *)(uintptr_t)InstructionPtr);
 
 	strlwr (szModuleName);
 
@@ -2167,10 +2169,14 @@ DWORD R1Q2ExceptionHandler (DWORD exceptionCode, LPEXCEPTION_POINTERS exceptionI
 
 	fprintf (fhReport, "\r\nStack trace:\r\n");
 	fprintf (fhReport, "Stack    EIP      Arg0     Arg1     Arg2     Arg3     Address\r\n");
+#ifdef _M_AMD64
+	while (fnStackWalk64 (IMAGE_FILE_MACHINE_AMD64, hProcess, GetCurrentThread(), &frame, &context, NULL, (PFUNCTION_TABLE_ACCESS_ROUTINE64)fnSymFunctionTableAccess64, (PGET_MODULE_BASE_ROUTINE64)fnSymGetModuleBase64, NULL))
+#else
 	while (fnStackWalk64 (IMAGE_FILE_MACHINE_I386, hProcess, GetCurrentThread(), &frame, &context, NULL, (PFUNCTION_TABLE_ACCESS_ROUTINE64)fnSymFunctionTableAccess64, (PGET_MODULE_BASE_ROUTINE64)fnSymGetModuleBase64, NULL))
+#endif
 	{
 		strcpy (szModuleName, "<unknown>");
-		fnEnumerateLoadedModules64 (hProcess, (PENUMLOADED_MODULES_CALLBACK64)EnumerateLoadedModulesProcInfo, (VOID *)frame.AddrPC.Offset);
+		fnEnumerateLoadedModules64 (hProcess, (PENUMLOADED_MODULES_CALLBACK64)EnumerateLoadedModulesProcInfo, (VOID *)(uintptr_t)frame.AddrPC.Offset);
 		strlwr (szModuleName);
 
 		p = strrchr (szModuleName, '\\');
@@ -2418,19 +2424,25 @@ const __int64 nano100SecInSec = (__int64)10000000;
 void Sys_ProcessTimes_f (void)
 {
 	FILETIME		createTime, exitTime, kernelTime, userTime;
+	ULARGE_INTEGER	kt, ut;
 	double			seconds;
 
 	GetProcessTimes (GetCurrentProcess(), &createTime, &exitTime, &kernelTime, &userTime);
 
+	kt.LowPart = kernelTime.dwLowDateTime;
+	kt.HighPart = kernelTime.dwHighDateTime;
+	ut.LowPart = userTime.dwLowDateTime;
+	ut.HighPart = userTime.dwHighDateTime;
+
 	// MH: tweaked to use new time duration string function and show total
 
-	seconds = (double)*(__int64 *)&kernelTime / nano100SecInSec;
+	seconds = (double)kt.QuadPart / nano100SecInSec;
 	Com_Printf ("kernel  %s\n", LOG_GENERAL, TimeDurationString(seconds, true));
 
-	seconds = (double)*(__int64 *)&userTime / nano100SecInSec;
+	seconds = (double)ut.QuadPart / nano100SecInSec;
 	Com_Printf ("user    %s\n", LOG_GENERAL, TimeDurationString(seconds, true));
 
-	seconds = (double)(*(__int64 *)&kernelTime + *(__int64 *)&userTime) / nano100SecInSec;
+	seconds = (double)(kt.QuadPart + ut.QuadPart) / nano100SecInSec;
 	Com_Printf ("total   %s\n", LOG_GENERAL, TimeDurationString(seconds, true));
 }
 
@@ -2857,12 +2869,15 @@ intptr_t Sys_StartThread(LPTHREAD_START_ROUTINE func, void *param, int priority)
 {
 	DWORD tid;
 	HANDLE t = CreateThread(NULL, 0, func, param, 0, &tid);
-	SetThreadPriority(t, priority);
+	if (t && priority)
+		SetThreadPriority(t, priority);
 	return (intptr_t)t;
 }
 
 void Sys_WaitThread(intptr_t thread)
 {
+	if (!thread)
+		return;
 	WaitForSingleObject((HANDLE)thread, INFINITE);
 	CloseHandle((HANDLE)thread);
 }

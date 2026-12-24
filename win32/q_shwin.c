@@ -231,26 +231,55 @@ Sys_Milliseconds
 unsigned int	curtime;
 //int oldcurtime;
 #ifndef REF_GL
-unsigned int Sys_Milliseconds (void)
+int64 Sys_Microseconds (void)
 {
-	static unsigned int		base;
-	static qboolean	initialized = false;
+	static LARGE_INTEGER	qpc_freq;
+	static LARGE_INTEGER	qpc_base;
+	static int				qpc_ready = 0;	/* 0 = uninit, 1 = QPC, -1 = fallback */
+	static DWORD			fallback_last;
+	static int64			fallback_ms;
 
-	if (!initialized)
-	{	// let base retain 16 bits of effectively random data
-		base = timeGetTime() & 0xffff0000;
-		initialized = true;
-//		oldcurtime = 0;
+	if (!qpc_ready)
+	{
+		if (QueryPerformanceFrequency (&qpc_freq) && qpc_freq.QuadPart > 0 &&
+			QueryPerformanceCounter (&qpc_base))
+		{
+			qpc_ready = 1;
+		}
+		else
+		{
+			fallback_last = timeGetTime ();
+			fallback_ms = 0;
+			qpc_ready = -1;
+		}
 	}
 
-	//FIXME: this wraps at 24 days and can make shit go weird
-	curtime = timeGetTime() - base;
+	if (qpc_ready == 1)
+	{
+		LARGE_INTEGER now;
+		int64 diff, sec, rem;
 
-	/*if (curtime < oldcurtime)
-		Com_Printf ("Sys_Milliseconds: Uh oh! Timer wrapped!\n");
+		QueryPerformanceCounter (&now);
+		diff = now.QuadPart - qpc_base.QuadPart;
+		if (diff < 0)
+			diff = 0;
+		sec = diff / qpc_freq.QuadPart;
+		rem = diff % qpc_freq.QuadPart;
+		return 1000000LL + sec * 1000000LL + (rem * 1000000LL) / qpc_freq.QuadPart;
+	}
+	else
+	{
+		DWORD now = timeGetTime ();
+		DWORD delta = now - fallback_last;
+		fallback_last = now;
+		fallback_ms += (int64)delta;
+		return 1000000LL + fallback_ms * 1000LL;
+	}
+}
 
-	oldcurtime = curtime;*/
-
+unsigned int Sys_Milliseconds (void)
+{
+	curtime = (unsigned int)(Sys_Microseconds () / 1000LL);
 	return curtime;
 }
 #endif

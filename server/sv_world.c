@@ -32,7 +32,7 @@ FIXME: this use of "area" is different from the bsp file use
 // (type *)STRUCT_FROM_LINK(link_t *link, type, member)
 // ent = STRUCT_FROM_LINK(link,entity_t,order)
 // FIXME: remove this mess!
-#define	STRUCT_FROM_LINK(l,t,m) ((t *)((byte *)l - (ptrdiff_t)&(((t *)0)->m)))
+#define	STRUCT_FROM_LINK(l,t,m) ((t *)((byte *)(l) - offsetof(t, m)))
 
 #define	EDICT_FROM_AREA(l) STRUCT_FROM_LINK(l,edict_t,area)
 
@@ -817,10 +817,10 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 
 		clip.trace.fraction = 1.0;
 		clip.trace.ent = ge->edicts;
-		FastVectorCopy (*end, clip.trace.endpos);
+		FastVectorCopy (end, clip.trace.endpos);
 		//this is really nasty, attempts to overwrite source in Game DLL. may result in flying players and ents if it uses an origin
 		//directly!! we may even crash here if we are given a write protected start.
-		FastVectorCopy (*end, *start);
+		FastVectorCopy (end, start);
 		sv_tracecount = 0;
 		return clip.trace;
 	}
