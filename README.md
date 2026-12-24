@@ -1,10 +1,12 @@
 # kpxded2
 
-`kpxded2` is a dedicated server for **Kingpin: Life of Crime** and **Kingpin Extended (KPX)**, built on Monkey Harris's `kpded2` (and Richard Stanway's `R1Q2`). It is designed for modern multi-server VPS hosting, stock 1.21 and KPX mixed-client play, low-jitter 40 Hz matches, and unattended crash recovery.
+`kpxded2` is a dedicated server for **Kingpin: Life of Crime** and **Kingpin Extended (KPX)**, built on Monkey Harris's `kpded2` (and Richard Stanway's `R1Q2`). It is designed for multi-server VPS hosting, stock 1.21 and KPX mixed-client play, low-jitter 40 Hz matches, and unattended crash recovery.
+
+Prebuilt Windows (x86) and Linux (32-bit x86) packages for both `kpxded2` and `kpded2-optimized` are published on the [Releases page](https://github.com/the-boiler-room/kpxded2/releases).
 
 ## Release tiers and branches
 
-This repository maintains two complementary branches:
+This repository maintains two active branches (while keeping `master` untouched as the upstream `kpded2` sync base):
 
 | Branch | Target binaries | Intended audience |
 |---|---|---|
@@ -30,7 +32,7 @@ This repository maintains two complementary branches:
 - Integrated `libkpnp` (`kp-community/kp-network-protocol`, RFC 0003 v1) transport codec (`sv_kpnp 1`, `sv_kpnp_status`) coexisting on the same UDP socket with P32/P33 clients, strictly lazy-allocated (`0` bytes when idle or unused).
 
 ### Single-binary self-supervising watchdog and fleet manager
-- Single-server supervision is **on by default** whenever you launch `kpxded2` (pass `--nowatchdog` to run directly without supervision; `--watchdog` remains accepted as a compatible alias), or run a 12+ server VPS fleet from one supervisor process (`--fleet fleet.ini`) with zero external wrapper scripts.
+- Single-server supervision is **on by default** whenever you launch `kpxded2` (pass `--nowatchdog` to run directly without supervision; `--watchdog` remains accepted as a compatible alias), or run 12 or more servers on one VPS from a single supervisor process (`--fleet fleet.ini`) with zero external wrapper scripts.
 - Unique per-instance watchdog IDs and control pipes/sockets are auto-derived from `game` + `port` (or PID fallback), so launching multiple default-watched servers on different ports never collides. On Windows, interactive desktop launches keep the normal server console window (or `-oldconsole`) visible while the lightweight supervisor stays hidden; pass `-headless` (or use `--fleet`) for silent background operation.
 - **Tier A** clean in-process recovery for `ERR_DROP` faults (including corrupt or missing voted maps), and **Tier C** out-of-process crash dumps (Win32 `MiniDumpWriteDump` / Linux async-signal-safe `sigaltstack` backtrace, capped at 20 dumps per server) followed by `< 1 s` pristine respawn.
 - 5-minute `WD_STATE_IDLE` heartbeat window prevents false hang kills without waking idle servers; 2 consecutive crashes on the same map fall back to `fallback_map`; `hot_reload_policy = when_empty` defers restarts while human players are connected.
@@ -80,7 +82,14 @@ make -j$(nproc) all
 ```
 
 ### Windows (32-bit x86)
-Open `kpded2.sln` (or build `kpded2.vcxproj` in `Release|Win32`) with Visual Studio 2022 (`vcvars32.bat`). `kpxded2` links `/MD` against standard UCRT and `zlib\zlib.lib` with zero extra runtime DLL dependencies.
+From an x86 Visual Studio Developer Command Prompt (`vcvars32.bat`), build `kpxded2.exe` and the bundled ragdoll server plugin (`plugins/ragdoll/sv_plugin.dll`) with `nmake`:
+
+```bat
+nmake /nologo -f kpx.mak all
+nmake /nologo -f kpx.mak tests
+```
+
+`kpxded2` links `/MD` against standard UCRT and `zlib\zlib.lib` with zero extra runtime DLL dependencies.
 
 ## Testing
 
