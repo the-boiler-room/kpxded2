@@ -508,6 +508,31 @@ static void test_default_watchdog_dispatch_and_ids (void)
 		CHECK (strcmp (cfg1.id, "custom_id") == 0 && strcmp (pipe1, "custom_pipe") == 0,
 			"explicit --wd-id and --pipe override auto defaults");
 	}
+	/* Carbon #115 regressions: quoted multi-word values, empty "" args, and -- separator stripping */
+	{
+		char *a_q[] = {
+			"kpxded2", "--wd-id", "kpxtest", "--",
+			"-headless", "+set", "hostname", "KPXDED2 test server",
+			"+set", "sv_rcon_whitelist", "", "+set", "port", "31520", "+map", "kpdm1"
+		};
+		char *a_after_dd[] = { "kpxded2", "--", "--version", "+set", "port", "31521" };
+
+		CHECK (WD_ClassifyStartupArgs (16, a_q, false, NULL, NULL, NULL, NULL) == WD_STARTUP_WATCHDOG,
+			"-- separator stays in WD_STARTUP_WATCHDOG");
+		CHECK (WD_ClassifyStartupArgs (6, a_after_dd, false, NULL, NULL, NULL, NULL) == WD_STARTUP_WATCHDOG,
+			"-- stops --version from triggering supervisor bypass");
+
+		WD_BuildSingleServerCfg (16, a_q, 7001u, &cfg1, pipe1, sizeof(pipe1));
+		CHECK (strcmp (cfg1.id, "kpxtest") == 0, "--wd-id before -- parsed");
+		CHECK (cfg1.headless, "-headless after -- detected");
+		CHECK (cfg1.port == 31520, "port after -- parsed");
+		CHECK (strstr (cfg1.args, " -- ") == NULL && strncmp (cfg1.args, "-- ", 3) != 0,
+			"-- separator stripped from forwarded worker args");
+		CHECK (strstr (cfg1.args, "\"KPXDED2 test server\"") != NULL,
+			"multi-word hostname quoted in forwarded worker args");
+		CHECK (strstr (cfg1.args, "+set sv_rcon_whitelist \"\" +set port 31520") != NULL,
+			"empty \"\" argument preserved as quoted token in forwarded worker args");
+	}
 }
 
 int main (void)

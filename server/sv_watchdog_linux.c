@@ -385,6 +385,12 @@ void WD_Plat_SupShutdown (void)
 		unlink (wd_ctl_sock_path);
 		wd_ctl_sock_path[0] = '\0';
 	}
+	if (isatty (STDIN_FILENO))
+	{
+		int fl = fcntl (STDIN_FILENO, F_GETFL, 0);
+		if (fl >= 0 && (fl & O_NONBLOCK))
+			fcntl (STDIN_FILENO, F_SETFL, fl & ~O_NONBLOCK);
+	}
 }
 
 qboolean WD_Plat_SupPollReload (void)

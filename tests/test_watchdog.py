@@ -673,18 +673,23 @@ def run_all_tests(binary, run_dir, base_port):
 
     # ------------------------------------------------------------------
     # TEST 8: Default-on watchdog with NO --watchdog / --wd-id / --pipe flags
-    #         automatically supervises, captures SEGV dump, respawns <1s,
-    #         and exits 0 cleanly on rcon quit!
+    #         automatically supervises, preserves multi-word quoted hostname &
+    #         empty "" +set args across -- separator, captures SEGV dump,
+    #         respawns <1s, and exits 0 cleanly on rcon quit!
     # ------------------------------------------------------------------
     crash_dir_8 = os.path.join(run_dir, "crashes_t8")
     port_8 = base_port + 14
     auto_id_8 = f"main_{port_8}"
     proc = popen_silent([
-        binary, "-headless",
+        binary,
         "--wd-crash-dir", crash_dir_8,
+        "--",
+        "-headless",
         "+set", "ip", "127.0.0.1",
         "+set", "public", "0",
         "+set", "port", str(port_8),
+        "+set", "hostname", "KPXDED2 test server",
+        "+set", "sv_rcon_whitelist", "",
         "+set", "rcon_password", RCON_PW,
         "+set", "wd_allow_test_fault", "1",
         "+map", "kpdm1",
@@ -694,6 +699,9 @@ def run_all_tests(binary, run_dir, base_port):
         pid1 = wait_spawn_index(logs, auto_id_8, 1)
         assert pid1 != proc.pid, f"expected separate worker PID under default watchdog (sup={proc.pid}, worker={pid1})"
         assert wait_ping(port_8), f"t8 default-on watchdog failed initial ping\n{logs.dump_tail()}"
+        st8 = query_status(port_8)
+        assert st8 and b"hostname\\KPXDED2 test server" in st8 and b"mapname\\kpdm1" in st8, \
+            f"t8 quoted hostname or empty +set arg corrupted: {st8!r}"
 
         t0 = time.monotonic()
         send_rcon(port_8, "wd_test_fault segv", timeout=0.3)

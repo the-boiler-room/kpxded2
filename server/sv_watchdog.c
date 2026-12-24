@@ -755,6 +755,7 @@ wd_startup_mode_t WD_ClassifyStartupArgs (int argc, char **argv, qboolean is_deb
 	int			i;
 	qboolean	direct_bypass = false;
 	qboolean	force_watchdog = false;
+	qboolean	past_dashdash = false;
 	const char	*fleet_path = NULL;
 	const char	*ctl_cmd = NULL;
 	const char	*ctl_pipe = "kpxded2_fleet";
@@ -765,34 +766,48 @@ wd_startup_mode_t WD_ClassifyStartupArgs (int argc, char **argv, qboolean is_deb
 		if (!a)
 			continue;
 
-		if (!strcmp (a, "--ctl") && i + 1 < argc)
+		if (!past_dashdash && !strcmp (a, "--"))
 		{
-			ctl_cmd = argv[++i];
+			past_dashdash = true;
+			continue;
 		}
-		else if (!strcmp (a, "--pipe") && i + 1 < argc)
+
+		if (!past_dashdash)
 		{
-			ctl_pipe = argv[++i];
+			if (!strcmp (a, "--ctl") && i + 1 < argc)
+			{
+				ctl_cmd = argv[++i];
+			}
+			else if (!strcmp (a, "--pipe") && i + 1 < argc)
+			{
+				ctl_pipe = argv[++i];
+			}
+			else if (!strcmp (a, "--fleet") && i + 1 < argc)
+			{
+				fleet_path = argv[++i];
+			}
+			else if (!strcmp (a, "--force-watchdog"))
+			{
+				force_watchdog = true;
+			}
+			else if (!strcmp (a, "--watchdog"))
+			{
+				/* Compatible explicit alias for default-on single-server watchdog */
+			}
+			else if (!strcmp (a, "--nowatchdog") || !strcmp (a, "--no-watchdog") ||
+				!strcmp (a, "--worker-ipc") || !strcmp (a, "--wd-worker") ||
+				!Q_stricmp (a, "-HCHILD") || !Q_stricmp (a, "-HPARENT") || !Q_stricmp (a, "-HFILE") ||
+				!Q_stricmp (a, "-service") || !Q_stricmp (a, "--service") ||
+				!Q_stricmp (a, "-install") || !Q_stricmp (a, "--install") ||
+				!Q_stricmp (a, "-uninstall") || !Q_stricmp (a, "--uninstall") ||
+				!Q_stricmp (a, "--help") || !Q_stricmp (a, "-h") || !strcmp (a, "-?") ||
+				!Q_stricmp (a, "--version"))
+			{
+				direct_bypass = true;
+			}
 		}
-		else if (!strcmp (a, "--fleet") && i + 1 < argc)
-		{
-			fleet_path = argv[++i];
-		}
-		else if (!strcmp (a, "--force-watchdog"))
-		{
-			force_watchdog = true;
-		}
-		else if (!strcmp (a, "--watchdog"))
-		{
-			/* Compatible explicit alias for default-on single-server watchdog */
-		}
-		else if (!strcmp (a, "--nowatchdog") || !strcmp (a, "--no-watchdog") ||
-			!strcmp (a, "--worker-ipc") || !strcmp (a, "--wd-worker") ||
-			!Q_stricmp (a, "-HCHILD") || !Q_stricmp (a, "-HPARENT") || !Q_stricmp (a, "-HFILE") ||
-			!Q_stricmp (a, "-service") || !Q_stricmp (a, "--service") ||
-			!Q_stricmp (a, "-install") || !Q_stricmp (a, "--install") ||
-			!Q_stricmp (a, "-uninstall") || !Q_stricmp (a, "--uninstall") ||
-			!Q_stricmp (a, "--help") || !Q_stricmp (a, "-h") || !strcmp (a, "-?") ||
-			!Q_stricmp (a, "--version"))
+		else if (!Q_stricmp (a, "-HCHILD") || !Q_stricmp (a, "-HPARENT") || !Q_stricmp (a, "-HFILE") ||
+			!Q_stricmp (a, "-service") || !Q_stricmp (a, "-install") || !Q_stricmp (a, "-uninstall"))
 		{
 			direct_bypass = true;
 		}
@@ -830,6 +845,7 @@ void WD_BuildSingleServerCfg (int argc, char **argv, uint32 self_pid,
 	qboolean	explicit_id = false;
 	qboolean	explicit_pipe = false;
 	qboolean	has_headless = false;
+	qboolean	past_dashdash = false;
 	char		parsed_game[32];
 
 	if (!out_cfg)
@@ -848,39 +864,71 @@ void WD_BuildSingleServerCfg (int argc, char **argv, uint32 self_pid,
 		if (!a)
 			continue;
 
-		if (!strcmp (a, "--watchdog") || !strcmp (a, "--force-watchdog"))
+		if (!past_dashdash && !strcmp (a, "--"))
+		{
+			past_dashdash = true;
 			continue;
-		if (!strcmp (a, "--wd-id") && i + 1 < argc)
-		{
-			WD_StrCopy (out_cfg->id, sizeof(out_cfg->id), argv[++i]);
-			explicit_id = true;
 		}
-		else if (!strcmp (a, "--wd-hang-timeout") && i + 1 < argc)
-			out_cfg->hang_timeout_s = atoi (argv[++i]);
-		else if (!strcmp (a, "--wd-load-timeout") && i + 1 < argc)
-			out_cfg->load_timeout_s = atoi (argv[++i]);
-		else if (!strcmp (a, "--wd-fallback-map") && i + 1 < argc)
-			WD_StrCopy (out_cfg->fallback_map, sizeof(out_cfg->fallback_map), argv[++i]);
-		else if (!strcmp (a, "--wd-crash-dir") && i + 1 < argc)
-			WD_StrCopy (out_cfg->crash_dir, sizeof(out_cfg->crash_dir), argv[++i]);
-		else if (!strcmp (a, "--wd-max-dumps") && i + 1 < argc)
-			out_cfg->max_crash_dumps = atoi (argv[++i]);
-		else if (!strcmp (a, "--wd-udp-probe") && i + 1 < argc)
-			out_cfg->udp_probe_s = atoi (argv[++i]);
-		else if (!strcmp (a, "--wd-max-rss-mb") && i + 1 < argc)
-			out_cfg->max_rss_mb = atoi (argv[++i]);
-		else if (!strcmp (a, "--pipe") && i + 1 < argc)
+
+		if (!past_dashdash)
 		{
-			if (out_ctl_pipe && pipe_len > 0)
-				WD_StrCopy (out_ctl_pipe, pipe_len, argv[++i]);
-			else
-				++i;
-			explicit_pipe = true;
+			if (!strcmp (a, "--watchdog") || !strcmp (a, "--force-watchdog"))
+				continue;
+			if (!strcmp (a, "--wd-id") && i + 1 < argc)
+			{
+				WD_StrCopy (out_cfg->id, sizeof(out_cfg->id), argv[++i]);
+				explicit_id = true;
+				continue;
+			}
+			else if (!strcmp (a, "--wd-hang-timeout") && i + 1 < argc)
+			{
+				out_cfg->hang_timeout_s = atoi (argv[++i]);
+				continue;
+			}
+			else if (!strcmp (a, "--wd-load-timeout") && i + 1 < argc)
+			{
+				out_cfg->load_timeout_s = atoi (argv[++i]);
+				continue;
+			}
+			else if (!strcmp (a, "--wd-fallback-map") && i + 1 < argc)
+			{
+				WD_StrCopy (out_cfg->fallback_map, sizeof(out_cfg->fallback_map), argv[++i]);
+				continue;
+			}
+			else if (!strcmp (a, "--wd-crash-dir") && i + 1 < argc)
+			{
+				WD_StrCopy (out_cfg->crash_dir, sizeof(out_cfg->crash_dir), argv[++i]);
+				continue;
+			}
+			else if (!strcmp (a, "--wd-max-dumps") && i + 1 < argc)
+			{
+				out_cfg->max_crash_dumps = atoi (argv[++i]);
+				continue;
+			}
+			else if (!strcmp (a, "--wd-udp-probe") && i + 1 < argc)
+			{
+				out_cfg->udp_probe_s = atoi (argv[++i]);
+				continue;
+			}
+			else if (!strcmp (a, "--wd-max-rss-mb") && i + 1 < argc)
+			{
+				out_cfg->max_rss_mb = atoi (argv[++i]);
+				continue;
+			}
+			else if (!strcmp (a, "--pipe") && i + 1 < argc)
+			{
+				if (out_ctl_pipe && pipe_len > 0)
+					WD_StrCopy (out_ctl_pipe, pipe_len, argv[++i]);
+				else
+					++i;
+				explicit_pipe = true;
+				continue;
+			}
 		}
-		else
+
 		{
 			size_t curlen = strlen (out_cfg->args);
-			qboolean need_quote = (strchr (a, ' ') != NULL || strchr (a, '\t') != NULL);
+			qboolean need_quote = (a[0] == '\0' || strchr (a, ' ') != NULL || strchr (a, '\t') != NULL);
 
 			if (!strcmp (a, "-headless"))
 				has_headless = true;

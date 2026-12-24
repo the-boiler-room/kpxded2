@@ -1648,7 +1648,20 @@ void ParseCommandLine (LPSTR lpCmdLine)
 			argc++;
 
 			while (*lpCmdLine && ((*lpCmdLine > 32) && (*lpCmdLine <= 126)))
-				lpCmdLine++;
+			{
+				if (*lpCmdLine == '"')
+				{
+					lpCmdLine++;
+					while (*lpCmdLine && *lpCmdLine != '"')
+						lpCmdLine++;
+					if (*lpCmdLine == '"')
+						lpCmdLine++;
+				}
+				else
+				{
+					lpCmdLine++;
+				}
+			}
 
 			if (*lpCmdLine)
 			{
