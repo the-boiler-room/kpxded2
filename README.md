@@ -1,48 +1,57 @@
 # kpxded2
 
-`kpxded2` is a dedicated server for **Kingpin: Life of Crime** and **Kingpin Extended (KPX)**, built on Monkey Harris's `kpded2` (and Richard Stanway's `R1Q2`). It is designed for multi-server VPS hosting, stock 1.21 and KPX mixed-client play, low-jitter 40 Hz matches, and unattended crash recovery.
+`kpxded2` is an upgraded dedicated server for **Kingpin: Life of Crime** and **Kingpin Extended (KPX)**, built on Monkey Harris's `kpded2` and Richard Stanway's `R1Q2`. It is a drop-in replacement designed for smoother matches, lower server bills on multi-server hosts, built-in crash recovery, and full support for both stock Kingpin 1.21 and KPX players on the same server.
 
-Prebuilt Windows (x86) and Linux (32-bit x86) packages for both `kpxded2` and `kpded2-optimized` are published on the [Releases page](https://github.com/the-boiler-room/kpxded2/releases).
+Prebuilt Windows (x86) and Linux (32-bit x86) releases are available on the [Releases page](https://github.com/the-boiler-room/kpxded2/releases).
+
+![kpxded2 dedicated server console running KPX Game DLL v4 and the ragdoll server plugin](docs/images/kpxded2-console.png)
+
+## What kpxded2 does
+
+- **Smoother, more responsive gameplay:** Runs at 40 Hz by default with precise microsecond frame pacing, improved lag compensation (including moving platforms, doors, and animated player hitboxes), and cleaner client/server movement prediction.
+- **Stock 1.21 and KPX players play together:** Standard Kingpin 1.21 and MonkeyMod clients connect normally on standard maps alongside KPX clients. When a server loads an extended KPX map, KPX clients get full extended world limits while stock clients get a clear explanation instead of crashing.
+- **Built-in crash recovery and multi-server fleet management:** Every `kpxded2` server supervises itself automatically (pass `--nowatchdog` to opt out). If a map fails to load or the server crashes, it saves a crash dump, falls back to a safe map if the same map crashes twice in a row, and restarts in under a second. You can also manage 12 or more servers from a single supervisor process with zero-downtime reloads that wait until active players leave.
+- **Near-zero CPU when empty:** Empty servers automatically drop into deep idle while continuing to answer server browser and status queries immediately, letting a modest VPS host a full lineup of servers without burning CPU while nobody is playing.
+- **Faster downloads without stalling gameplay:** Serves compressed downloads in the background without freezing the server, and supports optional HTTPS FastDL (`sv_downloadurl`) for KPX clients with automatic UDP fallback for stock clients.
+- **Hardened for public hosting:** Protects servers against common crash attempts, connection floods, and unauthorized admin access while keeping generous per-IP limits so LAN parties and players sharing a home router are never blocked.
+- **Built-in KPX extras and plugin support:** Includes server-side map and option voting (`sv_allow_vote`), automatic server demo recording, optional next-generation `libkpnp` transport support (`sv_kpnp 1`, zero memory used when idle), and a server plugin loader with the bundled `ragdoll_srv` plugin.
 
 ## Release tiers and branches
 
-This repository maintains two active branches (while keeping `master` untouched as the upstream `kpded2` sync base):
+This repository maintains two active branches while keeping `master` untouched as the original upstream `kpded2` base:
 
 | Branch | Target binaries | Intended audience |
 |---|---|---|
-| **`main` (`kpxded2`)** | `kpxded2` / `kpxded2.exe` + `plugins/ragdoll/sv_plugin.{so,dll}` | Flagship Kingpin / KPX server: 40 Hz default ticks, native KPX Layer A/B (`P32`/`P33`), `libkpnp` (`sv_kpnp`), 12-server near-free idle, single-binary `--watchdog` / `--fleet` supervisor, HTTP FastDL, enhanced antilag, and plugin shim. Stock 1.21 clients stay welcome on standard maps. |
-| **`kpded2-optimized`** | `kpded2` / `kpded2.exe`, `q2ded2` / `q2ded2.exe` | Drop-in, wire-compatible upgrade for vanilla `kpded2` and `q2ded2` hosts: all upstream security fixes, stateless anti-DoS, download cache hardening, rational microsecond frame pacing, and hot-path CPU/RAM savings with zero KPX-specific changes. |
+| **`main` (`kpxded2`)** | `kpxded2` / `kpxded2.exe` + `plugins/ragdoll/sv_plugin.{so,dll}` | Full Kingpin and KPX dedicated server with 40 Hz default ticks, native KPX extended maps and protocol support, `libkpnp` coexistence, near-free multi-server idle, built-in watchdog and fleet supervisor, HTTPS FastDL, enhanced antilag, and server plugins. Stock 1.21 clients remain welcome on standard maps. |
+| **`kpded2-optimized`** | `kpded2` / `kpded2.exe`, `q2ded2` / `q2ded2.exe` | Drop-in, wire-compatible upgrade for vanilla `kpded2` and `q2ded2` hosts with all security hardening, background download compression, precise frame pacing, and CPU/RAM optimizations, with no KPX-specific additions. |
 
-## Core capabilities
+## Quick start
 
-### Security and anti-DoS hardening
-- Fixes upstream remote zero-days: `sinfo` integer divide-by-zero, `lrcon_password` full-RCON privilege escalation (with word-boundary enforcement and constant-time comparison), cross-IP name-match ghost hijacking, short-skin out-of-bounds writes, and download path traversal / Windows device names / NTFS streams.
-- Replaces evictable challenge tables with stateless SipHash-2-4 challenge cookies (OS CSPRNG, 60–120 s rotation window, 0 bytes allocated on `getchallenge`).
-- Defends against slot-exhaustion (`fillserver`) floods via state-specific wall-clock handshake deadlines (paused during downloads, exempt for loopback/bots), deferred per-client heap allocations, stufftext nonce proofs, and NAT-safe per-IP limits (`sv_iplimit 16`, `sv_max_pending_per_ip 8` / `16` post-boot) so LAN parties and shared-NAT households are never blocked.
-- Replaces blocking download compression with cancellable on-demand worker threads (max 2 active, 0 idle) and a configurable LRU memory cap (`sv_download_cache_maxmb 24`).
+Run a single self-supervised server (add `--nowatchdog` to disable supervision, or `-headless` on Windows to run silently in the background):
 
-### Engine efficiency and 12-server VPS idle
-- Rational microsecond `SV_Frame` pacing with sub-millisecond `WaitableTimer` / `ppoll` sleeps (`sv_spin_us 0` by default) and non-blocking PID phase staggering.
-- O(1) hashed lookups, fast anti-wallhack PVS caching, and compact 32 KB per-client message rings (down from 172 KB).
-- On `kpxded2`, `sv_autoidle` defaults to `1` and `sv_fps` defaults to `40`: empty servers enter deep idle while answering OOB `status` and GameSpy queries without waking the game simulation, keeping a 12-server VPS fleet at near-0% CPU when idle.
+```bash
+# Linux
+./kpxded2 +set port 31510 +exec kpxded2.cfg +map kpdm1
 
-### Native KPX, netcode, and `libkpnp`
-- Full KPX Layer A (QBSP / BSPX, loose BSP overrides, stacked mod/pack directories) and Layer B (`PROTOCOL_KPX` P33, per-map P32/P33 negotiation, fragmented netchan hardening, `GetGameAPIEx` / `PmoveEx` Win32 & Linux parity, voting, download policy, and graceful vanilla fallbacks).
-- Moving `SOLID_BSP` bmodel antilag, fair `sv_antilag_maxms` (default `250`), opt-in `sv_antilag_cover_grace_ms` (default `0`), `GMF_KPX_ANTILAG_SCOPE` (`0x1000`) weapon-fire rewind scope for MDX hitboxes, `pm_rules_mask` prediction parity, and optional HTTP/HTTPS FastDL (`sv_downloadurl`) with strict anti-SSRF validation and automatic UDP fallback.
-- Integrated `libkpnp` (`kp-community/kp-network-protocol`, RFC 0003 v1) transport codec (`sv_kpnp 1`, `sv_kpnp_status`) coexisting on the same UDP socket with P32/P33 clients, strictly lazy-allocated (`0` bytes when idle or unused).
+# Windows
+kpxded2.exe +set port 31510 +exec kpxded2.cfg +map kpdm1
+```
 
-### Single-binary self-supervising watchdog and fleet manager
-- Single-server supervision is **on by default** whenever you launch `kpxded2` (pass `--nowatchdog` to run directly without supervision; `--watchdog` remains accepted as a compatible alias), or run 12 or more servers on one VPS from a single supervisor process (`--fleet fleet.ini`) with zero external wrapper scripts.
-- Unique per-instance watchdog IDs and control pipes/sockets are auto-derived from `game` + `port` (or PID fallback), so launching multiple default-watched servers on different ports never collides. On Windows, interactive desktop launches keep the normal server console window (or `-oldconsole`) visible while the lightweight supervisor stays hidden; pass `-headless` (or use `--fleet`) for silent background operation.
-- **Tier A** clean in-process recovery for `ERR_DROP` faults (including corrupt or missing voted maps), and **Tier C** out-of-process crash dumps (Win32 `MiniDumpWriteDump` / Linux async-signal-safe `sigaltstack` backtrace, capped at 20 dumps per server) followed by `< 1 s` pristine respawn.
-- 5-minute `WD_STATE_IDLE` heartbeat window prevents false hang kills without waking idle servers; 2 consecutive crashes on the same map fall back to `fallback_map`; `hot_reload_policy = when_empty` defers restarts while human players are connected.
-- Zero orphan processes via Win32 Job Objects (`KILL_ON_JOB_CLOSE`) and Linux `PR_SET_PDEATHSIG` + zero-dependency `systemd` `Type=notify` (`NOTIFY_SOCKET`).
+Run a multi-server VPS fleet from one supervisor process (see [`packaging/fleet.ini.example`](packaging/fleet.ini.example) and [`packaging/kpxded2-fleet.service`](packaging/kpxded2-fleet.service)):
+
+```bash
+./kpxded2 --fleet /srv/kingpin/fleet.ini
+./kpxded2 --ctl reload --pipe kpxded2_fleet   # hot-reload (waits until empty by default)
+./kpxded2 --ctl stop   --pipe kpxded2_fleet   # graceful stop with no orphan processes
+```
+
+Annotated configuration templates are included in [`packaging/kpxded2.cfg.example`](packaging/kpxded2.cfg.example) and [`packaging/fleet.ini.example`](packaging/fleet.ini.example).
 
 ## Benchmark highlights
 
-Headless 3-way benchmarks comparing upstream `kpded2` (`2.2.0.12`), `kpded2-optimized`, and `kpxded2` (full raw tables and multi-sheet workbook in [`docs/benchmarks/`](docs/benchmarks/)):
+Headless 3-way benchmarks comparing stock `kpded2` (`2.2.0.12`), `kpded2-optimized`, and `kpxded2` (full raw tables and multi-sheet workbook in [`docs/benchmarks/`](docs/benchmarks/)):
 
-| Workload | Platform / Tick rate | Stock `kpded2` | `kpded2-optimized` | `kpxded2` | Change vs stock |
+| Workload | Platform and tick rate | Stock `kpded2` | `kpded2-optimized` | `kpxded2` | Change vs stock |
 |---|---|---:|---:|---:|---|
 | Idle (`0` players) | Win32 `40 Hz` wakeups | `45.2 /s` | `67.5 /s` | **`3.0 /s`** (`0.0%` CPU) | **93.4% fewer wakeups** |
 | Idle (`0` players) | Linux `10 Hz` wakeups | `13.8 /s` (`0.2%` CPU) | `13.2 /s` | **`3.1 /s`** (`0.0%` CPU) | **77.5% fewer wakeups**, 0% CPU |
@@ -52,29 +61,16 @@ Headless 3-way benchmarks comparing upstream `kpded2` (`2.2.0.12`), `kpded2-opti
 | 32-player heavy combat | Linux `10 Hz` PSS / RTT p95 | `105.45 MB` / `51.25 ms` | `87.18 MB` / `45.50 ms` | **`90.53 MB` / `44.75 ms`** | **14.1% lower RAM**, **12.7% lower RTT p95** |
 | 12-server VPS fleet (2 vCPUs) | Linux `40 Hz` (`monkey-mod`) | — | — | **`14.39%` CPU / `198.1 MB` PSS** | `25.85 ms` snap p95, `0.44 ms` OOB p95 |
 
-## Quick start
+## Technical notes
 
-Single server (self-supervised by default; pass `--nowatchdog` to disable):
-
-```bash
-# Linux
-./kpxded2 +set port 31510 +exec kpxded2.cfg +map kpdm1
-
-# Windows (interactive console; add -headless for silent background)
-kpxded2.exe +set port 31510 +exec kpxded2.cfg +map kpdm1
-```
-
-Multi-server VPS fleet (see `fleet.ini.example` and `kpxded2-fleet.service`):
-
-```bash
-./kpxded2 --fleet /srv/kingpin/fleet.ini
-./kpxded2 --ctl reload --pipe kpxded2_fleet   # hot-reload (when_empty safe)
-./kpxded2 --ctl stop   --pipe kpxded2_fleet   # graceful stop, 0 orphans
-```
+- **Watchdog and fleet control:** Per-instance IDs and control pipes/sockets are derived automatically from `game` and `port`, so multiple supervised servers on one host never collide. Recovers in-process from recoverable `ERR_DROP` errors, writes bounded crash dumps (capped at 20 per server) via Win32 `MiniDumpWriteDump` or Linux `sigaltstack` backtraces before respawning, uses a 5-minute idle heartbeat window so empty servers are never falsely killed, and prevents orphan processes via Win32 Job Objects (`KILL_ON_JOB_CLOSE`) and Linux `PR_SET_PDEATHSIG` + `systemd` `Type=notify`.
+- **KPX protocol and netcode:** Supports KPX Layer A (QBSP/BSPX, loose BSP overrides, stacked mod/pack directories) and Layer B (`PROTOCOL_KPX` P33 with per-map P32/P33 negotiation, `GetGameAPIEx` / `PmoveEx` Win32 and Linux parity, `GMF_KPX_ANTILAG_SCOPE` fire-scope hitbox rewind, `sv_antilag_maxms` capped at `250` ms by default, opt-in `sv_antilag_cover_grace_ms`, `pm_rules_mask` prediction parity, and `sv_downloadurl` HTTPS FastDL with anti-SSRF validation).
+- **`libkpnp` coexistence:** Integrates `kp-community/kp-network-protocol` (RFC 0003 v1) on the same UDP port as P32/P33 clients (`sv_kpnp 1`, `sv_kpnp_status`), strictly lazy-allocated so it uses `0` bytes when unused or idle.
 
 ## Building from source
 
 ### Linux (32-bit x86)
+
 Requires 32-bit multilib GCC and `zlib` (`gcc-multilib zlib1g-dev:i386` on Debian/Ubuntu):
 
 ```bash
@@ -82,37 +78,37 @@ make -j$(nproc) all
 ```
 
 ### Windows (32-bit x86)
-From an x86 Visual Studio Developer Command Prompt (`vcvars32.bat`), build `kpxded2.exe` and the bundled ragdoll server plugin (`plugins/ragdoll/sv_plugin.dll`) with `nmake`:
+
+From an x86 Visual Studio Developer Command Prompt (`vcvars32.bat`), build `kpxded2.exe`, the bundled ragdoll server plugin (`plugins/ragdoll/sv_plugin.dll`), and the C unit test suite with `nmake`:
 
 ```bat
 nmake /nologo -f kpx.mak all
 nmake /nologo -f kpx.mak tests
 ```
 
-`kpxded2` links `/MD` against standard UCRT and `zlib\zlib.lib` with zero extra runtime DLL dependencies.
+`kpxded2` links `/MD` against standard UCRT and `zlib\zlib.lib` with no extra runtime DLL dependencies.
 
 ## Testing
 
-The `tests/` directory contains standalone C unit tests (compiled with MSVC `/W4 /WX` and GCC `-m32 -Wall -Wextra -Werror`) and silent loopback integration tests:
+The `tests/` directory contains standalone C unit tests and silent loopback integration suites:
 
-- `tests/test_sv_security.c` — SipHash challenge cookies, constant-time auth, path validation, NAT-safe rate limits & blackholes
-- `tests/test_sv_perf.c` — rational microsecond tick clock, PVS caching, message rings
-- `tests/test_sv_netcode5a.c` — MDX antilag scope, moving bmodels, HTTP FastDL anti-SSRF, `pm_rules_mask`
-- `tests/test_watchdog.c` & `tests/test_watchdog.py` — backoff, 2x poison-map fallback, 5-min idle window, `when_empty` fleet reload, Tier A/C crash & hang recovery
-- `tests/test_sv_kpnp.c` — `libkpnp` codec, extended KPX tables, table dedup, and 0-leak verification
+- `tests/test_sv_security.c` — stateless challenge cookies, authentication checks, path safety, and NAT-friendly connection limits
+- `tests/test_sv_perf.c` — rational microsecond tick clock, visibility caching, virtual antilag bounds, and message rings
+- `tests/test_sv_netcode5a.c` — MDX antilag fire scopes, all-octant virtual bounds, moving bmodels, FastDL URL validation, and `pm_rules_mask` parity
+- `tests/test_watchdog.c` and `tests/test_watchdog.py` — backoff, consecutive crash map fallback, idle heartbeat window, `when_empty` reloads, and crash/hang recovery
+- `tests/test_sv_kpnp.c` — `libkpnp` codec, extended KPX tables, table deduplication, and leak checks
 - `tests/test_kpx_contract.c`, `tests/sv_vote_test.c`, `tests/kpx_qbsp_test.c`, `tests/kpx_net_test.c`, `tests/kpx_plugin_test.c`, `tests/kpx_dl_test.c`
 
 ## Documentation
 
-- [`docs/KPX_NETCODE_SPEC.md`](docs/KPX_NETCODE_SPEC.md) — KPX client & Game DLL netcode integration contract
-- [`docs/KPX_CLIENT_RESILIENCE_SPEC.md`](docs/KPX_CLIENT_RESILIENCE_SPEC.md) — KPX client reconnect & crash-resilience companion spec
-- [`docs/KPNP_30P_BENCHMARK_EVIDENCE.md`](docs/KPNP_30P_BENCHMARK_EVIDENCE.md) — 30-player 40 Hz `libkpnp` & Zstd benchmark evidence
-- [`docs/UPSTREAM_PRS_KPDED2.md`](docs/UPSTREAM_PRS_KPDED2.md) — Upstream `kpded2` PR breakdown
-- `docs/benchmarks/` — Base vs `kpded2-optimized` vs `kpxded2` headless benchmark tables
+- [`docs/KPX_NETCODE_SPEC.md`](docs/KPX_NETCODE_SPEC.md) — KPX client and Game DLL netcode integration contract
+- [`docs/KPX_CLIENT_RESILIENCE_SPEC.md`](docs/KPX_CLIENT_RESILIENCE_SPEC.md) — KPX client reconnect and crash-resilience spec
+- [`docs/KPNP_30P_BENCHMARK_EVIDENCE.md`](docs/KPNP_30P_BENCHMARK_EVIDENCE.md) — 30-player 40 Hz `libkpnp` and Zstd benchmark evidence
+- [`docs/benchmarks/`](docs/benchmarks/) — Stock `kpded2` vs `kpded2-optimized` vs `kpxded2` benchmark workbook and CSV data
 
 ## License and attributions
 
-Licensed under the **GNU General Public License v2 or later** (see `LICENSE`).
+Licensed under the **GNU General Public License v2 or later** (see [`LICENSE`](LICENSE)).
 
 - **Quake II Engine** — Copyright (C) 1997-2001 id Software, Inc.
 - **R1Q2 Dedicated Server** — Copyright (C) Richard "R1CH" Stanway
