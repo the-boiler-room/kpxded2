@@ -201,6 +201,7 @@ typedef struct test_peer_s {
 	bool         saw_rgt_opt;
 	bool         saw_pm_rules_opt;
 	int          baselines_got;
+	int          table_sets_got;
 	int          legacy_game_bytes;
 	size_t       legacy_game_bytes_len;
 } test_peer_t;
@@ -240,14 +241,14 @@ static void peer_init_ex (test_peer_t *p, bool is_kpx, bool wildcard_bind, uint8
 	lim.rate = kpnp_rate_of (60000u);
 	lim.window = 65536u;
 	lim.max_message = 65536u;
-	lim.max_table_bytes = 65536u;
+	lim.max_table_bytes = is_kpx ? 1048576u : 65536u;
 	lim.max_manifest = 16384u;
 	lim.snap_interval = kpnp_dur_of (25000u);
 	lim.ack_delay = kpnp_dur_of_ms (10u);
 	lim.max_entities = 2048u;
 	lim.max_classes = 64u;
 	lim.max_tables = 32u;
-	lim.max_table_entries = 4096u;
+	lim.max_table_entries = is_kpx ? 65536u : 4096u;
 	lim.history = 32u;
 	lim.max_parts = 32u;
 
@@ -372,6 +373,7 @@ static void peer_drain_events (test_peer_t *p)
 			break;
 
 		case KPNP_CEV_TABLE_SET:
+			p->table_sets_got++;
 			if (ev.u.table_set.table.v == SV_KPNP_TBL_LEVEL)
 			{
 				if (ev.u.table_set.value.n > p->level_table_max_len)
@@ -871,6 +873,23 @@ int main (void)
 		big_ents[500].modelindex = 7;
 		big_cls[500] = kpnp_class_id_of (SV_KPNP_CLS_ENTITY);
 		CHECK (SV_CodecKPNP_PushTick (srv, 2u, big_ents, big_cls, 2048u));
+		/* Stock P32 table range check + SetTableEntry identical-value dedup (0 allocs, 0 wire broadcasts!) */
+		{
+			sv_kpnp_alloc_stats_t a_before, a_after;
+			int tsets_before;
+
+			CHECK (!SV_CodecKPNP_SetTableEntry (srv, SV_KPNP_TBL_MODELS, 256u, "models/oob.mdx"));
+			CHECK (SV_CodecKPNP_SetTableEntry (srv, SV_KPNP_TBL_MODELS, 2u, "models/weapons/v_shotgun.mdx"));
+			pump_pair (srv, pair, 2u, &now_us, 20);
+			SV_CodecKPNP_GetAllocStats (srv, &a_before);
+			tsets_before = kpx_peer.table_sets_got;
+			CHECK (SV_CodecKPNP_SetTableEntry (srv, SV_KPNP_TBL_MODELS, 2u, "models/weapons/v_shotgun.mdx"));
+			SV_CodecKPNP_GetAllocStats (srv, &a_after);
+			pump_pair (srv, pair, 2u, &now_us, 20);
+			CHECK (a_after.alloc_calls == a_before.alloc_calls);
+			CHECK (kpx_peer.table_sets_got == tsets_before);
+		}
+
 		/* Restore KPX_opts into level 2 cache for step 8 reconnect replay check */
 		CHECK (SV_CodecKPNP_TranslatePatch (srv, -1, 2u, "\x7fp opts pm_rules_mask=31;"));
 		CHECK (SV_CodecKPNP_TranslatePatch (srv, -1, 2u, "\x7fp rgt ragdoll.rgt\n"));
@@ -916,6 +935,70 @@ int main (void)
 		pump_pair (srv, rpair, 2u, &now_us, 40);
 		kpnp_client_destroy (wild_stock.cli);
 		CHECK (wild_stock.astats.live_bytes == 0u && wild_stock.astats.live_blocks == 0u);
+	}
+
+	/* 9. Carbon #82 regression: extended KPX map (kpx_extended=true) with modelindex=500, sound=600,
+	 *    juniors=1000 ticking & snapshotting cleanly with 0 KPNP_E_RANGE / 0 KPNP_E_INVALID / 0 leaks! */
+	{
+		sv_kpnp_level_cfg_t lvl_ext;
+		test_peer_t ext_peer;
+		test_peer_t *epair[1];
+		sv_kpnp_kpx_player_t pl;
+		sv_kpnp_sound_t snd;
+		kpnp_entity vis[1] = {{1u}};
+		uint8_t visbits[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+
+		CHECK (SV_CodecKPNP_OnIdle (srv));
+		memset (&lvl_ext, 0, sizeof lvl_ext);
+		lvl_ext.tick_len_us = 25000u;
+		lvl_ext.open_level = true;
+		lvl_ext.kpx_extended = true;
+		snprintf (lvl_ext.game, sizeof lvl_ext.game, "main");
+		snprintf (lvl_ext.map, sizeof lvl_ext.map, "kpx_bigmap");
+		snprintf (lvl_ext.title, sizeof lvl_ext.title, "Extended KPX Map");
+		snprintf (lvl_ext.movement, sizeof lvl_ext.movement, "kp.pmove");
+		CHECK (SV_CodecKPNP_BeginLevel (srv, &lvl_ext));
+		CHECK (SV_CodecKPNP_SetTableEntry (srv, SV_KPNP_TBL_MODELS, 500u, "models/kpx/extended_500.mdx"));
+		CHECK (SV_CodecKPNP_SetTableEntry (srv, SV_KPNP_TBL_SOUNDS, 600u, "sound/kpx/extended_600.wav"));
+		CHECK (SV_CodecKPNP_SetTableEntry (srv, SV_KPNP_TBL_JUNIORS, 1000u, "juniors/extended_1000"));
+		CHECK (!SV_CodecKPNP_SetTableEntry (srv, SV_KPNP_TBL_MODELS, 4096u, "models/kpx/oob.mdx"));
+		CHECK (SV_CodecKPNP_CommitLevel (srv));
+
+		peer_init_ex (&ext_peer, true, false, 14u, 27905u, 777u);
+		peer_connect_ent (srv, &ext_peer, 1u, &now_us, false);
+		epair[0] = &ext_peer;
+		pump_pair (srv, epair, 1u, &now_us, 80);
+		CHECK (ext_peer.entered && ext_peer.cannot_hold_diags == 0);
+
+		memset (ents, 0, sizeof ents);
+		memset (ecls, 0, sizeof ecls);
+		ecls[1] = kpnp_class_id_of (SV_KPNP_CLS_ENTITY);
+		ents[1].origin[0] = 64.0f;
+		ents[1].scale = 1.0f;
+		ents[1].modelindex = 500;
+		ents[1].sound = 600;
+		CHECK (SV_CodecKPNP_PushTick (srv, 1u, ents, ecls, 320u));
+
+		memset (&pl, 0, sizeof pl);
+		pl.base.fov = 90.0f;
+		CHECK (SV_CodecKPNP_SendSnapshot (srv, ext_peer.slot, now_us, &pl, visbits, 4u, vis, 1u));
+
+		memset (&snd, 0, sizeof snd);
+		snd.entity = 1u;
+		snd.index = 600u;
+		snd.volume = 1.0f;
+		snd.attenuation = 1.0f;
+		CHECK (SV_CodecKPNP_SendSound (srv, ext_peer.slot, 1u, &snd, false));
+
+		pump_pair (srv, epair, 1u, &now_us, 40);
+		CHECK (ext_peer.snaps_got >= 1 && ext_peer.last_ent1.modelindex == 500 && ext_peer.last_ent1.sound == 600);
+		CHECK (ext_peer.sounds_got == 1 && ext_peer.last_sound.index == 600u);
+		CHECK (ext_peer.cannot_hold_diags == 0);
+
+		CHECK (SV_CodecKPNP_CloseClient (srv, ext_peer.slot, kpnp_close_reason_of (KPNP_CLOSE_FINISHED), "extdone"));
+		pump_pair (srv, epair, 1u, &now_us, 40);
+		kpnp_client_destroy (ext_peer.cli);
+		CHECK (ext_peer.astats.live_bytes == 0u && ext_peer.astats.live_blocks == 0u);
 	}
 
 	kpnp_client_destroy (replaced_peer.cli);

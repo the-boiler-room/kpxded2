@@ -1426,6 +1426,7 @@ static void SVC_DirectConnect (void)
 	int			offered_proto;
 	qboolean	opt_kpx_capable = false;
 	qboolean	kpx_requested = false;
+	qboolean	kpnp_requested = false;
 	qboolean	opt_modstack = false;
 	qboolean	opt_vote = false;
 	qboolean	opt_vmapcat = false;
@@ -1479,12 +1480,14 @@ static void SVC_DirectConnect (void)
 	//r1: check version first of all
 	offered_proto = atoi(Cmd_Argv(1));
 	protocol = offered_proto;
-	if (offered_proto == PROTOCOL_KPNP && sv_kpnp && sv_kpnp->intvalue
-		&& SV_KPNP_RequestMentionsKPNP (net_message_buffer, net_message.cursize))
+	kpnp_requested = (sv_kpnp && sv_kpnp->intvalue
+		&& SV_KPNP_RequestMentionsKPNP (net_message_buffer, net_message.cursize)) ? true : false;
+	if (offered_proto == PROTOCOL_KPNP && kpnp_requested)
 	{
 		protocol = PROTOCOL_ORIGINAL;
 	}
-	opt_kpx_capable = (offered_proto == PROTOCOL_KPX || kpx_requested) ? true : false;
+	opt_kpx_capable = (offered_proto == PROTOCOL_KPX || kpx_requested
+		|| (offered_proto == PROTOCOL_KPNP && kpnp_requested)) ? true : false;
 	if (sv.kpx_active)
 	{
 		if (protocol != PROTOCOL_ORIGINAL && protocol != PROTOCOL_KPX)
@@ -1493,7 +1496,7 @@ static void SVC_DirectConnect (void)
 			Com_DPrintf ("    rejected connect from protocol %i\n", protocol);
 			return;
 		}
-		if (protocol != PROTOCOL_KPX && !kpx_requested)
+		if (!opt_kpx_capable)
 		{
 			char reject_msg[256];
 			const sv_codec_t *leg = SV_Codec_Get (SV_CODEC_LEGACY_STOCK);
@@ -1512,7 +1515,7 @@ static void SVC_DirectConnect (void)
 			Com_DPrintf ("    rejected connect from protocol %i\n", protocol);
 			return;
 		}
-		if (protocol != PROTOCOL_KPX && !kpx_requested)
+		if (!opt_kpx_capable)
 		{
 			Netchan_OutOfBandPrint (NS_SERVER, adr,
 				"print\nThis server requires Full KPX to play.\nGet KPX at %s (or select the Full KPX preset in the KPX launcher).\n",

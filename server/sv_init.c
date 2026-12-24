@@ -294,7 +294,9 @@ int SV_FindIndex (const char *name, int start, int maxIndex, qboolean create)
 
 		//r1: why clear?
 		//SZ_Clear (&sv.multicast);
-		
+		if (sv.state == ss_game)
+			SV_KPNP_OnConfigstring (start+i, sv.configstrings[start+i]);
+
 		MSG_BeginWriting (svc_configstring);
 		MSG_WriteShort (start+i);
 		MSG_WriteString (sv.configstrings[start+i]);
@@ -572,6 +574,8 @@ int	EXPORT SV_SkinIndex(int modelindex, const char *name)
 
 	if (sv.state != ss_loading)
 	{
+		if (sv.state == ss_game)
+			SV_KPNP_OnConfigstring (cs_modelskins + modelindex, sv.configstrings[cs_modelskins + modelindex]);
 		MSG_BeginWriting (svc_configstring);
 		MSG_WriteShort (cs_modelskins + modelindex);
 		MSG_WriteString (sv.configstrings[cs_modelskins + modelindex]);

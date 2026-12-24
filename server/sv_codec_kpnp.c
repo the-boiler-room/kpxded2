@@ -512,6 +512,36 @@ struct sv_kpnp_ctx_s {
 	uint32_t              opt_count;
 };
 
+static uint64_t table_max_entries (const sv_kpnp_ctx_t *ctx, uint32_t table_id)
+{
+	size_t i;
+	bool ext = (ctx != NULL && ctx->has_level && ctx->level_cfg.kpx_extended);
+
+	if (ext)
+	{
+		switch (table_id)
+		{
+		case SV_KPNP_TBL_MODELS:
+		case SV_KPNP_TBL_SOUNDS:
+		case SV_KPNP_TBL_IMAGES:
+		case SV_KPNP_TBL_MODELSKINS:
+		case SV_KPNP_TBL_LIGHTFLARES:
+			return 4096u;
+		case SV_KPNP_TBL_JUNIORS:
+			return 16384u;
+		default:
+			break;
+		}
+	}
+
+	for (i = 0u; i < KPNP_ARRAY_COUNT (g_tables); i++)
+	{
+		if (g_tables[i].id == table_id)
+			return g_tables[i].entries;
+	}
+	return 0u;
+}
+
 static void free_cached_tables (sv_kpnp_ctx_t *ctx)
 {
 	size_t i;
@@ -609,7 +639,7 @@ static bool apply_level_to_server (sv_kpnp_ctx_t *ctx)
 		memset (&tdesc[i], 0, sizeof tdesc[i]);
 		tdesc[i].size = (uint32_t)sizeof tdesc[i];
 		tdesc[i].id = kpnp_table_id_of (g_tables[i].id);
-		tdesc[i].entries = g_tables[i].entries;
+		tdesc[i].entries = table_max_entries (ctx, g_tables[i].id);
 		tdesc[i].length = g_tables[i].length;
 		tdesc[i].name = g_tables[i].name;
 	}
@@ -669,7 +699,7 @@ static bool ensure_server_created (sv_kpnp_ctx_t *ctx)
 	lim.rate = kpnp_rate_of (ctx->cfg.server_rate_cap ? ctx->cfg.server_rate_cap : 100000u);
 	lim.window = 65536u;
 	lim.max_message = 65536u;
-	lim.max_table_bytes = 65536u;
+	lim.max_table_bytes = 1048576u;
 	lim.max_manifest = 16384u;
 	lim.ack_delay = kpnp_dur_of_ms (10u);
 
@@ -815,29 +845,36 @@ bool SV_CodecKPNP_SetTableEntry (sv_kpnp_ctx_t *ctx, uint32_t table_id, uint32_t
 	size_t i;
 	size_t vlen;
 	size_t max_len;
+	uint64_t max_entries;
 	char *copy;
 
 	if (ctx == NULL || value == NULL)
 		return false;
 
 	max_len = table_max_len (table_id);
-	if (max_len == 0u)
+	max_entries = table_max_entries (ctx, table_id);
+	if (max_len == 0u || max_entries == 0u || (uint64_t)index >= max_entries)
 		return false;
 
 	vlen = strlen (value);
 	if (vlen > max_len)
 		vlen = max_len;
 
-	copy = (char *)malloc (vlen + 1u);
-	if (copy == NULL)
-		return false;
-	memcpy (copy, value, vlen);
-	copy[vlen] = '\0';
-
+	/* Deduplicate identical table entries with 0 allocations & 0 wire broadcasts */
 	for (i = 0u; i < ctx->cached_tables_count; i++)
 	{
 		if (ctx->cached_tables[i].table_id == table_id && ctx->cached_tables[i].index == index)
 		{
+			if (ctx->cached_tables[i].value_len == vlen
+				&& (vlen == 0u || memcmp (ctx->cached_tables[i].value, value, vlen) == 0))
+			{
+				return true;
+			}
+			copy = (char *)malloc (vlen + 1u);
+			if (copy == NULL)
+				return false;
+			memcpy (copy, value, vlen);
+			copy[vlen] = '\0';
 			free (ctx->cached_tables[i].value);
 			ctx->cached_tables[i].value = copy;
 			ctx->cached_tables[i].value_len = vlen;
@@ -846,6 +883,11 @@ bool SV_CodecKPNP_SetTableEntry (sv_kpnp_ctx_t *ctx, uint32_t table_id, uint32_t
 	}
 	if (i == ctx->cached_tables_count)
 	{
+		copy = (char *)malloc (vlen + 1u);
+		if (copy == NULL)
+			return false;
+		memcpy (copy, value, vlen);
+		copy[vlen] = '\0';
 		if (ctx->cached_tables_count == ctx->cached_tables_cap)
 		{
 			size_t ncap = ctx->cached_tables_cap ? ctx->cached_tables_cap * 2u : 64u;

@@ -300,6 +300,7 @@ typedef struct sv_kpnp_callbacks_s {
 typedef struct sv_kpnp_level_cfg_s {
 	uint64_t tick_len_us; /* e.g. 25000 for 40 Hz */
 	bool     open_level;
+	bool     kpx_extended; /* true on extended P33 maps (4096 models/sounds/images/modelskins/lightflares, 16384 juniors) */
 	char     game[64];
 	char     map[64];
 	char     title[128];

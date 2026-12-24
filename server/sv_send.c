@@ -790,7 +790,7 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 		}
 
 		// MH: delay muzzleflashes until visibility checking for sv_antiwallhack
-		if (msgtype == svc_muzzleflash && sv_antiwallhack->intvalue > 0)
+		if (msgtype == svc_muzzleflash && sv_antiwallhack->intvalue > 0 && client->protocol != PROTOCOL_KPNP)
 		{
 			byte *data = MSG_GetData();
 			uint16 e;

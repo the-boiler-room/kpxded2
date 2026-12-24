@@ -27,6 +27,7 @@ cvar_t *sv_kpnp = NULL;
 static sv_kpnp_ctx_t	*sv_kpnp_ctx = NULL;
 static client_t			*kpnp_slot_to_cl[SV_KPNP_MAX_CLIENTS];
 static uint64_t			kpnp_slot_last_rx_dgrams[SV_KPNP_MAX_CLIENTS];
+static int				kpnp_slot_pending_subtick_time[SV_KPNP_MAX_CLIENTS];
 
 static void SV_KPNP_SyncSlotStats (int slot)
 {
@@ -50,6 +51,8 @@ static void SV_KPNP_SyncSlotStats (int slot)
 		else if (ping_ms > 999)
 			ping_ms = 999;
 		cl->ping = ping_ms;
+		if (cl->edict && cl->edict->client)
+			cl->edict->client->ping = cl->ping;
 	}
 
 	if (st.datagrams_received > kpnp_slot_last_rx_dgrams[slot])
@@ -287,11 +290,13 @@ static void kpnp_cb_on_connected (void *user, int slot, const sv_kpnp_client_inf
 	cl->nonce_verified = true;
 	cl->has_kpxopts = info->has_kpx_sideband ? true : false;
 	cl->has_vote_proto = info->has_kpx_sideband ? true : false;
+	kpnp_slot_pending_subtick_time[slot] = 0;
 }
 
 static void kpnp_cb_on_entered (void *user, int slot, kpnp_level_serial serial)
 {
-	client_t *cl;
+	client_t	*cl;
+	int			sfps;
 	(void)user;
 	(void)serial;
 
@@ -301,13 +306,26 @@ static void kpnp_cb_on_entered (void *user, int slot, kpnp_level_serial serial)
 	if (!cl || cl->protocol != PROTOCOL_KPNP || cl->kpnp_slot != slot)
 		return;
 
+	sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
+	cl->settings[CLSET_FPS] = sfps;
+	if ((svs.game_features & GMF_VARIABLE_FPS) && cl->edict && cl->edict->client)
+		cl->edict->client->framerate = sfps;
+	if (cl->edict && cl->edict->client)
+		cl->edict->client->ping = cl->ping;
+
 	cl->state = cs_spawned;
 	cl->tracked_state = cs_spawned;
 	cl->tracked_spawncount = svs.spawncount;
 	cl->state_time = curtime;
 	cl->lastmessage = svs.realtime;
+	cl->lastcmd_time = 0;
+	cl->commandMsec = 0;
+	cl->idletime = 0;
 	cl->spawncount = svs.spawncount;
 	cl->framediv = 1;
+	kpnp_slot_pending_subtick_time[slot] = 0;
+
+	SV_NotifyClientVerified (cl);
 
 	if (ge && ge->ClientBegin && cl->edict)
 		ge->ClientBegin (cl->edict);
@@ -331,6 +349,7 @@ static void kpnp_cb_on_closed (void *user, int slot, uint32_t cause, kpnp_close_
 	cl = kpnp_slot_to_cl[slot];
 	kpnp_slot_to_cl[slot] = NULL;
 	kpnp_slot_last_rx_dgrams[slot] = 0u;
+	kpnp_slot_pending_subtick_time[slot] = 0;
 	if (!cl || cl->protocol != PROTOCOL_KPNP || cl->kpnp_slot != slot)
 		return;
 
@@ -348,6 +367,8 @@ static void kpnp_cb_on_input (void *user, int slot, kpnp_cmd_num cmd_num, const 
 
 	if (slot < 0 || slot >= (int)SV_KPNP_MAX_CLIENTS || !kcmd)
 		return;
+	if (kcmd->msec > 250)
+		return;
 	cl = kpnp_slot_to_cl[slot];
 	if (!cl || cl->protocol != PROTOCOL_KPNP || cl->kpnp_slot != slot || cl->state != cs_spawned)
 		return;
@@ -364,10 +385,50 @@ static void kpnp_cb_on_input (void *user, int slot, kpnp_cmd_num cmd_num, const 
 	ucmd.sidemove = kcmd->sidemove;
 	ucmd.upmove = kcmd->upmove;
 
+	/* Replenish sv_enforcetime commandMsec budget (mirrors SV_ExecuteClientMessage) */
+	if (cl->lastcmd_time)
+	{
+		if (curtime > cl->lastcmd_time)
+		{
+			cl->commandMsec += (int)(curtime - cl->lastcmd_time);
+			if (cl->commandMsec > 100 && !(cl->edict && (cl->edict->svflags & SVF_NOCLIENT)))
+				cl->commandMsec = 100;
+		}
+	}
+	else
+	{
+		cl->commandMsec = (int)ucmd.msec;
+	}
+	cl->lastcmd_time = curtime;
+
+	if (ucmd.buttons != cl->lastcmd.buttons
+		|| ucmd.forwardmove != cl->lastcmd.forwardmove
+		|| ucmd.sidemove != cl->lastcmd.sidemove
+		|| ucmd.upmove != cl->lastcmd.upmove)
+	{
+		cl->idletime = 0;
+	}
+	cl->moved = true;
 	cl->lastmessage = svs.realtime;
 	cl->lastcmd = ucmd;
+
 	if (sv_antilag && sv_antilag->intvalue)
-		cl->antilag_time = (int)sv.time - cl->ping;
+	{
+		int target_time;
+		if (kpnp_slot_pending_subtick_time[slot] > 0)
+		{
+			target_time = kpnp_slot_pending_subtick_time[slot];
+			kpnp_slot_pending_subtick_time[slot] = 0;
+		}
+		else
+		{
+			target_time = (int)sv.time - cl->ping;
+			if (target_time < 1)
+				target_time = 1;
+		}
+		/* Pre-offset by ucmd.msec because SV_ClientThink adds cmd->msec */
+		cl->antilag_time = target_time - (int)ucmd.msec;
+	}
 
 	sv_client = cl;
 	sv_player = cl->edict;
@@ -377,7 +438,7 @@ static void kpnp_cb_on_input (void *user, int slot, kpnp_cmd_num cmd_num, const 
 static void kpnp_cb_on_subtick_fire (void *user, int slot, kpnp_cmd_num after_cmd, const sv_kpnp_subtick_fire_t *fire)
 {
 	client_t	*cl;
-	int			sfps, tick_ms, sub_ms;
+	int			sfps, tick_ms, sub_ms, sub_time;
 	(void)user;
 	(void)after_cmd;
 
@@ -394,9 +455,10 @@ static void kpnp_cb_on_subtick_fire (void *user, int slot, kpnp_cmd_num after_cm
 		if (tick_ms < 1)
 			tick_ms = 1;
 		sub_ms = (int)(((uint32_t)fire->subtick_frac * (uint32_t)tick_ms) >> 16);
-		cl->antilag_time = (int)sv.time - cl->ping - tick_ms + sub_ms;
-		if (cl->antilag_time < 1)
-			cl->antilag_time = 1;
+		sub_time = (int)sv.time - cl->ping - tick_ms + sub_ms;
+		if (sub_time < 1)
+			sub_time = 1;
+		kpnp_slot_pending_subtick_time[slot] = sub_time;
 	}
 }
 
@@ -522,6 +584,7 @@ void SV_KPNP_Init (void)
 
 	memset (kpnp_slot_to_cl, 0, sizeof(kpnp_slot_to_cl));
 	memset (kpnp_slot_last_rx_dgrams, 0, sizeof(kpnp_slot_last_rx_dgrams));
+	memset (kpnp_slot_pending_subtick_time, 0, sizeof(kpnp_slot_pending_subtick_time));
 	memset (&cfg, 0, sizeof(cfg));
 	cfg.max_connections = SV_KPNP_MAX_CLIENTS;
 	cfg.mtu = 1392u;
@@ -558,6 +621,7 @@ void SV_KPNP_Shutdown (void)
 			kpnp_slot_to_cl[i] = NULL;
 		}
 		kpnp_slot_last_rx_dgrams[i] = 0u;
+		kpnp_slot_pending_subtick_time[i] = 0;
 	}
 	SV_KPNP_FreeScratch ();
 }
@@ -591,7 +655,9 @@ void SV_KPNP_OnConfigstring (int index, const char *value)
 {
 	uint32_t tbl, idx;
 
-	if (!sv_kpnp_ctx)
+	/* Never push next-map configstrings onto the old map's stream 0 during ss_loading;
+	 * SV_KPNP_OnLevelStart() populates all sv.configstrings[] right after BeginLevel. */
+	if (!sv_kpnp_ctx || sv.state != ss_game)
 		return;
 	if (SV_KPNP_MapConfigstringToTable (index, &tbl, &idx))
 		SV_CodecKPNP_SetTableEntry (sv_kpnp_ctx, tbl, idx, value ? value : "");
@@ -608,6 +674,8 @@ void SV_KPNP_OnLevelStart (void)
 	if (!sv_kpnp_ctx)
 		return;
 
+	memset (kpnp_slot_pending_subtick_time, 0, sizeof(kpnp_slot_pending_subtick_time));
+
 	sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
 	gamedir = Cvar_VariableString ("clientdir");
 	if (!gamedir || !gamedir[0])
@@ -616,6 +684,7 @@ void SV_KPNP_OnLevelStart (void)
 	memset (&lvl, 0, sizeof(lvl));
 	lvl.tick_len_us = (uint64_t)(1000000 / sfps);
 	lvl.open_level = (sv.state == ss_game) ? true : false;
+	lvl.kpx_extended = sv.kpx_active ? true : false;
 	Com_sprintf (lvl.game, sizeof(lvl.game), "%s", gamedir);
 	Com_sprintf (lvl.map, sizeof(lvl.map), "%s", sv.name);
 	if (sv.configstrings && sv.configstrings[CS_NAME][0])
@@ -833,6 +902,7 @@ sv_kpnp_connect_res_t SV_KPNP_TryAcceptConnect (client_t *cl, const netadr_t *ad
 	cl->entity_state = NULL;
 	kpnp_slot_to_cl[slot] = cl;
 	kpnp_slot_last_rx_dgrams[slot] = 0u;
+	kpnp_slot_pending_subtick_time[slot] = 0;
 
 	{
 		netadr_t send_adr = *adr;
@@ -873,6 +943,7 @@ void SV_KPNP_CloseClient (client_t *cl, kpnp_close_reason reason, const char *te
 	{
 		kpnp_slot_to_cl[slot] = NULL;
 		kpnp_slot_last_rx_dgrams[slot] = 0u;
+		kpnp_slot_pending_subtick_time[slot] = 0;
 	}
 
 	if (sv_kpnp_ctx)
