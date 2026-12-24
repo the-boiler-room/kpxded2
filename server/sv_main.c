@@ -19,6 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "server.h"
+#include "sv_plugin.h"
 #include "../geoip/maxminddb.h"
 #ifdef _WIN32
 #include <process.h>
@@ -57,6 +58,12 @@ cvar_t	*allow_download_maps;
 cvar_t	*allow_download_pics;
 #if KINGPIN
 cvar_t	*allow_download_paks;
+cvar_t	*sv_modstack_notice;
+cvar_t	*sv_ragdoll_tuning;
+cvar_t	*sv_require_kpx;
+cvar_t	*sv_kpx_force;
+cvar_t	*sv_kpx_advertise;
+cvar_t	*sv_auto_balance;
 #else
 cvar_t	*allow_download_textures;
 cvar_t	*allow_download_others;
@@ -123,6 +130,8 @@ cvar_t	*sv_gamedebug;
 cvar_t	*sv_recycle;
 
 cvar_t	*sv_uptime;
+cvar_t	*sv_autorecord;
+cvar_t	*sv_autorecord_max;
 
 #if !KINGPIN
 cvar_t	*sv_strafejump_hack;
@@ -244,6 +253,8 @@ void SV_InvalidateStatusCache (void)
 
 void SV_EnsureClientBuffers (client_t *cl)
 {
+	int max_edicts = (cl->protocol == PROTOCOL_KPX) ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
+
 	if (!cl->messageListData)
 	{
 		cl->messageListData = Z_TagMalloc (sizeof(messagelist_t) * MAX_MESSAGES_PER_LIST, TAGMALLOC_CL_MESSAGES);
@@ -254,20 +265,29 @@ void SV_EnsureClientBuffers (client_t *cl)
 
 	if (!cl->entities)
 	{
-#if KINGPIN
-		if (cl->has_varfps)
-			cl->num_entities = UPDATE_BACKUP * 128; // should match client's MAX_PARSE_ENTITIES value
+		if (cl->protocol == PROTOCOL_KPX)
+		{
+			// Cap P33 per-client entity ring at 8192 (16 * 512, power-of-2; delta-safe with KPX 32768 ring)
+			cl->num_entities = KPX_P33_CLIENT_ENTITIES;
+			cl->entities = Z_TagMalloc (sizeof(entity_state_t) * cl->num_entities, TAGMALLOC_CL_ENTS);
+			cl->lastlines = sv.kpx_baselines;
+		}
 		else
-#endif
-			cl->num_entities = UPDATE_BACKUP * 64; // should match client's MAX_PARSE_ENTITIES value
-		cl->entities = Z_TagMalloc (sizeof(entity_state_t) * (cl->num_entities + MAX_EDICTS), TAGMALLOC_CL_ENTS);
-		cl->lastlines = cl->entities + cl->num_entities;
+		{
+			if (cl->has_varfps)
+				cl->num_entities = UPDATE_BACKUP * 128; // should match client's MAX_PARSE_ENTITIES value
+			else
+				cl->num_entities = UPDATE_BACKUP * 64; // should match client's MAX_PARSE_ENTITIES value
+			cl->entities = Z_TagMalloc (sizeof(entity_state_t) * (cl->num_entities + MAX_EDICTS), TAGMALLOC_CL_ENTS);
+			cl->lastlines = cl->entities + cl->num_entities;
+		}
 	}
 
 	if (!cl->entity_state)
 	{
-		cl->entity_state = Z_TagMalloc (sizeof(*cl->entity_state) * MAX_EDICTS, TAGMALLOC_CL_ENTS);
-		memset (cl->entity_state, 0, sizeof(*cl->entity_state) * MAX_EDICTS);
+		cl->entity_state_count = max_edicts;
+		cl->entity_state = Z_TagMalloc (sizeof(*cl->entity_state) * (size_t)cl->entity_state_count, TAGMALLOC_CL_ENTS);
+		memset (cl->entity_state, 0, sizeof(*cl->entity_state) * (size_t)cl->entity_state_count);
 	}
 }
 
@@ -469,6 +489,8 @@ void SV_DropClient (client_t *drop, qboolean notify)
 
 	drop->state = cs_zombie;
 	drop->name[0] = 0;
+	SV_Vote_ClientDrop (drop);
+	SV_AutoRecordCheckHumans ();
 	SV_InvalidateStatusCache ();
 }
 
@@ -511,12 +533,19 @@ void SV_CleanClient (client_t *drop)
 		Z_Free(drop->entities);
 		drop->lastlines = drop->entities = NULL;
 	}
+	else
+	{
+		drop->lastlines = NULL;
+	}
 
 	if (drop->entity_state)
 	{
 		Z_Free(drop->entity_state);
 		drop->entity_state = NULL;
+		drop->entity_state_count = 0;
 	}
+
+	Netchan_FreeKPX (&drop->netchan);
 
 	// MH: client demo
 	if (drop->demofile)
@@ -829,6 +858,59 @@ Responds with short info for broadcast scans
 The second parameter should be the current protocol version number.
 ================
 */
+qboolean SV_IsBotClientName (const char *name)
+{
+	unsigned char c;
+	if (!name || !name[0])
+		return false;
+	c = (unsigned char)name[0];
+	return (c == '+' || c == 0xAB) ? true : false;
+}
+
+int SV_CountHumanPlayers (void)
+{
+	int i, count = 0;
+	if (!svs.initialized || !svs.clients || !maxclients)
+		return 0;
+	for (i = 0; i < maxclients->intvalue; i++)
+	{
+		client_t *cl = &svs.clients[i];
+		if (cl->state < cs_connected)
+			continue;
+		if (SV_IsBotClientName (cl->name))
+			continue;
+		count++;
+	}
+	return count;
+}
+
+int SV_CountInDllBots (void)
+{
+	int i, bots = 0;
+	int cs_ps;
+	if (!svs.initialized || !ge || !ge->edicts || !maxclients)
+		return 0;
+	cs_ps = sv.kpx_active ? (int)sv.kpx_caps.cs_playerskins : CS_PLAYERSKINS;
+	for (i = 0; i < maxclients->intvalue && (i + 1) < ge->num_edicts; i++)
+	{
+		if (svs.clients && svs.clients[i].state >= cs_connected)
+			continue;
+		if (!EDICT_NUM (i + 1)->inuse)
+			continue;
+		if (sv.configstrings && SV_IsBotClientName (sv.configstrings[cs_ps + i]))
+			bots++;
+	}
+	return bots;
+}
+
+void SV_ExitIdle (void)
+{
+	if (g_idle && g_idle->intvalue)
+		Cvar_ForceSet ("g_idle", "0");
+	svs.idle_active = false;
+	Sys_SetIdleTimerMode (false);
+}
+
 static void SVC_Info (qboolean oob_checked)
 {
 	char	string[80]; // MH: client supports 80
@@ -851,11 +933,7 @@ static void SVC_Info (qboolean oob_checked)
 
 	version = atoi (Cmd_Argv(1));
 
-#if KINGPIN
-	if (version != PROTOCOL_ORIGINAL)
-#else
-	if (version != PROTOCOL_ORIGINAL && version != PROTOCOL_R1Q2)
-#endif
+	if (version != PROTOCOL_ORIGINAL && version != PROTOCOL_KPX)
 	{
 		//r1: return instead of sending another packet. prevents spoofed udp packet
 		//    causing server <-> server info loops.
@@ -865,12 +943,12 @@ static void SVC_Info (qboolean oob_checked)
 	{
 		count = 0;
 		for (i=0 ; i<maxclients->intvalue ; i++)
-			if (svs.clients[i].state >= cs_spawning)
+			if (svs.clients[i].state >= cs_spawning && !SV_IsBotClientName (svs.clients[i].name))
 				count++;
 
 		// MH: crop hostname if required to make string fit buffer, and don't bother with padding
 		Com_sprintf (string, sizeof(string), "%.*s %s %2i/%2i\n",
-			sizeof(string) - strlen(sv.name) - 9, HostnameString(), sv.name, count, maxclients->intvalue - sv_reserved_slots->intvalue);
+			(int)(sizeof(string) - strlen(sv.name) - 9), HostnameString(), sv.name, count, maxclients->intvalue - sv_reserved_slots->intvalue);
 	}
 
 	Netchan_OutOfBandPrint (NS_SERVER, &net_from, "info\n%s", string);
@@ -1300,6 +1378,16 @@ static void SVC_DirectConnect (void)
 	unsigned	version;
 	int			challenge;
 	int			previousclients;
+	qboolean	kpx_requested = false;
+	qboolean	opt_modstack = false;
+	qboolean	opt_vote = false;
+	qboolean	opt_vmapcat = false;
+	qboolean	opt_kpxopts = false;
+	qboolean	opt_varfps = false;
+	qboolean	opt_snapfix = false;
+	qboolean	opt_xdl = false;
+	int			opt_compress = 0;
+	uint32		opt_patched = 0;
 
 	qboolean	allowed;
 
@@ -1317,19 +1405,79 @@ static void SVC_DirectConnect (void)
 
 	Com_DPrintf ("SVC_DirectConnect (%s)\n", NET_AdrToString (adr));
 
+	for (i = 5; i < Cmd_Argc(); i++)
+	{
+		char *p = Cmd_Argv(i);
+		if (!strcmp(p, "kpx=1"))
+			kpx_requested = true;
+		else if (!strcmp(p, "fps"))
+			opt_varfps = true;
+		else if (!strcmp(p, "snp"))
+			opt_snapfix = true;
+		else if (!strncmp(p, "cmp=", 4))
+		{
+			opt_compress = atoi(p + 4);
+			opt_xdl = true;
+		}
+		else if (!strcmp(p, "modstack=1"))
+			opt_modstack = true;
+		else if (!strcmp(p, "vote=1"))
+			opt_vote = true;
+		else if (!strcmp(p, "vmapcat=1"))
+			opt_vmapcat = true;
+		else if (!strcmp(p, "kpxopts=1"))
+			opt_kpxopts = true;
+	}
+
 	//r1: check version first of all
-	protocol= atoi(Cmd_Argv(1));
-#if KINGPIN
-	if (protocol != PROTOCOL_ORIGINAL)
+	protocol = atoi(Cmd_Argv(1));
+	if (sv.kpx_active)
+	{
+		if (protocol != PROTOCOL_ORIGINAL && protocol != PROTOCOL_KPX)
+		{
+			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nYou need Kingpin KPX to play on this server. Download free at %s\n", KPX_UPDATE_SITE_URL);
+			Com_DPrintf ("    rejected connect from protocol %i\n", protocol);
+			return;
+		}
+		if (protocol != PROTOCOL_KPX && !kpx_requested)
+		{
+			char reject_msg[256];
+			const sv_codec_t *leg = SV_Codec_Get (SV_CODEC_LEGACY_STOCK);
+			leg->check_map_compat (NULL, true, sv.kpx_reason, sv.name, sv.ibsp_lightmap_bytes, sv.ibsp_num_faces, sv.ibsp_num_verts, reject_msg, sizeof(reject_msg));
+			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\n%s", reject_msg);
+			Com_DPrintf ("    rejected non-KPX client on P33 map\n");
+			return;
+		}
+		protocol = PROTOCOL_KPX;
+	}
+	else if (sv_require_kpx && sv_require_kpx->value != 0.0f)
+	{
+		if (protocol != PROTOCOL_ORIGINAL && protocol != PROTOCOL_KPX)
+		{
+			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nYou need Kingpin to play on this server.\n");
+			Com_DPrintf ("    rejected connect from protocol %i\n", protocol);
+			return;
+		}
+		if (protocol != PROTOCOL_KPX && !kpx_requested)
+		{
+			Netchan_OutOfBandPrint (NS_SERVER, adr,
+				"print\nThis server requires Full KPX to play.\nGet KPX at %s (or select the Full KPX preset in the KPX launcher).\n",
+				KPX_UPDATE_SITE_URL);
+			Com_DPrintf ("    rejected non-Full-KPX client (sv_require_kpx)\n");
+			return;
+		}
+		protocol = PROTOCOL_ORIGINAL;
+	}
+	else if (protocol != PROTOCOL_ORIGINAL && protocol != PROTOCOL_KPX)
 	{
 		Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nYou need Kingpin to play on this server.\n");
-#else
-	if (protocol != PROTOCOL_ORIGINAL && protocol != PROTOCOL_R1Q2)
-	{
-		Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nYou need Quake II 3.19 or higher to play on this server.\n");
-#endif
 		Com_DPrintf ("    rejected connect from protocol %i\n", protocol);
 		return;
+	}
+	else if (protocol == PROTOCOL_KPX)
+	{
+		// P32 map: negotiate clean Protocol 32 even if KPX client offered 33
+		protocol = PROTOCOL_ORIGINAL;
 	}
 
 	qport = atoi(Cmd_Argv(2));
@@ -1497,16 +1645,47 @@ static void SVC_DirectConnect (void)
 		}
 	}*/
 
-#if KINGPIN
 	// MH: at least v1.20 is needed for download support
-	version = atoi(Info_ValueForKey(userinfo, "ver"));
+	pass = Info_ValueForKey(userinfo, "ver");
+	version = atoi(pass);
 	if (version < 120)
 	{
 		Com_DPrintf ("    old version\n");
-		Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nYou need an updated version of Kingpin to connect to this server. Please install the v1.21 patch from www.kingpin.info\n");
+		Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nYou need an updated version of Kingpin to connect to this server. Please install the v1.21 patch or KPX from %s\n", KPX_UPDATE_SITE_URL);
 		return;
 	}
-#endif
+	if (!strncmp(pass, "121p", 4))
+	{
+		opt_patched = (uint32)atoi(pass + 4);
+		if (opt_patched >= 4)
+			opt_xdl = true;
+		if (opt_patched >= 10)
+			opt_snapfix = true;
+		if (opt_patched >= 11)
+			opt_varfps = true;
+	}
+
+	// Pre-connect map compatibility check (rejects stock 1.21 on >2MB lightmap IBSP; allows MH Patch / SilentDuck / KPX)
+	{
+		client_t probe;
+		const sv_codec_t *probe_codec;
+		char reject_msg[256];
+		memset (&probe, 0, sizeof(probe));
+		probe.protocol = protocol;
+		probe.patched = opt_patched;
+		probe.has_xdownload = opt_xdl;
+		probe.has_kpxopts = opt_kpxopts;
+		probe.has_vote_proto = opt_vote;
+		probe.has_modstack = opt_modstack;
+		probe_codec = SV_Codec_SelectForClient (&probe);
+		if (probe_codec->check_map_compat && !probe_codec->check_map_compat (&probe, sv.kpx_active, sv.kpx_reason, sv.name,
+			sv.ibsp_lightmap_bytes, sv.ibsp_num_faces, sv.ibsp_num_verts, reject_msg, sizeof(reject_msg)))
+		{
+			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\n%s", reject_msg);
+			Com_DPrintf ("    rejected client (%s) by map compatibility check\n", probe_codec->name);
+			return;
+		}
+	}
 
 	pass = Info_ValueForKey (userinfo, "name");
 
@@ -1884,36 +2063,18 @@ gotnewcl:
 	newcl->edict = ent;
 	newcl->challenge = challenge; // save challenge for checksumming
 
-#if KINGPIN
-	// MH: check if it is a patched client
-	pass = Info_ValueForKey(userinfo, "ver");
-	if (!strncmp(pass, "121p", 4))
-	{
-		newcl->patched = atoi(pass + 4);
-		if (newcl->patched >= 4)
-			newcl->has_xdownload = true;
-		if (newcl->patched >= 10)
-			newcl->has_snapfix = true;
-		if (newcl->patched >= 11)
-			newcl->has_varfps = true;
-	}
-
-	// check for any extra settings from a patched/custom client
-	for (i = 5; i < Cmd_Argc(); i++)
-	{
-		char *p = Cmd_Argv(i);
-		if (!strcmp(p, "fps"))
-			newcl->has_varfps = true;
-		if (!strcmp(p, "snp"))
-			newcl->has_snapfix = true;
-		if (!strncmp(p, "cmp=", 4))
-		{
-			// 0 = downloads only (svc_xdownload), 1 = and other packets (svc_cpacket)
-			newcl->compress = atoi(p + 4);
-			newcl->has_xdownload = true;
-		}
-	}
-#endif
+	newcl->patched = opt_patched;
+	newcl->has_xdownload = opt_xdl;
+	newcl->has_snapfix = opt_snapfix;
+	newcl->has_varfps = opt_varfps;
+	newcl->compress = opt_compress;
+	newcl->has_modstack = opt_modstack;
+	newcl->has_vote_proto = opt_vote;
+	newcl->has_vote_mapcat = opt_vmapcat;
+	newcl->has_kpxopts = opt_kpxopts;
+	newcl->vote_map_cursor = -1;
+	newcl->protocol = protocol;
+	newcl->codec = SV_Codec_SelectForClient (newcl);
 
 	{
 		// MH: log userinfo (maybe useful for debugging or stats)
@@ -1987,6 +2148,14 @@ gotnewcl:
 
 	//moved netchan to here so userinfo changes can see remote address
 	Netchan_Setup (NS_SERVER, &newcl->netchan, adr, protocol, qport, msglen);
+	if (protocol == PROTOCOL_KPX)
+	{
+		if (!Netchan_EnableKPX (&newcl->netchan, (int)sv.kpx_caps.max_msglen))
+		{
+			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\nServer out of memory.\n");
+			return;
+		}
+	}
 
 	// parse some info from the info strings
 	strcpy (newcl->userinfo, userinfo);
@@ -2048,9 +2217,8 @@ gotnewcl:
 
 	SV_InvalidateStatusCache ();
 
-	// MH: disable idle mode
-	if (g_idle->intvalue)
-		Cvar_ForceSet("g_idle", "0");
+	// MH: disable idle mode (challenge-verified connect wakes server in <0.1 ms)
+	SV_ExitIdle ();
 
 #ifdef _WIN32
 	// MH: handle auto priority
@@ -2637,12 +2805,20 @@ static void SV_GamespyPacket(void)
 
 	if (status || strstr(s, "\\info\\"))
 	{
+		int bots = SV_CountInDllBots ();
 		for (count = i = 0; i < maxclients->intvalue; i++)
+		{
 			if (svs.clients[i].state >= cs_spawning)
-				count++;
+			{
+				if (SV_IsBotClientName (svs.clients[i].name))
+					bots++;
+				else
+					count++;
+			}
+		}
 
-		len += Com_sprintf(buf + len, sizeof(buf) - len, "\\hostname\\%s\\hostport\\%d\\mapname\\%s\\gametype\\%s\\numplayers\\%d\\maxplayers\\%d\\gamemode\\openplaying",
-			HostnameString(), server_port, sv.name, Cvar_VariableString("gamename"), count, maxclients->intvalue - sv_reserved_slots->intvalue);
+		len += Com_sprintf(buf + len, sizeof(buf) - len, "\\hostname\\%s\\hostport\\%d\\mapname\\%s\\gametype\\%s\\numplayers\\%d\\numhumans\\%d\\numbots\\%d\\maxplayers\\%d\\gamemode\\openplaying",
+			HostnameString(), server_port, sv.name, Cvar_VariableString("gamename"), count, count, bots, maxclients->intvalue - sv_reserved_slots->intvalue);
 	}
 
 	if (status || strstr(s, "\\rules\\"))
@@ -2714,6 +2890,9 @@ static void SV_ReadPackets (void)
 	// Always drain the UDP socket completely so floods never cause bufferbloat for real players.
 	for (;;)
 	{
+		net_message.data = net_message_buffer;
+		net_message.buffsize = sizeof(net_message_buffer);
+		net_message.maxsize = sizeof(net_message_buffer);
 		j = NET_GetPacket (NS_SERVER, &net_from, &net_message);
 
 		if (!j)
@@ -2931,6 +3110,9 @@ static void SV_ReadPackets (void)
 	// MH: process Gamespy packets
 	for (;;)
 	{
+		net_message.data = net_message_buffer;
+		net_message.buffsize = sizeof(net_message_buffer);
+		net_message.maxsize = sizeof(net_message_buffer);
 		j = NET_GetPacket(NS_SERVER_GS, &net_from, &net_message);
 
 		if (!j)
@@ -2961,9 +3143,6 @@ static void SV_CheckTimeouts (void)
 	client_t	*cl;
 	int			droppoint;
 	int			zombiepoint;
-#if KINGPIN
-	int			dlrate = 0;
-#endif
 
 	droppoint = svs.realtime - 1000*timeout->intvalue;
 	zombiepoint = svs.realtime - 1000*zombietime->intvalue;
@@ -3162,28 +3341,36 @@ requestfps:
 			}
 
 #if KINGPIN
-			// MH: update download speed if bandwidth or maxrate is limited
+			// MH + KPX: update download speed if bandwidth or maxrate is limited
 			if (cl->download && (sv_bandwidth->intvalue > 0 || sv_download_maxrate->intvalue > 0))
 			{
-				int rate;
-				int sfps = sv_fps->intvalue > 0 ? sv_fps->intvalue : 10;
-				if (!dlrate)
-					dlrate = GetDownloadRate();
-				if (cl->patched || cl->has_xdownload)
-					rate = dlrate;
-				else
-					rate = dlrate > 200 ? 200 : dlrate;
-				if (sv_bandwidth->intvalue > 0 && cl->downloadrate != rate && (cl->patched || cl->has_xdownload || (cl->cl_maxfps && cl->cl_maxfps != -1)))
+				int rate = SV_GetDownloadRateForClient (cl);
+				int dt;
+				float cap;
+
+				if (cl->downloadrate != rate && (cl->patched || cl->has_xdownload || (cl->cl_maxfps && cl->cl_maxfps != -1)))
 				{
 					cl->downloadrate = rate;
 					MSG_BeginWriting (svc_stufftext);
 					MSG_WriteString (va(cl->patched || cl->has_xdownload ? "\177p dlr %d 1\n" : "set cl_maxfps %d\n", rate));
 					SV_AddMessage (cl, true);
 				}
-				// give download tokens
-				cl->downloadtokens += (float)rate / (float)sfps;
-				if (cl->downloadtokens > rate)
-					cl->downloadtokens = (float)rate;
+				// refill download tokens smoothly by elapsed ms (keeps sync with SV_NextPushDownload_f)
+				dt = curtime - cl->downloadtoken_time;
+				if (dt > 0)
+				{
+					cl->downloadtokens += (float)rate * (dt / 1000.0f);
+					cl->downloadtoken_time = curtime;
+				}
+				else if (dt < 0)
+				{
+					cl->downloadtoken_time = curtime;
+				}
+				cap = rate * 0.25f;
+				if (cap < 32.0f)
+					cap = 32.0f;
+				if (cl->downloadtokens > cap)
+					cl->downloadtokens = cap;
 			}
 #endif
 		}
@@ -3262,6 +3449,8 @@ static void SV_RunGameFrame (void)
 				Sys_DebugBreak ();
 			MSG_Clear ();
 		}
+
+		SV_ItemTimers_RunFrame ();
 
 		// never get more than one tic behind
 		if (sv.time < svs.realtime)
@@ -3465,6 +3654,9 @@ void SV_Frame (int msec)
 	if (!svs.initialized)
 		return;
 
+	// KPX: immediately kick off downloads whose background compression/caching just completed
+	SV_PumpReadyDownloads ();
+
 	// Re-sync idle state AFTER SV_ReadPackets() so mid-frame g_idle 1->0 wakeups
 	// reset sv_tick_clock once without a 2-tick double-reset penalty.
 	if (was_idle && !g_idle->intvalue)
@@ -3523,7 +3715,11 @@ void SV_Frame (int msec)
 
 		// MH: do heartbeats now in idle mode because they won't be done below
 		if (g_idle->intvalue)
+		{
 			Master_Heartbeat ();
+			if (SV_Vote_PendingEmptyReset ())
+				SV_Vote_Frame ();
+		}
 
 #ifdef _WIN32
 		// MH: release mutex before sleeping
@@ -3532,7 +3728,12 @@ void SV_Frame (int msec)
 
 		// MH: sleep until next heartbeat in idle mode, or exact sub-ms deadline when active
 		if (g_idle->intvalue)
-			NET_Sleep (public_server->intvalue ? svs.last_heartbeat + HEARTBEAT_SECONDS*1000 - curtime : 0x7fffffff);
+		{
+			int sleep_ms = public_server->intvalue ? (int)(svs.last_heartbeat + HEARTBEAT_SECONDS*1000 - curtime) : 0x7fffffff;
+			if (SV_Vote_PendingEmptyReset () && sleep_ms > 1000)
+				sleep_ms = 1000;
+			NET_Sleep (sleep_ms);
+		}
 		else
 			NET_SleepUs (rem_us);
 
@@ -3585,6 +3786,9 @@ void SV_Frame (int msec)
 
 	// let everything in the world think and move
 	SV_RunGameFrame ();
+
+	SV_CheckKPXOptionsSync ();
+	SV_Vote_Frame ();
 
 	// check timeouts
 	SV_CheckTimeouts ();
@@ -3888,7 +4092,8 @@ static void _geoipdb_changed (cvar_t *var, char *oldvalue, char *newvalue)
 			int a;
 			for (c = a = 0; a < mmdb.file_size; a += 4096)
 				c += mmdb.file_content[a];
-			Com_Printf("GeoIP database loaded\n", LOG_SERVER|LOG_NOTICE, c);
+			(void)c;
+			Com_Printf("GeoIP database loaded\n", LOG_SERVER|LOG_NOTICE);
 		}
 		else
 			Com_Printf("GeoIP database failed to load (%d)\n", LOG_SERVER|LOG_WARNING, status);
@@ -4123,6 +4328,12 @@ void SV_Init (void)
 	//r1: track server uptime in serverinfo?
 	sv_uptime = Cvar_Get ("sv_uptime", "1", 0); // MH: changed default from 0 to 1
 	sv_uptime->help = "Display the server uptime statistics in the info response shown to server browsers. Default 1.\n";
+
+	sv_autorecord = Cvar_Get ("sv_autorecord", "1", CVAR_ARCHIVE);
+	sv_autorecord->help = "Auto-record server demos when humans play. 0=off, 1=use sv_autorecord_max (50), >1=direct max cap, -1=unlimited. Default 1.\n";
+
+	sv_autorecord_max = Cvar_Get ("sv_autorecord_max", "50", CVAR_ARCHIVE);
+	sv_autorecord_max->help = "Maximum number of auto-recorded svauto_*.dm2 server demos to keep when sv_autorecord is 1. Default 50.\n";
 
 #if !KINGPIN
 	//r1: allow strafe jumping at high fps values (Requires hacked client (!!!))
@@ -4410,8 +4621,36 @@ void SV_Init (void)
 	sv_download_cache_maxmb = Cvar_Get ("sv_download_cache_maxmb", "24", 0);
 	sv_download_cache_maxmb->help = "Maximum megabytes of RAM used for compressed download cache (LRU). 0 disables caching. Default 24.\n";
 
-	sv_download_maxrate = Cvar_Get ("sv_download_maxrate", "1000", 0);
-	sv_download_maxrate->help = "Maximum download rate per client in KB/s. 0 for unlimited. Default 1000.\n";
+	sv_download_maxrate = Cvar_Get ("sv_download_maxrate", "4000", 0);
+	sv_download_maxrate->help = "Maximum per-client download rate in KB/s for KPX clients (60-20000, default 4000). Legacy MH clients stay capped at 1000 KB/s.\n";
+
+	sv_modstack_notice = Cvar_Get ("sv_modstack_notice", "1", 0);
+	sv_modstack_notice->help = "Notify legacy clients when a server is using a Joyeuse modstack. Default 1.\n";
+
+	sv_ragdoll_tuning = Cvar_Get ("sv_ragdoll_tuning", "", CVAR_SERVERINFO);
+	sv_ragdoll_tuning->help = "Optional ragdoll tuning preset path (.rgt) advertised to Joyeuse clients. Default empty.\n";
+
+	sv_require_kpx = Cvar_Get ("sv_require_kpx", "0", CVAR_ARCHIVE);
+	sv_require_kpx->help = "Require connecting clients to run Full KPX without forcing Protocol 33. Default 0.\n";
+
+	sv_kpx_force = Cvar_Get ("sv_kpx_force", "0", 0);
+	sv_kpx_force->help = "Force Protocol 33 on every map when a KPX v4 Game DLL is loaded. Default 0 (auto per-map).\n";
+
+	sv_kpx_advertise = Cvar_Get ("sv_kpx_advertise", "1", 0);
+	sv_kpx_advertise->help = "Show a one-time chat tip about KPX to non-KPX clients on spawn. Default 1.\n";
+
+	sv_auto_balance = Cvar_Get ("sv_auto_balance", "0", 0);
+	sv_auto_balance->help = "Team auto-balance mode (0=off, 1=per map, 2=per round). Default 0.\n";
+
+	Cvar_Get ("kpx", "0", CVAR_SERVERINFO | CVAR_NOSET);
+
+	{
+		cvar_t *sv_easy_ladders = Cvar_Get ("sv_easy_ladders", "1", 0);
+		sv_easy_ladders->help = "Allow players to smoothly detach from ladders without flypaper sticking. Default 1.\n";
+	}
+
+	SV_Vote_Init ();
+	SV_PluginInitCvars ();
 #endif
 }
 
@@ -4429,8 +4668,9 @@ static void SV_FinalMessage (const char *message, qboolean reconnect)
 {
 	int			i;
 	client_t	*cl;
-	
-	SZ_Clear (&net_message);
+
+	// #14: always re-bind net_message to net_message_buffer in case last packet was a fragmented KPX buffer
+	SZ_Init (&net_message, net_message_buffer, sizeof(net_message_buffer));
 	MSG_Clear();
 	MSG_BeginWriting (svc_print);
 	MSG_WriteByte (PRINT_HIGH);
@@ -4486,6 +4726,11 @@ void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing)
 	// free current level
 	if (sv.demofile)
 		fclose (sv.demofile);
+	SV_Vote_Reset ();
+	SV_FreeLevelBuffers ();
+	SV_Send_PurgeTransient ();
+	SV_Ents_PurgeTransient ();
+	SV_World_PurgeTransient ();
 	memset (&sv, 0, sizeof(sv));
 	Com_SetServerState (sv.state);
 

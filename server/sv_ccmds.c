@@ -18,6 +18,13 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 */
 #include "server.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
+#include <time.h>
 
 /*
 ===============================================================================
@@ -431,7 +438,18 @@ static void SV_WriteLevelFile (void)
 		Com_Printf ("Failed to open %s\n", LOG_GENERAL, name);
 		return;
 	}
-	fwrite (sv.configstrings, sizeof(sv.configstrings), 1, f);
+	if (sv.kpx_active)
+	{
+		int magic = ('S' << 24) | ('X' << 16) | ('P' << 8) | 'K'; /* "KPXS" */
+		int max_cs = sv.kpx_caps.max_configstrings;
+		fwrite (&magic, sizeof(magic), 1, f);
+		fwrite (&sv.kpx_caps, sizeof(sv.kpx_caps), 1, f);
+		fwrite (sv.configstrings, MAX_QPATH, (size_t)max_cs, f);
+	}
+	else
+	{
+		fwrite (sv.configstrings, MAX_QPATH, MAX_CONFIGSTRINGS, f);
+	}
 	CM_WritePortalState (f);
 	fclose (f);
 
@@ -449,6 +467,7 @@ void SV_ReadLevelFile (void)
 {
 	char	name[MAX_OSPATH];
 	FILE	*f;
+	int		magic = 0;
 
 	Com_DPrintf("SV_ReadLevelFile()\n");
 
@@ -459,7 +478,33 @@ void SV_ReadLevelFile (void)
 		Com_Printf ("Failed to open %s\n", LOG_GENERAL, name);
 		return;
 	}
-	FS_Read (sv.configstrings, sizeof(sv.configstrings), f);
+	if (sv.kpx_active)
+	{
+		kpx_caps_t	saved_caps;
+		int			read_cs;
+
+		if (fread (&magic, sizeof(magic), 1, f) != 1 || magic != (('S' << 24) | ('X' << 16) | ('P' << 8) | 'K'))
+		{
+			fclose (f);
+			Com_Error (ERR_DROP, "SV_ReadLevelFile: expected KPXS extended save header in %s", name);
+		}
+		if (fread (&saved_caps, sizeof(saved_caps), 1, f) != 1)
+		{
+			fclose (f);
+			Com_Error (ERR_DROP, "SV_ReadLevelFile: truncated KPXS header in %s", name);
+		}
+		read_cs = saved_caps.max_configstrings;
+		if (read_cs > sv.kpx_caps.max_configstrings)
+		{
+			fclose (f);
+			Com_Error (ERR_DROP, "SV_ReadLevelFile: save configstrings %i exceed active limit %i", read_cs, sv.kpx_caps.max_configstrings);
+		}
+		FS_Read (sv.configstrings, (size_t)read_cs * MAX_QPATH, f);
+	}
+	else
+	{
+		FS_Read (sv.configstrings, (size_t)MAX_CONFIGSTRINGS * MAX_QPATH, f);
+	}
 	CM_ReadPortalState (f);
 	fclose (f);
 
@@ -2263,7 +2308,7 @@ loop:
 			case 3:
 				{
 					char buf[16], buf2[16];
-					Com_sprintf(buf, sizeof(buf), "%d/%d", cl->fps, cl->settings[CLSET_FPS]);
+					Com_sprintf(buf, sizeof(buf), "%d/%lu", cl->fps, cl->settings[CLSET_FPS]);
 					Com_sprintf(buf2, sizeof(buf2), "%.1f/%.1f", cl->netchan.in_total ? ((float)cl->netchan.in_dropped / (float)cl->netchan.in_total) * 100 : 0.0f,
 						cl->netchan.out_total ? ((float)cl->netchan.out_dropped / (float)cl->netchan.out_total) * 100 : 0.0f);
 #if KINGPIN
@@ -2583,7 +2628,160 @@ Begins server demo recording.  Every entity and every message will be
 recorded, but no playerinfo will be stored.  Primarily for demo merging.
 ==============
 */
-static void SV_ServerRecord_f (void)
+static qboolean sv_autorecord_active = false;
+
+/*
+ * Unified sv_autorecord float semantics:
+ *   0        -> disabled (returns 0)
+ *  -1 (<=0)  -> unlimited (returns -1)
+ *   1        -> enabled, honor sv_autorecord_max (default 50)
+ *  >1        -> enabled, direct max demo count cap
+ */
+int SV_AutoRecordEffectiveCap (float autorecord_val, int max_val)
+{
+	if (autorecord_val == 0.0f)
+		return 0;
+	if (autorecord_val < 0.0f)
+		return -1;
+	if ((int)autorecord_val == 1)
+		return (max_val >= 1) ? max_val : 50;
+	return (int)autorecord_val;
+}
+
+static void SV_PruneAutoDemos (const char *dir, const char *prefix, int max_keep)
+{
+	if (max_keep < 0)
+		return;		/* unlimited */
+	if (max_keep < 1)
+		max_keep = 1;
+#ifdef _WIN32
+	{
+		char pattern[MAX_OSPATH];
+		WIN32_FIND_DATAA fd;
+		HANDLE h;
+		typedef struct { char name[MAX_PATH]; FILETIME ft; } auto_file_t;
+		auto_file_t *list = NULL;
+		int count = 0, cap = 0, i, j;
+
+		Com_sprintf (pattern, sizeof(pattern), "%s/%s*.dm2", dir, prefix);
+		h = FindFirstFileA (pattern, &fd);
+		if (h == INVALID_HANDLE_VALUE)
+			return;
+		do
+		{
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				continue;
+			if (count >= cap)
+			{
+				int ncap = cap ? cap * 2 : 32;
+				auto_file_t *nl = (auto_file_t *)realloc (list, (size_t)ncap * sizeof(auto_file_t));
+				if (!nl)
+					break;
+				list = nl;
+				cap = ncap;
+			}
+			strncpy (list[count].name, fd.cFileName, sizeof(list[count].name) - 1);
+			list[count].name[sizeof(list[count].name) - 1] = 0;
+			list[count].ft = fd.ftLastWriteTime;
+			count++;
+		} while (FindNextFileA (h, &fd));
+		FindClose (h);
+
+		if (count >= max_keep && list)
+		{
+			for (i = 0; i < count - 1; i++)
+			{
+				for (j = i + 1; j < count; j++)
+				{
+					if (CompareFileTime (&list[i].ft, &list[j].ft) > 0)
+					{
+						auto_file_t tmp = list[i];
+						list[i] = list[j];
+						list[j] = tmp;
+					}
+				}
+			}
+			for (i = 0; i <= count - max_keep; i++)
+			{
+				char full[MAX_OSPATH];
+				Com_sprintf (full, sizeof(full), "%s/%s", dir, list[i].name);
+				remove (full);
+			}
+		}
+		free (list);
+	}
+#else
+	/* Linux parity gap #5: POSIX opendir/readdir/stat auto-demo pruning */
+	{
+		DIR *dp = opendir (dir);
+		struct dirent *de;
+		size_t plen = strlen (prefix);
+		typedef struct { char name[256]; time_t mtime; } auto_file_t;
+		auto_file_t *list = NULL;
+		int count = 0, cap = 0, i, j;
+
+		if (!dp)
+			return;
+		while ((de = readdir (dp)) != NULL)
+		{
+			size_t nlen = strlen (de->d_name);
+			char full[MAX_OSPATH];
+			struct stat st;
+
+			if (nlen <= plen + 4)
+				continue;
+			if (strncmp (de->d_name, prefix, plen) != 0)
+				continue;
+			if (Q_stricmp (de->d_name + nlen - 4, ".dm2") != 0)
+				continue;
+
+			Com_sprintf (full, sizeof(full), "%s/%s", dir, de->d_name);
+			if (stat (full, &st) != 0 || S_ISDIR (st.st_mode))
+				continue;
+
+			if (count >= cap)
+			{
+				int ncap = cap ? cap * 2 : 32;
+				auto_file_t *nl = (auto_file_t *)realloc (list, (size_t)ncap * sizeof(auto_file_t));
+				if (!nl)
+					break;
+				list = nl;
+				cap = ncap;
+			}
+			strncpy (list[count].name, de->d_name, sizeof(list[count].name) - 1);
+			list[count].name[sizeof(list[count].name) - 1] = 0;
+			list[count].mtime = st.st_mtime;
+			count++;
+		}
+		closedir (dp);
+
+		if (count >= max_keep && list)
+		{
+			for (i = 0; i < count - 1; i++)
+			{
+				for (j = i + 1; j < count; j++)
+				{
+					if (list[i].mtime > list[j].mtime)
+					{
+						auto_file_t tmp = list[i];
+						list[i] = list[j];
+						list[j] = tmp;
+					}
+				}
+			}
+			for (i = 0; i <= count - max_keep; i++)
+			{
+				char full[MAX_OSPATH];
+				Com_sprintf (full, sizeof(full), "%s/%s", dir, list[i].name);
+				remove (full);
+			}
+		}
+		free (list);
+	}
+#endif
+}
+
+static void SV_ServerRecordStart (const char *demoname, qboolean is_auto)
 {
 	char	name[MAX_OSPATH];
 	byte	buf_data[32768];
@@ -2591,47 +2789,55 @@ static void SV_ServerRecord_f (void)
 	int		len;
 	int		i;
 
-	if (Cmd_Argc() != 2)
-	{
-		Com_Printf ("Purpose: Record a serverdemo of all activity that takes place.\n"
-					"Syntax : serverrecord <demoname>\n"
-					"Example: serverrecord demo1\n", LOG_GENERAL);
-		//Com_Printf ("serverrecord <demoname>\n");
-		return;
-	}
-
 	if (svs.demofile)
 	{
-		Com_Printf ("Already recording.\n", LOG_GENERAL);
+		if (!is_auto)
+			Com_Printf ("Already recording.\n", LOG_GENERAL);
 		return;
 	}
 
 	if (sv.state != ss_game)
 	{
-		Com_Printf ("You must be in a level to record.\n", LOG_GENERAL);
+		if (!is_auto)
+			Com_Printf ("You must be in a level to record.\n", LOG_GENERAL);
 		return;
 	}
 
-	if (!SV_IsSafeRelPath (Cmd_Argv(1), false))
+	if (!SV_IsSafeRelPath (demoname, false))
 	{
-		Com_Printf ("Illegal filename.\n", LOG_GENERAL);
+		if (!is_auto)
+			Com_Printf ("Illegal filename.\n", LOG_GENERAL);
 		return;
+	}
+
+	if (is_auto)
+	{
+		char demdir[MAX_OSPATH];
+		int cap = SV_AutoRecordEffectiveCap (
+			sv_autorecord ? sv_autorecord->value : Cvar_VariableValue ("sv_autorecord"),
+			sv_autorecord_max ? sv_autorecord_max->intvalue : (int)Cvar_VariableValue ("sv_autorecord_max"));
+		Com_sprintf (demdir, sizeof(demdir), "%s/demos", FS_Gamedir());
+		if (cap > 0)
+			SV_PruneAutoDemos (demdir, "svauto_", cap);
 	}
 
 	//
 	// open the demo file
 	//
-	Com_sprintf (name, sizeof(name), "%s/demos/%s.dm2", FS_Gamedir(), Cmd_Argv(1));
+	Com_sprintf (name, sizeof(name), "%s/demos/%s.dm2", FS_Gamedir(), demoname);
 
 	FS_CreatePath (name);
 	svs.demofile = fopen (name, "wb");
 	if (!svs.demofile)
 	{
-		Com_Printf ("ERROR: couldn't open.\n", LOG_GENERAL);
+		if (!is_auto)
+			Com_Printf ("ERROR: couldn't open.\n", LOG_GENERAL);
 		return;
 	}
+	setvbuf (svs.demofile, NULL, _IOFBF, 65536);
 
-	Com_Printf ("recording to %s.\n", LOG_GENERAL, name);
+	sv_autorecord_active = is_auto;
+	Com_Printf ("%srecording to %s.\n", LOG_GENERAL, is_auto ? "Auto-server" : "", name);
 
 	// setup a buffer to catch all multicasts
 	SZ_Init (&svs.demo_multicast, svs.demo_multicast_buf, sizeof(svs.demo_multicast_buf));
@@ -2647,7 +2853,9 @@ static void SV_ServerRecord_f (void)
 	//
 	// send the serverdata
 	MSG_BeginWriting (svc_serverdata);
-	MSG_WriteLong (PROTOCOL_ORIGINAL);
+	MSG_WriteLong (sv.kpx_active ? PROTOCOL_KPX : PROTOCOL_ORIGINAL);
+	if (sv.kpx_active)
+		KPX_WriteCaps (&sv.kpx_caps);
 	MSG_WriteLong (svs.spawncount);
 	// 2 means server demo
 	MSG_WriteByte (2);	// demos are always attract loops
@@ -2657,20 +2865,24 @@ static void SV_ServerRecord_f (void)
 	MSG_WriteString (sv.configstrings[CS_NAME]);
 	MSG_EndWriting (&buf);
 
-	for (i=0 ; i<MAX_CONFIGSTRINGS ; i++)
-		if (sv.configstrings[i][0])
-		{
-			MSG_BeginWriting (svc_configstring);
-			MSG_WriteShort (i);
-			MSG_WriteString (sv.configstrings[i]);
-			MSG_EndWriting (&buf);
-			if (buf.cursize + 67 >= buf.maxsize) {
-				Com_Printf ("not enough buffer space available.\n", LOG_GENERAL);
-				fclose (svs.demofile);
-				svs.demofile = NULL;
-				return;
+	{
+		int max_cs = sv.kpx_active ? sv.kpx_caps.max_configstrings : MAX_CONFIGSTRINGS;
+		for (i=0 ; i<max_cs ; i++)
+			if (sv.configstrings[i][0])
+			{
+				MSG_BeginWriting (svc_configstring);
+				MSG_WriteShort (i);
+				MSG_WriteString (sv.configstrings[i]);
+				MSG_EndWriting (&buf);
+				if (buf.cursize + 67 >= buf.maxsize) {
+					Com_Printf ("not enough buffer space available.\n", LOG_GENERAL);
+					fclose (svs.demofile);
+					svs.demofile = NULL;
+					sv_autorecord_active = false;
+					return;
+				}
 			}
-		}
+	}
 
 	// write it to the demo file
 	Com_DPrintf ("signon message length: %i\n", buf.cursize);
@@ -2679,6 +2891,71 @@ static void SV_ServerRecord_f (void)
 	fwrite (buf_data, buf.cursize, 1, svs.demofile);
 
 	// the rest of the demo file will be individual frames
+}
+
+void SV_AutoRecordCheckHumans (void)
+{
+	time_t now;
+	struct tm *tmv;
+	char mapclean[64], dname[128];
+	int i, o = 0;
+	int humans = SV_CountHumanPlayers ();
+	int cap;
+
+	if (svs.demofile && sv_autorecord_active && humans <= 0)
+	{
+		fclose (svs.demofile);
+		svs.demofile = NULL;
+		sv_autorecord_active = false;
+		Com_Printf ("Auto-serverrecord stopped (no humans connected).\n", LOG_GENERAL);
+		return;
+	}
+	if (humans <= 0 || sv.state != ss_game || svs.demofile)
+		return;
+	cap = SV_AutoRecordEffectiveCap (
+		sv_autorecord ? sv_autorecord->value : Cvar_VariableValue ("sv_autorecord"),
+		sv_autorecord_max ? sv_autorecord_max->intvalue : (int)Cvar_VariableValue ("sv_autorecord_max"));
+	if (cap == 0)
+		return;
+
+	for (i = 0; sv.name[i] && o < (int)sizeof(mapclean) - 1; i++)
+	{
+		char c = sv.name[i];
+		mapclean[o++] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') ? c : '_';
+	}
+	mapclean[o] = 0;
+	now = time (NULL);
+	tmv = localtime (&now);
+	if (tmv)
+		Com_sprintf (dname, sizeof(dname), "svauto_%04d%02d%02d_%02d%02d%02d_%s",
+			tmv->tm_year + 1900, tmv->tm_mon + 1, tmv->tm_mday,
+			tmv->tm_hour, tmv->tm_min, tmv->tm_sec, mapclean[0] ? mapclean : "map");
+	else
+		Com_sprintf (dname, sizeof(dname), "svauto_%s", mapclean[0] ? mapclean : "map");
+	SV_ServerRecordStart (dname, true);
+}
+
+void SV_AutoRecordOnMapStart (void)
+{
+	if (svs.demofile && sv_autorecord_active)
+	{
+		fclose (svs.demofile);
+		svs.demofile = NULL;
+		sv_autorecord_active = false;
+	}
+	SV_AutoRecordCheckHumans ();
+}
+
+static void SV_ServerRecord_f (void)
+{
+	if (Cmd_Argc() != 2)
+	{
+		Com_Printf ("Purpose: Record a serverdemo of all activity that takes place.\n"
+					"Syntax : serverrecord <demoname>\n"
+					"Example: serverrecord demo1\n", LOG_GENERAL);
+		return;
+	}
+	SV_ServerRecordStart (Cmd_Argv(1), false);
 }
 
 
@@ -2703,6 +2980,7 @@ static void SV_ServerStop_f (void)
 
 	fclose (svs.demofile);
 	svs.demofile = NULL;
+	sv_autorecord_active = false;
 	Com_Printf ("Recording completed, %d bytes written.\n", LOG_GENERAL, len);
 }
 
@@ -2844,20 +3122,51 @@ void SV_WriteClientDemoServerData (client_t *cl)
 	{
 		MSG_BeginWriting(svc_print);
 		MSG_WriteByte(0);
-		MSG_WriteString(va("%d FPS recording\n", cl->settings[CLSET_FPS]));
+		MSG_WriteString(va("%lu FPS recording\n", cl->settings[CLSET_FPS]));
 		MSG_EndWriting(&buf);
 		MSG_BeginWriting(svc_stufftext);
-		MSG_WriteString(va("\177p upd %d 1\n", cl->settings[CLSET_FPS]));
+		MSG_WriteString(va("\177p upd %lu 1\n", cl->settings[CLSET_FPS]));
 		MSG_EndWriting(&buf);
 	}
 #endif
 
 	// configstrings
-	for (i=0 ; i<MAX_CONFIGSTRINGS ; i++)
 	{
-		if (sv.configstrings[i][0])
+		int max_cs = sv.kpx_active ? sv.kpx_caps.max_configstrings : MAX_CONFIGSTRINGS;
+		int max_edicts = sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
+		int prev_proto;
+
+		for (i=0 ; i<max_cs ; i++)
 		{
-			if (buf.cursize + strlen (sv.configstrings[i]) + 32 > buf.maxsize)
+			if (sv.configstrings[i][0])
+			{
+				if (buf.cursize + (int)strlen (sv.configstrings[i]) + 32 > buf.maxsize)
+				{	// write it out
+					len = LittleLong (buf.cursize);
+					fwrite (&len, 4, 1, cl->demofile);
+					fwrite (buf_data, buf.cursize, 1, cl->demofile);
+					buf.cursize = 0;
+				}
+
+				MSG_BeginWriting (svc_configstring);
+				MSG_WriteShort (i);
+				MSG_WriteString (sv.configstrings[i]);
+				MSG_EndWriting (&buf);
+			}
+		}
+
+		// baselines
+		prev_proto = MSG_GetWriteProtocol ();
+		MSG_SetWriteProtocol (cl->protocol);
+		memset (&nullstate, 0, sizeof(nullstate));
+		if (cl->lastlines)
+		for (i=0; i<max_edicts ; i++)
+		{
+			ent = &cl->lastlines[i];
+			if (!ent->number)
+				continue;
+
+			if (buf.cursize + 64 > buf.maxsize)
 			{	// write it out
 				len = LittleLong (buf.cursize);
 				fwrite (&len, 4, 1, cl->demofile);
@@ -2865,38 +3174,11 @@ void SV_WriteClientDemoServerData (client_t *cl)
 				buf.cursize = 0;
 			}
 
-			MSG_BeginWriting (svc_configstring);
-			MSG_WriteShort (i);
-			MSG_WriteString (sv.configstrings[i]);
+			MSG_BeginWriting (svc_spawnbaseline);
+			SV_WriteDeltaEntity (&null_entity_state, ent, true, true, false, 100);
 			MSG_EndWriting (&buf);
 		}
-
-	}
-
-	// baselines
-	memset (&nullstate, 0, sizeof(nullstate));
-	if (cl->lastlines)
-	for (i=0; i<MAX_EDICTS ; i++)
-	{
-		ent = &cl->lastlines[i];
-		if (!ent->number)
-			continue;
-
-		if (buf.cursize + 64 > buf.maxsize)
-		{	// write it out
-			len = LittleLong (buf.cursize);
-			fwrite (&len, 4, 1, cl->demofile);
-			fwrite (buf_data, buf.cursize, 1, cl->demofile);
-			buf.cursize = 0;
-		}
-
-		MSG_BeginWriting (svc_spawnbaseline);		
-#if KINGPIN
-		SV_WriteDeltaEntity (&null_entity_state, ent, true, true, false, 100);
-#else
-		SV_WriteDeltaEntity (&null_entity_state, ent, true, true, cl->protocol, cl->protocol_version);
-#endif
-		MSG_EndWriting (&buf);
+		MSG_SetWriteProtocol (prev_proto);
 	}
 
 	MSG_BeginWriting (svc_stufftext);
@@ -2943,7 +3225,7 @@ void SV_ClientStop_f (void)
 
 	if (!sv_client->demofile)
 	{
-		Com_Printf ("Not recording client %d (%s)\n", LOG_GENERAL, sv_client - svs.clients, sv_client->name);
+		Com_Printf ("Not recording client %d (%s)\n", LOG_GENERAL, (int)(sv_client - svs.clients), sv_client->name);
 		return;
 	}
 
@@ -2952,7 +3234,7 @@ void SV_ClientStop_f (void)
 	fwrite (&len, 4, 1, sv_client->demofile);
 	fclose (sv_client->demofile);
 	sv_client->demofile = NULL;
-	Com_Printf ("Stopped recording client %d (%s)\n", LOG_GENERAL, sv_client - svs.clients, sv_client->name);
+	Com_Printf ("Stopped recording client %d (%s)\n", LOG_GENERAL, (int)(sv_client - svs.clients), sv_client->name);
 }
 
 // MH: begin recording a client demo

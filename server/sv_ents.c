@@ -83,10 +83,10 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 		return;
 	}
 
-	if (from->number >= MAX_EDICTS || from->number < 0)
+	if (from->number >= (sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS) || from->number < 0)
 		Com_Error (ERR_FATAL, "SV_WriteDeltaEntity: Bad 'from' entity number %d", from->number);
 
-	if (to->number >= MAX_EDICTS || to->number < 1)
+	if (to->number >= (sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS) || to->number < 1)
 		Com_Error (ERR_FATAL, "SV_WriteDeltaEntity: Bad 'to' entity number %d", to->number);
 
 // send an update
@@ -266,9 +266,18 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 	}
 	else
 	{
+		int a;
 //		if (to->model_parts[3].modelindex == 255 || (from->model_parts[3].modelindex == 255 && to->model_parts[3].modelindex != from->model_parts[3].modelindex))
 		if (to->model_parts[3].modelindex != from->model_parts[3].modelindex)
 			bits |= U_PART3MODEL;
+		for (a = 0; a < 3; a++)
+		{
+			if (to->model_parts[a].invisible_objects != from->model_parts[a].invisible_objects ||
+				memcmp (&to->model_parts[a].skinnum, &from->model_parts[a].skinnum, sizeof(to->model_parts[a].skinnum)))
+				part_mask |= (1 << a);
+		}
+		if (part_mask)
+			bits |= U_MODELPARTS;
 	}
 #endif
 
@@ -325,9 +334,23 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 	}
 
 #if KINGPIN
-	to_lightbits = SV_PackModelLighting (&to->model_lighting);
-	if (to_lightbits != SV_PackModelLighting (&from->model_lighting))
-		bits |= U_MODELLIGHT;
+	if (MSG_GetWriteProtocol () == PROTOCOL_KPX)
+	{
+		int cnt_to = to->model_lighting.num_dir_lights;
+		int cnt_fr = from->model_lighting.num_dir_lights;
+		if (cnt_to < 0) cnt_to = 0;
+		else if (cnt_to > MAX_MODEL_DIR_LIGHTS) cnt_to = MAX_MODEL_DIR_LIGHTS;
+		if (cnt_fr < 0) cnt_fr = 0;
+		else if (cnt_fr > MAX_MODEL_DIR_LIGHTS) cnt_fr = MAX_MODEL_DIR_LIGHTS;
+		if (cnt_to != cnt_fr || (cnt_to > 0 && memcmp (to->model_lighting.light_indexes, from->model_lighting.light_indexes, (size_t)cnt_to * sizeof(int)) != 0))
+			bits |= U_MODELLIGHT;
+	}
+	else
+	{
+		to_lightbits = SV_PackModelLighting (&to->model_lighting);
+		if (to_lightbits != SV_PackModelLighting (&from->model_lighting))
+			bits |= U_MODELLIGHT;
+	}
 
 	if (to->scale != from->scale)
 		bits |= U_SCALE;
@@ -378,7 +401,12 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 		MSG_WriteByte (to->number);
 
 	if (bits & U_MODEL)
-		MSG_WriteByte (to->modelindex);
+	{
+		if (MSG_GetWriteProtocol () == PROTOCOL_KPX)
+			MSG_WriteShort (to->modelindex);
+		else
+			MSG_WriteByte (to->modelindex);
+	}
 #if !KINGPIN
 	if (bits & U_MODEL2)
 		MSG_WriteByte (to->modelindex2);
@@ -394,13 +422,15 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 	if (bits & U_MODELPARTS)
 	{
 		int a;
+		qboolean custom_player_parts = (to->modelindex == 255 && protocol_version >= 114);
+		int max_part = custom_player_parts ? 3 : MAX_MODEL_PARTS;
 		MSG_WriteByte (part_mask);
-		for (a=0; a<MAX_MODEL_PARTS; a++)
+		for (a=0; a<max_part; a++)
 		{
 			if (part_mask & (1<<a))
 			{
 				int c2 = 0;
-				if (to->model_parts[a].modelindex != from->model_parts[a].modelindex)
+				if (!custom_player_parts && to->model_parts[a].modelindex != from->model_parts[a].modelindex)
 					c2 |= 1;
 				if (to->model_parts[a].invisible_objects != from->model_parts[a].invisible_objects)
 					c2 |= 2;
@@ -408,7 +438,12 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 					c2 |= 4;
 				MSG_WriteByte (c2);
 				if (c2 & 1)
-					MSG_WriteByte (to->model_parts[a].modelindex);
+				{
+					if (MSG_GetWriteProtocol () == PROTOCOL_KPX)
+						MSG_WriteShort (to->model_parts[a].modelindex);
+					else
+						MSG_WriteByte (to->model_parts[a].modelindex);
+				}
 				if (c2 & 2)
 					MSG_WriteByte (to->model_parts[a].invisible_objects);
 				if (c2 & 4)
@@ -426,7 +461,12 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 		}
 	}
 	if (bits & U_PART3MODEL)
-		MSG_WriteByte (to->model_parts[3].modelindex);
+	{
+		if (MSG_GetWriteProtocol () == PROTOCOL_KPX)
+			MSG_WriteShort (to->model_parts[3].modelindex);
+		else
+			MSG_WriteByte (to->model_parts[3].modelindex);
+	}
 #endif
 
 	if (bits & U_FRAME8)
@@ -520,10 +560,40 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 
 #if KINGPIN
 	if (bits & U_SCALE)
-		MSG_WriteByte ((int)((to->scale + 1) * 127));
+	{
+		if (MSG_GetWriteProtocol () == PROTOCOL_KPX)
+		{
+			MSG_WriteFloat (to->scale);
+		}
+		else
+		{
+			int sb = (int)((to->scale + 1.0f) * 127.0f);
+			if (sb < 0)
+				sb = 0;
+			else if (sb > 255)
+				sb = 255;
+			MSG_WriteByte (sb);
+		}
+	}
 
 	if (bits & U_MODELLIGHT)
-		MSG_WriteLong(to_lightbits);
+	{
+		if (MSG_GetWriteProtocol () == PROTOCOL_KPX)
+		{
+			int cnt = to->model_lighting.num_dir_lights, a;
+			if (cnt < 0)
+				cnt = 0;
+			else if (cnt > MAX_MODEL_DIR_LIGHTS)
+				cnt = MAX_MODEL_DIR_LIGHTS;
+			MSG_WriteByte (cnt);
+			for (a = 0; a < cnt; a++)
+				MSG_WriteShort (to->model_lighting.light_indexes[a]);
+		}
+		else
+		{
+			MSG_WriteLong (to_lightbits);
+		}
+	}
 #endif
 }
 
@@ -600,7 +670,7 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 	while (newindex < to->num_entities || oldindex < from_num_entities)
 	{
 		if (newindex >= to->num_entities)
-			newnum = 9999;
+			newnum = 0x7FFFFFFF;
 		else
 		{
 			newent = &cl->entities[(to->first_entity + newindex) & entmask];
@@ -608,7 +678,7 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 		}
 
 		if (oldindex >= from_num_entities)
-			oldnum = 9999;
+			oldnum = 0x7FFFFFFF;
 		else
 		{
 			//Com_Printf ("server: its in old entities!\n");
@@ -756,35 +826,55 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 		pflags |= PS_M_TYPE;
 
 	//r1
-	if (ps->pmove.origin[0] != ops->pmove.origin[0] || ps->pmove.origin[1] != ops->pmove.origin[1])
+	if (client->protocol == PROTOCOL_KPX)
 	{
-		if (!enhanced)
-			extraflags |= EPS_PMOVE_ORIGIN2;
-
-		pflags |= PS_M_ORIGIN;
-	}
-
-	if (ps->pmove.origin[2] != ops->pmove.origin[2])
-	{
-		if (!enhanced)
+		if (to->kpx_pm_origin[0] != (from ? from->kpx_pm_origin[0] : 0)
+			|| to->kpx_pm_origin[1] != (from ? from->kpx_pm_origin[1] : 0)
+			|| to->kpx_pm_origin[2] != (from ? from->kpx_pm_origin[2] : 0))
+		{
 			pflags |= PS_M_ORIGIN;
-		extraflags |= EPS_PMOVE_ORIGIN2;
-	}
-
-	//r1
-	if (ps->pmove.velocity[0] != ops->pmove.velocity[0] || ps->pmove.velocity[1] != ops->pmove.velocity[1])
-	{
-		if (!enhanced)
-			extraflags |= EPS_PMOVE_VELOCITY2;
-
-		pflags |= PS_M_VELOCITY;
-	}
-
-	if (ps->pmove.velocity[2] != ops->pmove.velocity[2])
-	{
-		if (!enhanced)
+			extraflags |= EPS_PMOVE_ORIGIN2;
+		}
+		if (to->kpx_pm_velocity[0] != (from ? from->kpx_pm_velocity[0] : 0)
+			|| to->kpx_pm_velocity[1] != (from ? from->kpx_pm_velocity[1] : 0)
+			|| to->kpx_pm_velocity[2] != (from ? from->kpx_pm_velocity[2] : 0))
+		{
 			pflags |= PS_M_VELOCITY;
-		extraflags |= EPS_PMOVE_VELOCITY2;
+			extraflags |= EPS_PMOVE_VELOCITY2;
+		}
+	}
+	else
+	{
+		if (ps->pmove.origin[0] != ops->pmove.origin[0] || ps->pmove.origin[1] != ops->pmove.origin[1])
+		{
+			if (!enhanced)
+				extraflags |= EPS_PMOVE_ORIGIN2;
+
+			pflags |= PS_M_ORIGIN;
+		}
+
+		if (ps->pmove.origin[2] != ops->pmove.origin[2])
+		{
+			if (!enhanced)
+				pflags |= PS_M_ORIGIN;
+			extraflags |= EPS_PMOVE_ORIGIN2;
+		}
+
+		//r1
+		if (ps->pmove.velocity[0] != ops->pmove.velocity[0] || ps->pmove.velocity[1] != ops->pmove.velocity[1])
+		{
+			if (!enhanced)
+				extraflags |= EPS_PMOVE_VELOCITY2;
+
+			pflags |= PS_M_VELOCITY;
+		}
+
+		if (ps->pmove.velocity[2] != ops->pmove.velocity[2])
+		{
+			if (!enhanced)
+				pflags |= PS_M_VELOCITY;
+			extraflags |= EPS_PMOVE_VELOCITY2;
+		}
 	}
 
 	if (ps->pmove.pm_time != ops->pmove.pm_time)
@@ -1057,31 +1147,55 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 
 	if (pflags & PS_M_ORIGIN)
 	{
-		MSG_WriteShort (ps->pmove.origin[0]);
-		MSG_WriteShort (ps->pmove.origin[1]);
+		if (client->protocol == PROTOCOL_KPX)
+		{
+			MSG_WriteLong (to->kpx_pm_origin[0]);
+			MSG_WriteLong (to->kpx_pm_origin[1]);
+			MSG_WriteLong (to->kpx_pm_origin[2]);
+		}
+		else
+		{
+			MSG_WriteShort (ps->pmove.origin[0]);
+			MSG_WriteShort (ps->pmove.origin[1]);
+		}
 	}
 
 	//r1
-	if (extraflags & EPS_PMOVE_ORIGIN2)
-		MSG_WriteShort (ps->pmove.origin[2]);
+	if (client->protocol != PROTOCOL_KPX)
+	{
+		if (extraflags & EPS_PMOVE_ORIGIN2)
+			MSG_WriteShort (ps->pmove.origin[2]);
 #ifndef NPROFILE
-	else if (pflags & PS_M_ORIGIN)
-		svs.proto35BytesSaved += 2;
+		else if (pflags & PS_M_ORIGIN)
+			svs.proto35BytesSaved += 2;
 #endif
+	}
 
 	if (pflags & PS_M_VELOCITY)
 	{
-		MSG_WriteShort (ps->pmove.velocity[0]);
-		MSG_WriteShort (ps->pmove.velocity[1]);
+		if (client->protocol == PROTOCOL_KPX)
+		{
+			MSG_WriteLong (to->kpx_pm_velocity[0]);
+			MSG_WriteLong (to->kpx_pm_velocity[1]);
+			MSG_WriteLong (to->kpx_pm_velocity[2]);
+		}
+		else
+		{
+			MSG_WriteShort (ps->pmove.velocity[0]);
+			MSG_WriteShort (ps->pmove.velocity[1]);
+		}
 	}
 
 	//r1
-	if (extraflags & EPS_PMOVE_VELOCITY2)
-		MSG_WriteShort (ps->pmove.velocity[2]);
+	if (client->protocol != PROTOCOL_KPX)
+	{
+		if (extraflags & EPS_PMOVE_VELOCITY2)
+			MSG_WriteShort (ps->pmove.velocity[2]);
 #ifndef NPROFILE
-	else if (pflags & PS_M_VELOCITY)
-		svs.proto35BytesSaved += 2;
+		else if (pflags & PS_M_VELOCITY)
+			svs.proto35BytesSaved += 2;
 #endif
+	}
 
 	if (pflags & PS_M_TIME)
 		MSG_WriteByte (ps->pmove.pm_time);
@@ -1137,7 +1251,10 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 
 	if (pflags & PS_WEAPONINDEX)
 	{
-		MSG_WriteByte (ps->gunindex);
+		if (client->protocol == PROTOCOL_KPX)
+			MSG_WriteShort (ps->gunindex);
+		else
+			MSG_WriteByte (ps->gunindex);
 #if KINGPIN
 		{
 			int i;
@@ -1155,7 +1272,12 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 						c2 |= 4;
 					MSG_WriteByte (c2);
 					if (c2 & 1)
-						MSG_WriteByte (ps->model_parts[i].modelindex);
+					{
+						if (client->protocol == PROTOCOL_KPX)
+							MSG_WriteShort (ps->model_parts[i].modelindex);
+						else
+							MSG_WriteByte (ps->model_parts[i].modelindex);
+					}
 					if (c2 & 2)
 						MSG_WriteByte (ps->model_parts[i].invisible_objects);
 					if (c2 & 4)
@@ -1179,7 +1301,10 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 
 	if (pflags & PS_WEAPONFRAME)
 	{
-		MSG_WriteByte (ps->gunframe);
+		if (client->protocol == PROTOCOL_KPX)
+			MSG_WriteShort (ps->gunframe);
+		else
+			MSG_WriteByte (ps->gunframe);
 	}
 #ifndef NPROFILE
 	else if (extraflags & (EPS_GUNOFFSET | EPS_GUNANGLES))
@@ -1390,6 +1515,9 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 	client_frame_t		*frame, *oldframe;
 	int					lastframe, framenum;
 	int					extraDataIndex, extraflags, serverByteIndex;
+	int					prev_proto;
+	const sv_codec_t	*codec = SV_Codec_ForClient (client);
+	uint32				max_vis = (uint32)codec->max_visible_entities;
 
 	framenum = sv.randomframe;
 	framenum += sv.framenum / client->framediv; // MH: use client's framenum divisor
@@ -1422,7 +1550,7 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 	{	// we have a valid message to delta from
 		oldframe = &client->frames[client->lastframe & UPDATE_MASK];
 		// MH: check that we still have the old frame's entities
-		if (frame->first_entity - oldframe->first_entity > client->num_entities - 128 // same check that the client will do
+		if (frame->first_entity - oldframe->first_entity > client->num_entities - max_vis
 			|| client->next_entities - oldframe->first_entity > client->num_entities - client->invalid_entities)
 		{
 			oldframe = NULL;
@@ -1484,27 +1612,20 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 	SZ_WriteByte (msg, frame->areabytes);
 	SZ_Write (msg, frame->areabits, frame->areabytes);
 
+	prev_proto = MSG_GetWriteProtocol ();
+	MSG_SetWriteProtocol (client->protocol);
+
 	// delta encode the playerstate
 	extraflags = SV_WritePlayerstateToClient (oldframe, frame, msg, client);
 
-#if !KINGPIN
-	//HOLY CHRIST
-	if (client->protocol == PROTOCOL_R1Q2)
-	{
-		msg->data[serverByteIndex] = svc_frame + ((extraflags & 0xF0) << 1);
-		msg->data[extraDataIndex] = client->surpressCount + ((extraflags & 0x0F) << 4);
-	}
-	else
-#endif
-	{
-		msg->data[serverByteIndex] = svc_frame;
-		msg->data[extraDataIndex] = client->surpressCount;
-	}
+	msg->data[serverByteIndex] = svc_frame;
+	msg->data[extraDataIndex] = client->surpressCount;
 
 	client->surpressCount = 0;
 
 	// delta encode the entities
 	SV_EmitPacketEntities (client, oldframe, frame, msg);
+	MSG_SetWriteProtocol (prev_proto);
 } 
 
 
@@ -1516,7 +1637,39 @@ Build a client frame structure
 =============================================================================
 */
 
-static byte		fatpvs[65536/8];	// 32767 is MAX_MAP_LEAFS
+static byte		*fatpvs;
+static int		fatpvs_cap;
+
+static sv_tick_ent_t	*sv_tick_ents = NULL;
+static int				sv_tick_ents_cap = 0;
+static int				sv_tick_ents_count = 0;
+static int				sv_tick_ents_frame = -1;
+static int				sv_tick_ents_spawncount = -1;
+static qboolean			sv_tick_team_outline_pvs = false;
+
+void SV_PurgeTickEntities (void)
+{
+	free (sv_tick_ents);
+	sv_tick_ents = NULL;
+	sv_tick_ents_cap = 0;
+	sv_tick_ents_count = 0;
+	sv_tick_ents_frame = -1;
+}
+
+void SV_Ents_PurgeTransient (void)
+{
+	free (fatpvs);
+	fatpvs = NULL;
+	fatpvs_cap = 0;
+	SV_PurgeTickEntities ();
+}
+
+const sv_tick_ent_t *SV_GetTickEntities (int *out_count)
+{
+	if (out_count)
+		*out_count = sv_tick_ents_count;
+	return sv_tick_ents;
+}
 
 /*
 ============
@@ -1545,6 +1698,17 @@ static void SV_FatPVS (vec3_t org)
 	if (count < 1)
 		Com_Error (ERR_FATAL, "SV_FatPVS: count < 1");
 	longs = (CM_NumClusters+31)>>5;
+	if (longs < 1)
+		longs = 1;
+	if ((longs << 2) > fatpvs_cap)
+	{
+		int		newcap = (longs << 2);
+		byte	*p = (byte *)realloc (fatpvs, (size_t)newcap);
+		if (!p)
+			Com_Error (ERR_FATAL, "SV_FatPVS: out of memory");
+		fatpvs = p;
+		fatpvs_cap = newcap;
+	}
 
 	// convert leafs to clusters
 	for (i=0 ; i<count ; i++)
@@ -1780,6 +1944,207 @@ static qboolean SV_CheckPlayerVisible(client_t *viewer, vec3_t start, const edic
 	return false;
 }
 
+#ifdef KPX_ENABLE_VISUAL_ARMOR
+static unsigned int SV_ArmorWearCodeFromStat (int raw)
+{
+	int	v, base;
+
+	if (raw > 0 && raw < 1024)
+	{
+		v = raw;
+		base = 1;
+	}
+	else if (raw > 1024 && raw < 2000)
+	{
+		v = raw - 1024;
+		base = 4;
+	}
+	else
+		return 0;
+
+	if (v >= 67)
+		return (unsigned int)base;
+	if (v >= 34)
+		return (unsigned int)(base + 1);
+	return (unsigned int)(base + 2);
+}
+#endif
+
+static int SV_TeamFromSkinString (const char *skin_cs)
+{
+	const char	*p, *slash;
+	const char	*body, *legs;
+
+	if (!skin_cs || !skin_cs[0])
+		return 0;
+	p = strchr (skin_cs, '\\');
+	if (!p)
+		return 0;
+	slash = strchr (p + 1, '/');
+	if (!slash || strlen (slash) < 12)
+		return 0;
+
+	body = slash + 5;
+	legs = slash + 9;
+
+	if (legs[0] == '0' && legs[1] == '5' && legs[2] >= '6' && legs[2] <= '8')
+		return 1;
+	if (legs[0] == '0' && legs[1] == '3' && legs[2] >= '0' && legs[2] <= '3')
+		return 2;
+	if (body[0] == '0' && body[1] == '5' && body[2] >= '6' && body[2] <= '8')
+		return 1;
+	if (body[0] == '0' && body[1] == '9' && body[2] == '1')
+		return 1;
+	if (body[0] == '0' && body[1] == '3' && (body[2] == '0' || body[2] == '1' || body[2] == '2' || body[2] == '5'))
+		return 2;
+	return 0;
+}
+
+/*
+=============
+SV_PrepareTickEntities
+
+Build the shared canonical per-tick entity prep table ONCE before iterating
+over clients in SV_SendClientMessages (~32 KB for 1024 active edicts).
+=============
+*/
+void SV_PrepareTickEntities (void)
+{
+	int			e, num_edicts, max_cl, cs_ps;
+	qboolean	is_crash_srv, teamplay_on;
+#ifdef KPX_ENABLE_VISUAL_ARMOR
+	qboolean	visual_armor_on;
+#endif
+
+	if (sv.state != ss_game || !ge || !ge->edicts || !maxclients)
+	{
+		sv_tick_ents_count = 0;
+		return;
+	}
+
+	if (sv_tick_ents_frame == sv.framenum && sv_tick_ents_spawncount == svs.spawncount && sv_tick_ents)
+		return;
+
+	num_edicts = ge->num_edicts;
+	if (num_edicts < 1)
+	{
+		sv_tick_ents_count = 0;
+		return;
+	}
+
+	if (num_edicts > sv_tick_ents_cap)
+	{
+		int newcap = (num_edicts + 255) & ~255;
+		sv_tick_ent_t *grown = (sv_tick_ent_t *)realloc (sv_tick_ents, (size_t)newcap * sizeof(sv_tick_ent_t));
+		if (!grown)
+			Com_Error (ERR_FATAL, "SV_PrepareTickEntities: out of memory (%d)", newcap);
+		sv_tick_ents = grown;
+		sv_tick_ents_cap = newcap;
+	}
+
+	is_crash_srv = (Q_strncasecmp (Cvar_VariableString ("game"), "crash", 5) == 0) ? true : false;
+	sv_tick_team_outline_pvs = is_crash_srv
+		? (Cvar_VariableValue ("crash_team_outline") != 0.0f)
+		: (Cvar_VariableValue ("sv_team_outline") != 0.0f);
+#ifdef KPX_ENABLE_VISUAL_ARMOR
+	visual_armor_on = (Cvar_VariableValue ("sv_visual_armor") != 0.0f) ? true : false;
+#endif
+	teamplay_on = (!is_crash_srv && Cvar_VariableValue ("teamplay") != 0.0f) ? true : false;
+	max_cl = maxclients->intvalue;
+	cs_ps = sv.kpx_active ? (int)sv.kpx_caps.cs_playerskins : CS_PLAYERSKINS;
+
+	memset (&sv_tick_ents[0], 0, sizeof(sv_tick_ents[0]));
+	sv_tick_ents[0].skip_all = 1;
+
+	for (e = 1; e < num_edicts; e++)
+	{
+		edict_t			*ent = EDICT_NUM (e);
+		sv_tick_ent_t	*te = &sv_tick_ents[e];
+		uint32			rf2_fb = 0;
+		uint32			tbit = (uint32)ent->s.renderfx2 & (RF2_TEAM1 | RF2_TEAM2);
+
+		te->skip_all = 0;
+		te->is_player = 0;
+		te->alive_player = 0;
+		te->team = 0;
+		te->rf2_fallback = 0;
+		te->team_bit = tbit;
+		FastVectorCopy (ent->absmin, te->absmin);
+		FastVectorCopy (ent->absmax, te->absmax);
+
+		if (ent->svflags & SVF_NOCLIENT)
+		{
+			te->skip_all = 1;
+			continue;
+		}
+		if (!ent->inuse && sv_entity_inuse_hack->intvalue)
+		{
+			te->skip_all = 1;
+			continue;
+		}
+
+		if (e <= max_cl && ent->inuse && ent->client)
+		{
+			te->is_player = 1;
+			if (ent->client->ps.stats[STAT_HEALTH] > 0)
+			{
+				te->alive_player = 1;
+				if (ent->s.modelindex == 255 || ent->s.num_parts > 0)
+				{
+#ifdef KPX_ENABLE_VISUAL_ARMOR
+					if (visual_armor_on
+						&& ((uint32)ent->s.renderfx2 & (RF2_ARMOR_HEAD_MASK | RF2_ARMOR_BODY_MASK | RF2_ARMOR_LEGS_MASK)) == 0)
+					{
+						unsigned int ah = SV_ArmorWearCodeFromStat (ent->client->ps.stats[STAT_ARMOR1]);
+						unsigned int ab = SV_ArmorWearCodeFromStat (ent->client->ps.stats[STAT_ARMOR2]);
+						unsigned int al = SV_ArmorWearCodeFromStat (ent->client->ps.stats[STAT_ARMOR3]);
+						if (ah || ab || al)
+						{
+							rf2_fb |= (ah << RF2_ARMOR_HEAD_SHIFT)
+								| (ab << RF2_ARMOR_BODY_SHIFT)
+								| (al << RF2_ARMOR_LEGS_SHIFT);
+						}
+					}
+#endif
+					if (teamplay_on && tbit == 0)
+					{
+						int t = 0;
+						if (svs.game_features & GMF_CLIENTTEAM)
+							t = ent->client->team;
+						if (t != 1 && t != 2 && sv.configstrings)
+							t = SV_TeamFromSkinString (sv.configstrings[cs_ps + (e - 1)]);
+						if (t == 1)
+						{
+							rf2_fb |= RF2_TEAM1;
+							tbit = RF2_TEAM1;
+							te->team = 1;
+						}
+						else if (t == 2)
+						{
+							rf2_fb |= RF2_TEAM2;
+							tbit = RF2_TEAM2;
+							te->team = 2;
+						}
+					}
+				}
+			}
+			if (!te->team)
+			{
+				if (tbit & RF2_TEAM1)
+					te->team = 1;
+				else if (tbit & RF2_TEAM2)
+					te->team = 2;
+			}
+			te->rf2_fallback = rf2_fb;
+			te->team_bit = tbit;
+		}
+	}
+
+	sv_tick_ents_count = num_edicts;
+	sv_tick_ents_frame = sv.framenum;
+	sv_tick_ents_spawncount = svs.spawncount;
+}
+
 /*
 =============
 SV_BuildClientFrame
@@ -1796,6 +2161,10 @@ void SV_BuildClientFrame (client_t *client)
 	const edict_t			*clent;
 	client_frame_t			*frame;
 	entity_state_t			*state;
+	const sv_codec_t		*codec;
+	int						max_vis, collect_cap, max_edicts, es_cap;
+	uint32					cl_team_bit;
+	qboolean				allow_outline;
 
 	int						l;
 	int						clientarea, clientcluster;
@@ -1815,11 +2184,22 @@ void SV_BuildClientFrame (client_t *client)
 	// MH: was hidden in the last frame?
 	byte					was_hidden;
 	uint32					entmask;
-	uint64					prev_vis[(MAX_EDICTS + 63) / 64];
+	uint64					prev_vis[(KPX_DEFAULT_MAX_EDICTS + 63) / 64];
 
 	clent = client->edict;
 	if (!clent->client || !client->entity_state)
 		return;		// not in game yet
+
+	codec = SV_Codec_ForClient (client);
+	max_vis = codec->max_visible_entities;
+	collect_cap = (max_vis == 128) ? 192 : (max_vis + 64);
+	max_edicts = sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
+	if (max_edicts > KPX_DEFAULT_MAX_EDICTS)
+		max_edicts = KPX_DEFAULT_MAX_EDICTS;
+	es_cap = client->entity_state_count > 0 ? client->entity_state_count : MAX_EDICTS;
+
+	/* Ensure shared per-tick prep array is populated for this frame */
+	SV_PrepareTickEntities ();
 
 	entmask = client->num_entities - 1;
 
@@ -1831,13 +2211,13 @@ void SV_BuildClientFrame (client_t *client)
 	frame = &client->frames[framenum & UPDATE_MASK];
 
 	// O(1) lookup bitset for entities visible in the previous frame
-	memset (prev_vis, 0, sizeof(prev_vis));
+	memset (prev_vis, 0, (size_t)((max_edicts + 63) / 64) * sizeof(uint64));
 	{
 		client_frame_t *oldframe = &client->frames[(framenum - 1) & UPDATE_MASK];
 		for (i = 0; i < oldframe->num_entities; i++)
 		{
 			int oldnum = client->entities[(oldframe->first_entity + i) & entmask].number;
-			if ((unsigned)oldnum < MAX_EDICTS)
+			if ((unsigned)oldnum < (unsigned)max_edicts)
 				prev_vis[oldnum >> 6] |= (uint64)1ULL << (oldnum & 63);
 		}
 	}
@@ -1845,9 +2225,10 @@ void SV_BuildClientFrame (client_t *client)
 	frame->senttime = curtime; // save it for ping calc later (MH: using wall clock (not server time))
 
 	// find the client's PVS
+	SV_GetClientPmoveEx (clent, frame->kpx_pm_origin, frame->kpx_pm_velocity);
 	for (i=0 ; i<3 ; i++)
 	{
-			org[i] = clent->client->ps.pmove.origin[i]*0.125f + clent->client->ps.viewoffset[i];
+		org[i] = frame->kpx_pm_origin[i]*0.125f + clent->client->ps.viewoffset[i];
 	}
 
 	leafnum = CM_PointLeafnum (org);
@@ -1877,8 +2258,15 @@ void SV_BuildClientFrame (client_t *client)
 	if ((svs.game_features & GMF_CLIENTNUM) && clent->client->clientNum >= 0 && sv_antilag->intvalue && sv_antilagspec->intvalue)
 		AntiLag_Start(EDICT_NUM(clent->client->clientNum + 1), true);
 
-	for (e=1 ; e<ge->num_edicts ; e++)
+	allow_outline = (codec->allow_team_outline_pvs && client->has_kpxopts && sv_tick_team_outline_pvs) ? true : false;
+	cl_team_bit = (uint32)clent->s.renderfx2 & (RF2_TEAM1 | RF2_TEAM2);
+	if (!cl_team_bit && clent->s.number > 0 && clent->s.number < sv_tick_ents_count)
+		cl_team_bit = sv_tick_ents[clent->s.number].team_bit;
+
+	for (e=1 ; e<ge->num_edicts && e<es_cap ; e++)
 	{
+		qboolean keep_team_outline = false;
+		const sv_tick_ent_t *te = (e < sv_tick_ents_count) ? &sv_tick_ents[e] : NULL;
 		ent = EDICT_NUM(e);
 
 		// MH: was hidden in the last frame?
@@ -1886,17 +2274,12 @@ void SV_BuildClientFrame (client_t *client)
 		client->entity_state[e].hidden = 0;
 
 		// ignore ents without visible models
-		if (ent->svflags & SVF_NOCLIENT)
+		if (te ? te->skip_all : ((ent->svflags & SVF_NOCLIENT) != 0))
 			continue;
 
 		// ignore ents without visible models unless they have an effect
-#if KINGPIN
 		if (!ent->s.modelindex && !ent->s.num_parts && !ent->s.effects && !ent->s.sound
 			&& !ent->s.event && !client->entity_state[e].event && !client->entity_state[e].muzzleflash)
-#else
-		if (!ent->s.modelindex && !ent->s.effects && !ent->s.sound
-			&& !ent->s.event && !client->entity_state[e].event && !client->entity_state[e].muzzleflash)
-#endif
 			continue;
 
 		if (!ent->inuse)
@@ -1908,8 +2291,15 @@ void SV_BuildClientFrame (client_t *client)
 				continue;
 		}
 
+		// KPX: replicate alive same-team teammates across PVS walls ONLY for KPX clients with kpxopts=1
+		if (allow_outline && cl_team_bit && ent != clent && te && te->alive_player
+			&& ent->solid == SOLID_BBOX && te->team_bit == cl_team_bit)
+		{
+			keep_team_outline = true;
+		}
+
 		// ignore if not touching a PV leaf
-		if (ent != clent)
+		if (ent != clent && !keep_team_outline)
 		{
 			// check area
 			if (!CM_AreasConnected (clientarea, ent->areanum))
@@ -1986,8 +2376,8 @@ void SV_BuildClientFrame (client_t *client)
 				visible = false;
 		}
 
-		// MH: exclude entities that shouldn't be visible, except for spectators
-		if (visible && sv_antiwallhack->intvalue > 0 && !(sv_antiwallhack->intvalue == 1 && !ent->client)
+		// MH: exclude entities that shouldn't be visible, except for spectators (KPX: keep same-team wall-outline teammates)
+		if (visible && !keep_team_outline && sv_antiwallhack->intvalue > 0 && !(sv_antiwallhack->intvalue == 1 && !ent->client)
 			&& clent != ent && !(clent->svflags & SVF_NOCLIENT) && ent->solid != SOLID_BSP && ent->solid != SOLID_NOT
 			&& !((ent->svflags & SVF_DEADMONSTER) && !was_hidden)) // MH: keep dead bodies because their bbox may be too small
 		{
@@ -2057,6 +2447,10 @@ void SV_BuildClientFrame (client_t *client)
 		}
 
 		*state = ent->s;
+
+		// KPX: apply precomputed RF2_TEAM* / RF2_ARMOR_* fallback bits for KPX clients
+		if (visible && te && te->rf2_fallback && codec->keep_rf2_high_bits && client->has_kpxopts)
+			state->renderfx2 |= (int)te->rf2_fallback;
 
 		// apply virtual eyecam antilag origin (or skip hidden) without SV_LinkEdict
 		if (e <= maxclients->intvalue && AntiLag_IsActive())
@@ -2143,6 +2537,10 @@ hidemodel:
 		if (client->protocol_version <= 121 && client->patched < 4 && (state->effects & EF_COLOR_SHELL) && (state->renderfx2 & RF2_MONEYBAG))
 			state->renderfx2 &= ~RF2_MONEYBAG;
 
+		// Protocol boundary adapter: strip RF2 high bits & clamp scale for legacy clients
+		if (codec->sanitize_entity_state)
+			codec->sanitize_entity_state (client, state);
+
 		// MH: underwater sound (cached index per map)
 		if (sv_underwater_sound->intvalue && (ent == clent || ((svs.game_features & GMF_CLIENTNUM) && e == clent->client->clientNum + 1))
 			 && (clent->client->ps.rdflags & RDF_UNDERWATER) && state->sound != sv.snd_fry)
@@ -2155,13 +2553,13 @@ hidemodel:
 
 		client->next_entities++;
 
-		// MH: get up to 192 entities and then reduce to 128 afterwards
-		if (++frame->num_entities == 192)
+		// Gather up to collect_cap entities and prioritize down to codec->max_visible_entities
+		if (++frame->num_entities == collect_cap)
 			break;
 	}
 
 	// MH: add any hidden entities
-	for (i = 0; i < MAX_HIDDEN_ENTITIES && frame->num_entities < 192; i++)
+	for (i = 0; i < MAX_HIDDEN_ENTITIES && frame->num_entities < collect_cap; i++)
 	{
 		if (client->hidden_entities[i].framenum == sv.framenum)
 		{
@@ -2185,7 +2583,7 @@ hidemodel:
 			client->next_entities++;
 			frame->num_entities++;
 			// transfer any muzzleflash to the new entity
-			if (client->entity_state[e].muzzleflash)
+			if (client->entity_state[e].muzzleflash && state->number < es_cap)
 			{
 				if (!client->entity_state[state->number].muzzleflash && !client->entity_state[state->number].event)
 					SV_MarkDirtyEntityState (client, state->number);
@@ -2200,16 +2598,20 @@ hidemodel:
 	if (client->invalid_entities < 0)
 		client->invalid_entities = 0;
 
-	// MH: reduce entities to 128 by removing the most distant (preferably behind)
-	if (frame->num_entities > 128)
+	// MH: reduce entities to codec->max_visible_entities (128 legacy / 192 KPX P32 / 512 KPX P33) by removing the most distant
+	if (frame->num_entities > max_vis)
 	{
 		struct
 		{
 			int index;
 			float dist;
-		} sorted[192 - 128];
+		} sorted[64];
+		int excess = frame->num_entities - max_vis;
 		int j, k;
 		vec3_t front, v;
+
+		if (excess > 64)
+			excess = 64;
 		AngleVectors(clent->client->ps.viewangles, front, NULL, NULL);
 		for (k = i = 0; i < frame->num_entities; i++)
 		{
@@ -2240,12 +2642,12 @@ hidemodel:
 			for (j = k; j > 0; j--)
 				if (sorted[j - 1].dist >= d)
 					break;
-			if (j < frame->num_entities - 128)
+			if (j < excess)
 			{
-				if (k < frame->num_entities - 128)
+				if (k < excess)
 					k++;
 				if (j < k - 1)
-					memmove(&sorted[j + 1], &sorted[j], (k - 1 - j) * sizeof(sorted[0]));
+					memmove(&sorted[j + 1], &sorted[j], (size_t)(k - 1 - j) * sizeof(sorted[0]));
 				sorted[j].index = i;
 				sorted[j].dist = d;
 			}
@@ -2267,7 +2669,7 @@ hidemodel:
 		for (i = 0; i < client->num_dirty_ents; i++)
 		{
 			e = client->dirty_ents[i];
-			if (e < ge->max_edicts)
+			if (e < es_cap)
 			{
 				if (client->entity_state[e].muzzleflash)
 				{
@@ -2282,7 +2684,7 @@ hidemodel:
 	}
 	else
 	{
-		for (e = 0; e < ge->max_edicts; e++)
+		for (e = 0; e < es_cap; e++)
 		{
 			if (client->entity_state[e].muzzleflash)
 			{
@@ -2308,16 +2710,20 @@ Used for recording footage for merged or assembled demos
 */
 void SV_RecordDemoMessage (void)
 {
-	int			e;
+	static byte	kpx_demo_buf[KPX_MAX_MSGLEN];
+	int			e, prev_proto;
 	edict_t		*ent;
 	sizebuf_t	buf;
-	byte		buf_data[32768];
+	byte		std_buf[32768];
 	int			len;
 
 	if (!svs.demofile)
 		return;
 
-	SZ_Init (&buf, buf_data, sizeof(buf_data));
+	if (sv.kpx_active)
+		SZ_Init (&buf, kpx_demo_buf, sizeof(kpx_demo_buf));
+	else
+		SZ_Init (&buf, std_buf, sizeof(std_buf));
 
 	// write a frame message that doesn't contain a player_state_t
 	SZ_WriteByte (&buf, svc_frame);
@@ -2325,6 +2731,8 @@ void SV_RecordDemoMessage (void)
 
 	SZ_WriteByte (&buf, svc_packetentities);
 
+	prev_proto = MSG_GetWriteProtocol ();
+	MSG_SetWriteProtocol (sv.kpx_active ? PROTOCOL_KPX : PROTOCOL_ORIGINAL);
 	e = 1;
 	ent = EDICT_NUM(e);
 	while (e < ge->num_edicts) 
@@ -2332,25 +2740,17 @@ void SV_RecordDemoMessage (void)
 		// ignore ents without visible models unless they have an effect
 		if (ent->inuse &&
 			ent->s.number && 
-#if KINGPIN
-//			ent->client &&
 			(ent->s.modelindex || ent->s.effects || ent->s.sound || ent->s.event || ent->s.num_parts) && 
-#else
-			(ent->s.modelindex || ent->s.effects || ent->s.sound || ent->s.event) && 
-#endif
 			!(ent->svflags & SVF_NOCLIENT))
 		{
-#if KINGPIN
 			SV_WriteDeltaEntity (&null_entity_state, &ent->s, false, true, false, 100);
-#else
-			SV_WriteDeltaEntity (&null_entity_state, &ent->s, false, true, PROTOCOL_ORIGINAL, 0);
-#endif
 			MSG_EndWriting (&buf);
 		}
 
 		e++;
 		ent = EDICT_NUM(e);
 	}
+	MSG_SetWriteProtocol (prev_proto);
 
 	SZ_WriteShort (&buf, 0);		// end of packetentities
 

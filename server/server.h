@@ -101,16 +101,24 @@ typedef struct
 	int			framenum;
 
 	char		name[MAX_QPATH];			// map name, or cinematic name
-	struct cmodel_s		*models[MAX_MODELS];
+	struct cmodel_s		**models;
 
-	char		configstrings[MAX_CONFIGSTRINGS][MAX_QPATH];
+	char		(*configstrings)[MAX_QPATH];
 #if KINGPIN
-	// MH: downloadable files
-	char		dlconfigstrings[MAX_IMAGES][MAX_QPATH];
+	// MH: downloadable files (kept contiguous immediately after configstrings)
+	char		(*dlconfigstrings)[MAX_QPATH];
 
 	// MH: standing in lava/slime sound index
 	int			snd_fry;
 #endif
+	qboolean	kpx_active;
+	kpx_caps_t	kpx_caps;
+	char		kpx_reason[64];
+	entity_state_t	*kpx_baselines;
+	uint32		map_boot_time;				// curtime when current map finished spawning
+	int			ibsp_lightmap_bytes;		// cached IBSP LUMP_LIGHTING size for legacy compat
+	int			ibsp_num_faces;
+	int			ibsp_num_verts;
 
 	//r1: pointer now (since each client now has their own set) - this avoids
 	//having a stupid 17mb [MAX_CLIENTS][MAX_EDICTS] array.
@@ -160,6 +168,8 @@ typedef struct
 	int					areabytes;
 	byte				areabits[MAX_MAP_AREAS/8];		// portalarea visibility bits
 	player_state_t 	ps;
+	int					kpx_pm_origin[3];
+	int					kpx_pm_velocity[3];
 	int					num_entities;
 	int					first_entity;		// into the circular sv_packet_entities[]
 	int					senttime;			// for ping calculations
@@ -265,9 +275,18 @@ typedef struct client_s
 	int				downloadpos;		// MH: download position
 	int				downloadrate;		// MH: download rate (KB/s)
 	float			downloadtokens;		// MH: download tokens (to enforce rate)
+	int				downloadtoken_time;	// KPX: curtime of last millisecond download token refill
 	download_t		*downloadcache;		// MH: compressed/cached file
 	qboolean		downloadpak;		// MH: download is a pak
 	qboolean		has_xdownload;		// MH: svc_xdownload is supported
+	qboolean		has_modstack;		// Joyeuse: client supports modstack & @moddir downloads
+	qboolean		has_vote_proto;		// KPX: client sent "vote=1"
+	qboolean		has_vote_mapcat;	// KPX: client sent "vmapcat=1" or "\x7fp vmaps 2"
+	qboolean		has_kpxopts;		// KPX: client sent "kpxopts=1" (synced server options & "\x7Fp" visuals)
+	qboolean		kpx_advertised;		// KPX: one-time sv_kpx_advertise notice already sent
+	int				vote_map_cursor;	// KPX: incremental vote maplist streaming cursor (-1 = idle)
+	unsigned int	vote_map_req_hash;	// KPX: client's cached maplist CRC32
+	const struct sv_codec_s *codec;		// Protocol boundary adapter (legacy / MH / KPX1 P32 / KPX1 P33)
 #else
 	//r1: compress downloads?
 	qboolean		downloadCompressed;
@@ -357,6 +376,7 @@ typedef struct client_s
 		byte		hidden;				// hidden by sv_antiwallhack: 1=model removed, 2=entity removed
 		vec3_t		hidden_origin;		// hidden origin
 	} *entity_state;
+	int				entity_state_count;
 
 	// MH: entities hidden by sv_antiwallhack
 #define MAX_HIDDEN_ENTITIES 32
@@ -379,7 +399,7 @@ typedef struct client_s
 	int				new_entities;
 
 	// MH: last layout message (to avoid sending duplicates)
-	char			layout[1024];
+	char			layout[KPX_MAX_LAYOUT];
 	int				layout_unreliable;
 
 	// MH: cl_maxfps cvar value
@@ -518,6 +538,14 @@ typedef struct
 #endif
 
 	int					game_features;
+	qboolean			kpx_game_ex;
+	int					kpx_client_pmove_ex_offset;
+	void				(EXPORT *kpx_set_level_mode) (qboolean kpx_active, const kpx_game_limits_t *limits);
+	kpx_game_limits_t	kpx_ext_limits;
+	kpx_game_limits_t	kpx_stock_limits;
+	kpx_caps_t			kpx_caps;
+	uint32				last_human_disconnect_time;
+	qboolean			idle_active;
 } server_static_t;
 
 extern	cvar_t	*sv_ratelimit_status;
@@ -697,6 +725,15 @@ void SV_WriteClientdataToMessage (client_t *client, sizebuf_t *msg);
 
 //void SV_ExecuteUserCommand (char *s);
 void SV_InitOperatorCommands (void);
+void SV_AutoRecordOnMapStart (void);
+void SV_AutoRecordCheckHumans (void);
+int SV_AutoRecordEffectiveCap (float autorecord_val, int max_val);
+int SV_CountHumanPlayers (void);
+int SV_CountInDllBots (void);
+void SV_EnterIdle (void);
+void SV_ExitIdle (void);
+qboolean SV_IsBotClientName (const char *name);
+qboolean SV_ShouldEnterAutoIdle (qboolean autoidle_on, qboolean already_idle, qboolean vote_pending_reset, int human_count, uint32 now_ms, uint32 map_boot_ms, uint32 last_human_dc_ms);
 
 void SV_SendServerinfo (client_t *client);
 void SV_UserinfoChanged (client_t *cl);
@@ -779,6 +816,28 @@ void SV_FlushRedirect (int sv_redirected, char *outputbuf);
 void SV_SendClientMessages (void);
 
 void EXPORT SV_Multicast (vec3_t /*@null@*/origin, multicast_t to);
+#if KINGPIN
+qboolean SV_IsKPXPatchMsg (const byte *data, int len);
+qboolean SV_ClientAcceptsKPXPatch (const client_t *cl);
+void SV_SendKPXOptionsToClient (client_t *cl);
+void SV_CheckKPXOptionsSync (void);
+int SV_KPXSyncOptCount (void);
+const char *SV_KPXSyncOptName (int index);
+void SV_ItemTimers_Reset (void);
+void SV_ItemTimers_Purge (void);
+void SV_ItemTimers_RunFrame (void);
+void SV_ItemTimers_SyncClient (client_t *cl);
+void SV_Send_PurgeTransient (void);
+void SV_Vote_Init (void);
+void SV_Vote_Reset (void);
+void SV_Vote_Frame (void);
+void SV_Vote_ClientBegin (client_t *cl);
+void SV_Vote_ClientDrop (client_t *cl);
+qboolean SV_Vote_HandlePatchCmd (client_t *cl);
+qboolean SV_Vote_HandleClientCmd (client_t *cl);
+qboolean SV_Vote_TextMenuActive (const client_t *cl);
+qboolean SV_Vote_PendingEmptyReset (void);
+#endif
 void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 					int soundindex, float volume,
 					float attenuation, float timeofs);
@@ -815,6 +874,9 @@ void SV_ReapDownloadCache(void);
 void SV_ShutdownDownloadCache(void);
 void PushDownload (client_t *cl, qboolean start);
 int GetDownloadRate(void);
+int SV_GetDownloadRateForClient (const client_t *cl);
+qboolean SV_DownloadShouldCompress (const char *name, int remaining_bytes);
+void SV_PumpReadyDownloads (void);
 #endif
 
 //
@@ -832,6 +894,8 @@ void SV_WriteClientDemoMessage (client_t *client, int length, const byte *data);
 void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg);
 void SV_RecordDemoMessage (void);
 void SV_BuildClientFrame (client_t *client);
+void SV_Ents_PurgeTransient (void);
+void SV_World_PurgeTransient (void);
 
 
 void SV_Error (const char *error, ...) __attribute__ ((format (printf, 1, 2)));
@@ -847,6 +911,12 @@ qboolean EXPORT PF_inPHS (vec3_t p1, vec3_t p2);
 void SV_InitGameProgs (void);
 void SV_ShutdownGameProgs (void);
 void SV_InitEdict (edict_t *e);
+void SV_FreeLevelBuffers (void);
+void SV_AllocLevelBuffers (qboolean kpx_active);
+qboolean SV_MapRequiresKPX (server_state_t serverstate, const char **out_reason);
+void SV_GetClientPmoveEx (const edict_t *ent, int out_origin[3], int out_velocity[3]);
+qboolean SV_IsBlockedDownloadExt (const char *name);
+qboolean SV_ParseModStackPath (const char *path, char *moddir, int moddir_size, const char **relpath_out);
 
 //
 // sv_antilag.c
@@ -993,6 +1063,18 @@ void SV_ClientBegin (client_t *cl);
 void SV_SendPlayerUpdates (int msec_to_next_frame);
 
 extern cvar_t	*g_features;
+#if KINGPIN
+extern cvar_t	*sv_modstack_notice;
+extern cvar_t	*sv_ragdoll_tuning;
+extern cvar_t	*sv_require_kpx;
+extern cvar_t	*sv_kpx_force;
+extern cvar_t	*sv_kpx_advertise;
+extern cvar_t	*sv_auto_balance;
+extern cvar_t	*sv_autorecord;
+extern cvar_t	*sv_autorecord_max;
+extern cvar_t	*g_idle;
+extern cvar_t	*sv_autoidle;
+#endif
 
 // server is able to read clientNum field from gclient_s struct and hide appropriate entity from client
 // game DLL fills clientNum with useful information (current POV index)
@@ -1029,3 +1111,4 @@ extern cvar_t	*g_features;
 
 #include "sv_security.h"
 #include "sv_perf.h"
+#include "sv_codec.h"

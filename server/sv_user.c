@@ -20,6 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // sv_user.c -- server code for moving users
 
 #include "server.h"
+#include "sv_dlpolicy.h"
 #include <limits.h>
 
 edict_t	*sv_player;
@@ -122,7 +123,6 @@ static void DL_RunJob (download_t *d)
 {
 	int			c;
 	int			comp_ok = 0;
-	qboolean	first_block = false;
 	qboolean	z_inited = false;
 	z_stream	zs;
 
@@ -146,7 +146,7 @@ static void DL_RunJob (download_t *d)
 
 	do
 	{
-		char	buf[0x4000];
+		byte	buf[0x8000];
 		int		to_read;
 		int		r;
 
@@ -164,21 +164,8 @@ static void DL_RunJob (download_t *d)
 		c -= r;
 		if (d->compbuf)
 		{
-			if (!first_block && r > 1024)
-			{
-				// make the first 1KB available as soon as possible (only when r > 1024 to prevent avail_in underflow)
-				zs.next_in = (Bytef *)buf;
-				zs.avail_in = 1024;
-				deflate (&zs, Z_BLOCK);
-				zs.avail_in += (uInt)(r - 1024);
-				first_block = true;
-			}
-			else
-			{
-				zs.next_in = (Bytef *)buf;
-				zs.avail_in = (uInt)r;
-				first_block = true;
-			}
+			zs.next_in = (Bytef *)buf;
+			zs.avail_in = (uInt)r;
 			d->compres = deflate (&zs, 0);
 			if (d->compres != Z_OK || !zs.avail_out)
 				break;
@@ -818,8 +805,17 @@ static void SV_CreateBaseline (client_t *cl)
 {
 	edict_t			*svent;
 	int				entnum;
+	int				max_edicts = sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
+	static int		kpx_baseline_spawncount = 0;
 
-	memset (cl->lastlines, 0, sizeof(entity_state_t) * MAX_EDICTS);
+	if (cl->protocol == PROTOCOL_KPX)
+	{
+		if (kpx_baseline_spawncount == svs.spawncount)
+			return;
+		kpx_baseline_spawncount = svs.spawncount;
+	}
+
+	memset (cl->lastlines, 0, sizeof(entity_state_t) * (size_t)max_edicts);
 
 	for (entnum = 1; entnum < ge->num_edicts ; entnum++)
 	{
@@ -881,36 +877,40 @@ static void SV_AddConfigstrings (void)
 	if (sv_client->protocol == PROTOCOL_ORIGINAL)
 #endif
 	{
-#if KINGPIN
+		const sv_codec_t *codec = SV_Codec_ForClient (sv_client);
 		int nextdl = 0;
-#endif
-#if !defined(NO_ZLIB) && !KINGPIN
-plainStrings:
-#endif
-		while (start < MAX_CONFIGSTRINGS)
+		int max_cs = sv.kpx_active ? sv.kpx_caps.max_configstrings : MAX_CONFIGSTRINGS;
+		int cs_images = sv.kpx_active ? sv.kpx_caps.cs_images : CS_IMAGES;
+		int max_images = sv.kpx_active ? (int)sv.kpx_caps.max_images : MAX_IMAGES;
+		int cs_sounds = sv.kpx_active ? sv.kpx_caps.cs_sounds : CS_SOUNDS;
+		int max_sounds = sv.kpx_active ? (int)sv.kpx_caps.max_sounds : MAX_SOUNDS;
+
+		while (start < max_cs)
 		{
 			int cs = start;
-#if KINGPIN
 			// MH: send downloadables in place of images
-			if (cs >= CS_IMAGES && cs < CS_IMAGES + MAX_IMAGES)
+			if (cs >= cs_images && cs < cs_images + max_images)
 			{
 recheckdl:
-				cs = MAX_CONFIGSTRINGS + nextdl;
+				cs = max_cs + nextdl;
 				nextdl++;
-				if (nextdl > MAX_IMAGES || !sv.configstrings[cs][0])
+				if (nextdl > max_images || !sv.configstrings[cs][0])
 				{
-					start = CS_IMAGES + MAX_IMAGES;
+					start = cs_images + max_images;
 					continue;
 				}
+				// Codec filter: hide @moddir/ from non-modstack clients and hide .ogg/.mp3 from legacy clients
+				if (codec->filter_dl_configstring && !codec->filter_dl_configstring (sv_client, sv.configstrings[cs]))
+					goto recheckdl;
 				// don't push CS_SOUND files when client will request them itself (assuming newer/custom clients will do so)
 				if ((sv_client->protocol_version > 121 || sv_client->patched >= 9) && !strncmp(sv.configstrings[cs], "sound/", 6))
 				{
 					int i;
-					for (i = 1; i < MAX_SOUNDS; i++)
+					for (i = 1; i < max_sounds; i++)
 					{
-						if (!sv.configstrings[CS_SOUNDS + i][0])
+						if (!sv.configstrings[cs_sounds + i][0])
 							break;
-						if (!strcmp(sv.configstrings[CS_SOUNDS + i], sv.configstrings[cs] + 6))
+						if (!strcmp(sv.configstrings[cs_sounds + i], sv.configstrings[cs] + 6))
 							goto recheckdl;
 					}
 				}
@@ -921,7 +921,6 @@ recheckdl:
 				if (sv_client->patched < 10 && !strncmp(sv.configstrings[cs], "hires/", 6))
 					goto recheckdl;
 			}
-#endif
 			if (sv.configstrings[cs][0])
 			{
 				len = (int)strlen(sv.configstrings[cs]);
@@ -1102,6 +1101,20 @@ static void SV_New_f (void)
 		return;
 	}
 
+	// On map change (e.g. P32 -> P33 or IBSP >2MB lightmap), check codec compatibility before spawning
+	{
+		const sv_codec_t *codec = SV_Codec_ForClient (sv_client);
+		char reject_msg[256];
+		if (codec->check_map_compat && !codec->check_map_compat (sv_client, sv.kpx_active, sv.kpx_reason, sv.name,
+			sv.ibsp_lightmap_bytes, sv.ibsp_num_faces, sv.ibsp_num_verts, reject_msg, sizeof(reject_msg)))
+		{
+			SV_EnsureClientBuffers (sv_client);
+			SV_ClientPrintf (sv_client, PRINT_HIGH, "%s", reject_msg);
+			SV_DropClient (sv_client, true);
+			return;
+		}
+	}
+
 	// Allocate deferred per-client buffers (messageListData, entities/lastlines, entity_state) now
 	// so half-open cs_connected slots allocate 0 heap bytes.
 	SV_EnsureClientBuffers (sv_client);
@@ -1130,6 +1143,40 @@ static void SV_New_f (void)
 	MSG_WriteString ("\n");
 	SV_AddMessage (sv_client, true);
 
+	if (sv_client->has_modstack)
+	{
+		const char *stack = FS_GetModStackString();
+		const char *rgt = NULL;
+		int p, npacks = FS_GetPackDirCount();
+
+		MSG_BeginWriting (svc_stufftext);
+		MSG_WriteString (va("\177p modstack %s\n", (stack && stack[0]) ? stack : "-"));
+		SV_AddMessage (sv_client, true);
+
+		if (sv_ragdoll_tuning && sv_ragdoll_tuning->string[0])
+		{
+			rgt = sv_ragdoll_tuning->string;
+		}
+		else
+		{
+			for (p = npacks - 1; p >= 0; p--)
+			{
+				const char *m = FS_GetPackDir(p);
+				if (m && FS_OpenFileInModDir(m, "ragdoll.rgt", NULL, HANDLE_NONE, NULL) > 0)
+				{
+					rgt = "ragdoll.rgt";
+					break;
+				}
+			}
+		}
+		if (rgt && rgt[0])
+		{
+			MSG_BeginWriting (svc_stufftext);
+			MSG_WriteString (va("\177p rgt %s\n", rgt));
+			SV_AddMessage (sv_client, true);
+		}
+	}
+
 	if (SV_UserInfoBanned (sv_client))
 		return;
 
@@ -1149,6 +1196,8 @@ static void SV_New_f (void)
 
 	//r1: report back the same protocol they used in their connection
 	MSG_WriteLong (sv_client->protocol);
+	if (sv_client->protocol == PROTOCOL_KPX)
+		KPX_WriteCaps (&sv.kpx_caps);
 	MSG_WriteLong (svs.spawncount);
 	MSG_WriteByte (sv.attractloop);
 	MSG_WriteString (gamedir);
@@ -1183,6 +1232,40 @@ static void SV_New_f (void)
 	MSG_BeginWriting (svc_stufftext);
 	MSG_WriteString ("\n");
 	SV_AddMessage (sv_client, true);
+
+	if (sv_client->has_modstack)
+	{
+		const char *stack = FS_GetModStackString();
+		const char *rgt = NULL;
+		int p, npacks = FS_GetPackDirCount();
+
+		MSG_BeginWriting (svc_stufftext);
+		MSG_WriteString (va("\177p modstack %s\n", (stack && stack[0]) ? stack : "-"));
+		SV_AddMessage (sv_client, true);
+
+		if (sv_ragdoll_tuning && sv_ragdoll_tuning->string[0])
+		{
+			rgt = sv_ragdoll_tuning->string;
+		}
+		else
+		{
+			for (p = npacks - 1; p >= 0; p--)
+			{
+				const char *m = FS_GetPackDir(p);
+				if (m && FS_OpenFileInModDir(m, "ragdoll.rgt", NULL, HANDLE_NONE, NULL) > 0)
+				{
+					rgt = "ragdoll.rgt";
+					break;
+				}
+			}
+		}
+		if (rgt && rgt[0])
+		{
+			MSG_BeginWriting (svc_stufftext);
+			MSG_WriteString (va("\177p rgt %s\n", rgt));
+			SV_AddMessage (sv_client, true);
+		}
+	}
 
 	if (!sv_client->versionString)
 	{
@@ -1396,36 +1479,31 @@ static void SV_BaselinesMessage (qboolean userCmd)
 plainLines:
 #endif
 		start = startPos;
-		while (start < MAX_EDICTS)
 		{
-			base = &sv_client->lastlines[start];
-			if (base->number)
+			int max_edicts = sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
+			int prev_proto = MSG_GetWriteProtocol ();
+			MSG_SetWriteProtocol (sv_client->protocol);
+			while (start < max_edicts)
 			{
-				MSG_BeginWriting (svc_spawnbaseline);
-#if KINGPIN
-				SV_WriteDeltaEntity (&null_entity_state, base, true, true, false, 100);
-#else
-				SV_WriteDeltaEntity (&null_entity_state, base, true, true, sv_client->protocol, sv_client->protocol_version);
-#endif
-				wrote += MSG_GetLength();
-				SV_AddMessage (sv_client, true);
-
-				//we add in a stuffcmd every 500 bytes to ensure that old clients will transmit a
-				//netchan ack asap. uuuuuuugly...
-#if KINGPIN
-				if (sv_client->patched < 4 && wrote >= 1300) // MH: patched client doesn't need this
-#else
-				if (wrote >= 500)
-#endif
+				base = &sv_client->lastlines[start];
+				if (base->number)
 				{
-					MSG_BeginWriting (svc_stufftext);
-					MSG_WriteString ("cmd \177n\n");
+					MSG_BeginWriting (svc_spawnbaseline);
+					SV_WriteDeltaEntity (&null_entity_state, base, true, true, false, 100);
+					wrote += MSG_GetLength();
 					SV_AddMessage (sv_client, true);
-					wrote = 0;
-				}
 
+					if (sv_client->patched < 4 && wrote >= 1300) // MH: patched client doesn't need this
+					{
+						MSG_BeginWriting (svc_stufftext);
+						MSG_WriteString ("cmd \177n\n");
+						SV_AddMessage (sv_client, true);
+						wrote = 0;
+					}
+				}
+				start++;
 			}
-			start++;
+			MSG_SetWriteProtocol (prev_proto);
 		}
 	}
 #if !defined(NO_ZLIB) && !KINGPIN
@@ -1613,6 +1691,8 @@ void SV_ClientBegin (client_t *cl)
 
 	// MH: set framenum divisor
 	cl->framediv = sv_fps->intvalue / cl->settings[CLSET_FPS];
+	if (cl->framediv < 1)
+		cl->framediv = 1;
 
 	cl->downloadsize = 0;
 
@@ -1622,10 +1702,11 @@ void SV_ClientBegin (client_t *cl)
 	cl->state_time = curtime;
 	SV_NotifyClientVerified (cl);
 	SV_InvalidateStatusCache ();
+	SV_AutoRecordCheckHumans ();
 
 	// MH: reset client-private entity information
-	if (cl->entity_state)
-		memset (cl->entity_state, 0, sizeof(*cl->entity_state) * MAX_EDICTS);
+	if (cl->entity_state && cl->entity_state_count > 0)
+		memset (cl->entity_state, 0, sizeof(*cl->entity_state) * (size_t)cl->entity_state_count);
 	cl->num_dirty_ents = 0;
 
 	// MH: write serverdata to client demo
@@ -1648,13 +1729,15 @@ void SV_ClientBegin (client_t *cl)
 	// MH: send image configstrings now (downloadables were sent in their place earlier)
 	{
 		int i;
-		for (i=0; i<MAX_IMAGES; i++)
+		int cs_images = sv.kpx_active ? sv.kpx_caps.cs_images : CS_IMAGES;
+		int max_images = sv.kpx_active ? (int)sv.kpx_caps.max_images : MAX_IMAGES;
+		for (i=0; i<max_images; i++)
 		{
-			if (sv.configstrings[CS_IMAGES + i][0] || (!i && sv.dlconfigstrings[i][0]))
+			if (sv.configstrings[cs_images + i][0] || (!i && sv.dlconfigstrings[i][0]))
 			{
 				MSG_BeginWriting (svc_configstring);
-				MSG_WriteShort (CS_IMAGES + i);
-				MSG_WriteString (sv.configstrings[CS_IMAGES + i]);
+				MSG_WriteShort (cs_images + i);
+				MSG_WriteString (sv.configstrings[cs_images + i]);
 				SV_AddMessage (cl, true);
 			}
 		}
@@ -1690,8 +1773,27 @@ void SV_ClientBegin (client_t *cl)
 		SV_AddMessage (cl, true);
 	}
 
+	if (!cl->has_modstack && sv_modstack_notice && sv_modstack_notice->intvalue && FS_GetModStackString()[0])
+	{
+		SV_ClientPrintf (cl, PRINT_CHAT,
+			"Note: Server runs Joyeuse mod stack (%s). MH Patch clients play normally; use side-by-side Joyeuse for client ragdolls & per-mod folders.\n",
+			FS_GetModStackString());
+	}
+
+	if (!cl->has_kpxopts && !cl->kpx_advertised && sv_kpx_advertise && sv_kpx_advertise->intvalue)
+	{
+		SV_ClientPrintf (cl, PRINT_CHAT,
+			"Tip: Download KPX (%s) for enhanced visuals, voting UI, and extended map support.\n",
+			KPX_UPDATE_SITE_URL);
+		cl->kpx_advertised = true;
+	}
+
 	// call the game begin function
 	ge->ClientBegin (cl->edict);
+
+	SV_SendKPXOptionsToClient (cl);
+	SV_ItemTimers_SyncClient (cl);
+	SV_Vote_ClientBegin (cl);
 
 	//r1: this is in bad place
 	//Cbuf_InsertFromDefer ();
@@ -2046,17 +2148,47 @@ void PushDownload (client_t *cl, qboolean start)
 		SV_AddMessage (cl, true);
 }
 
+static qboolean SV_ClientIsFastDL (const client_t *cl)
+{
+	return (cl && cl->has_xdownload && (cl->has_kpxopts || cl->has_modstack || cl->has_vote_proto || cl->protocol == PROTOCOL_KPX)) ? true : false;
+}
+
 // MH: handle a download chunk request
 void SV_NextPushDownload_f (void)
 {
 	int offset;
 	int n;
+	int max_burst;
 
 	if (!sv_client->download || (sv_client->downloadcache && sv_client->downloadsize != sv_client->downloadcache->compsize))
 		return;
 
-	// Cap chunks per packet to 16 to prevent single-packet UDP amplification.
-	for (n = 1; n <= 16; n++)
+	// KPX: smooth millisecond token refill when bandwidth or maxrate is enforced
+	if (sv_bandwidth->intvalue > 0 || sv_download_maxrate->intvalue > 0)
+	{
+		int dt = curtime - sv_client->downloadtoken_time;
+		int rate = sv_client->downloadrate > 0 ? sv_client->downloadrate : SV_GetDownloadRateForClient (sv_client);
+		float cap = rate * 0.25f;
+
+		if (cap < 32.0f)
+			cap = 32.0f;
+		if (dt > 0)
+		{
+			sv_client->downloadtokens += (float)rate * (dt / 1000.0f);
+			if (sv_client->downloadtokens > cap)
+				sv_client->downloadtokens = cap;
+			sv_client->downloadtoken_time = curtime;
+		}
+		else if (dt < 0)
+		{
+			sv_client->downloadtoken_time = curtime;
+		}
+	}
+
+	max_burst = SV_ClientIsFastDL (sv_client) ? SV_MAX_XDL_BURST : 16;
+
+	// Cap chunks per packet to prevent single-packet UDP amplification while supporting KPX FastDL burst.
+	for (n = 1; n <= max_burst; n++)
 	{
 		if (!Cmd_Argv(n)[0])
 			break;
@@ -2096,49 +2228,53 @@ void SV_NextPushDownload_f (void)
 	}
 }
 
-// MH: calculate per-client download speed limit
-int GetDownloadRate (void)
+// MH + KPX: calculate per-client download speed limit (reserves bandwidth for active in-game players first)
+int SV_GetDownloadRateForClient (const client_t *cl)
 {
-	int maxrate = (sv_download_maxrate && sv_download_maxrate->intvalue > 0) ? sv_download_maxrate->intvalue : 1000;
-	int dlrate;
-	if (sv_bandwidth->intvalue)
+	sv_dlrate_in_t	in;
+	int				j;
+	int				player_reserve = (sv_fps && sv_fps->intvalue > 10) ? 25000 : 14000;
+
+	memset (&in, 0, sizeof(in));
+	in.patched_or_xdl = (cl && (cl->patched || cl->has_xdownload)) ? true : false;
+	in.kpx_fastdl = SV_ClientIsFastDL (cl);
+	in.sv_bandwidth = sv_bandwidth ? sv_bandwidth->intvalue : 0;
+	in.sv_download_maxrate = sv_download_maxrate ? sv_download_maxrate->intvalue : 0;
+
+	if (in.sv_bandwidth > 0)
 	{
-		int j, c = 0, cp = 0;
-		int bw = sv_bandwidth->intvalue;
-		for (j=0 ; j<maxclients->intvalue ; j++)
+		for (j = 0; j < maxclients->intvalue; j++)
 		{
 			if (svs.clients[j].state <= cs_zombie)
 				continue;
 			if (svs.clients[j].download)
 			{
-				c++;
+				in.total_downloaders++;
 				if (svs.clients[j].patched || svs.clients[j].has_xdownload)
-					cp++;
+					in.patched_downloaders++;
 			}
 			else
-				bw -= (svs.clients[j].rate > 14000 ? 14000 : svs.clients[j].rate) / 1000;
+			{
+				int r = svs.clients[j].rate > player_reserve ? player_reserve : svs.clients[j].rate;
+				in.reserved_player_kbps += r / 1000;
+			}
 		}
-		dlrate = bw / (c ? c : 1);
-		if (dlrate > 200 && cp)
-		{
-			dlrate = (bw - (c - cp) * 200) / cp;
-			if (dlrate > maxrate)
-				dlrate = maxrate;
-		}
-		else if (dlrate < 30) // no lower than 30KB/s
-			dlrate = 30;
 	}
-	else
-		dlrate = maxrate;
-	return dlrate;
+	return SV_ComputeDownloadRate (&in);
+}
+
+int GetDownloadRate (void)
+{
+	return SV_GetDownloadRateForClient (sv_client);
 }
 
 // MH: check if a file is in the downloadables list
 static qboolean IsDownloadable(const char *file)
 {
 	int i;
+	int max_images = sv.kpx_active ? (int)sv.kpx_caps.max_images : MAX_IMAGES;
 
-	for (i=0; i<MAX_IMAGES; i++)
+	for (i=0; i<max_images; i++)
 	{
 		if (!sv.dlconfigstrings[i][0])
 			break;
@@ -2166,6 +2302,9 @@ static void SV_BeginDownload_f(void)
 #if KINGPIN
 	char		*pe;
 	qboolean	ispak = false;
+	qboolean	ismodpath = false;
+	char		moddir[64];
+	const char	*relpath = NULL;
 #endif
 
 	// MH: free previous download
@@ -2360,12 +2499,8 @@ static void SV_BeginDownload_f(void)
 		SV_AddMessage (sv_client, true);
 		return;
 	}
-	else if (!SV_IsSafeRelPath (name, true)
-		|| !isvalidchar (name[0])
-#if !KINGPIN
-		// MUST be in a subdirectory	
-		|| !strchr (name, '/')
-#endif
+	else if ((name[0] != '@' && (!SV_IsSafeRelPath (name, true) || !isvalidchar (name[0])))
+		|| strchr (name, '\\')
 		|| !isvalidchar (name[length-1])
 		)
 	{
@@ -2376,23 +2511,40 @@ static void SV_BeginDownload_f(void)
 		SV_AddMessage (sv_client, true);
 		return;
 	}
-#if !KINGPIN
-	//r1: non-enhanced clients don't auto download a sprite's skins. this results in crash when trying to render it.
-	else if (sv_client->protocol == PROTOCOL_ORIGINAL && sv_disallow_download_sprites_hack->intvalue == 1 && length >= 4 && !Q_stricmp (name + length - 4, ".sp2"))
+
+	// MH: filename must be lowercase for path checks
+	Q_strlwr (name);
+
+	if (SV_IsBlockedDownloadExt (name))
 	{
-		Com_Printf ("Refusing download of sprite %s to %s\n", LOG_SERVER|LOG_DOWNLOAD|LOG_WARNING, name, sv_client->name);
-		SV_ClientPrintf (sv_client, PRINT_HIGH, "\nRefusing download of '%s' as your client may not fetch any linked skins.\n"
-												"Please download the '%s' mod to get this file.\n\n", name, Cvar_VariableString ("gamename"));
+		Com_Printf ("Refusing blocked file extension download %s to %s\n", LOG_SERVER|LOG_DOWNLOAD|LOG_WARNING, name, sv_client->name);
 		MSG_BeginWriting (svc_download);
 		MSG_WriteShort (-1);
 		MSG_WriteByte (0);
 		SV_AddMessage (sv_client, true);
-		return;		
+		return;
 	}
-#endif
 
-	// MH: filename must be lowercase for path checks
-	Q_strlwr (name);
+	if (name[0] == '@')
+	{
+		if (!sv_client->has_modstack ||
+			!SV_ParseModStackPath (name, moddir, sizeof(moddir), &relpath) ||
+			!SV_IsSafeRelPath (relpath, true) ||
+			!isvalidchar (relpath[0]) || !isvalidchar (relpath[strlen(relpath) - 1]))
+		{
+			Com_Printf ("Refusing invalid modstack download path %s to %s\n", LOG_SERVER|LOG_DOWNLOAD|LOG_WARNING, name, sv_client->name);
+			MSG_BeginWriting (svc_download);
+			MSG_WriteShort (-1);
+			MSG_WriteByte (0);
+			SV_AddMessage (sv_client, true);
+			return;
+		}
+		ismodpath = true;
+	}
+	else
+	{
+		relpath = name;
+	}
 
 	valid = true;
 
@@ -2400,60 +2552,52 @@ static void SV_BeginDownload_f(void)
 	{
 		valid = false;
 	}
-	else if (strncmp(name, "players/", 8) == 0) 
+	else if (strncmp(relpath, "players/", 8) == 0) 
 	{
 		if (!(allow_download_players->intvalue & DL_UDP))
 			valid = false;
 	}
-#if KINGPIN
-	else if (strncmp(name, "models/", 7) == 0)
-#else
-	else if (strncmp(name, "models/", 7) == 0 || strncmp(name, "sprites/", 8) == 0)
-#endif
+	else if (strncmp(relpath, "models/", 7) == 0)
 	{
 		if (!(allow_download_models->intvalue & DL_UDP))
 			valid = false;
 	}
-	else if (strncmp(name, "sound/", 6) == 0)
+	else if (strncmp(relpath, "sound/", 6) == 0 || strncmp(relpath, "music/", 6) == 0)
 	{
 		if (!(allow_download_sounds->intvalue & DL_UDP))
 			valid = false;
 	}
-	else if (strncmp(name, "maps/", 5) == 0)
+	else if (strncmp(relpath, "maps/", 5) == 0)
 	{
 		if (!(allow_download_maps->intvalue & DL_UDP))
 			valid = false;
 	}
-	else if (strncmp(name, "pics/", 5) == 0)
+	else if (strncmp(relpath, "pics/", 5) == 0)
 	{
 		if (!(allow_download_pics->intvalue & DL_UDP))
 			valid = false;
 	}
-	else if ((strncmp(name, "env/", 4) == 0 || strncmp(name, "textures/", 9) == 0))
+	else if ((strncmp(relpath, "env/", 4) == 0 || strncmp(relpath, "textures/", 9) == 0))
 	{
-#if KINGPIN
 		if (!(allow_download_maps->intvalue & DL_UDP))
-#else
-		if (!(allow_download_textures->intvalue & DL_UDP))
-#endif
 			valid = false;
 	}
-#if KINGPIN
+	else if (ismodpath && !Q_stricmp(relpath, "ragdoll.rgt"))
+	{
+		/* allowed when allow_download != 0 */
+	}
 	// MH: check downloadable files list
 	else if (!IsDownloadable(name))
 	{
 		valid = false;
 	}
-	else if (length == 8 && !strcmp(name + length - 4, ".pak"))
+
+	if (valid)
 	{
-		ispak = true;
+		size_t rlen = strlen(relpath);
+		if (rlen == 8 && !strncmp(relpath, "pak", 3) && relpath[3] >= '0' && relpath[3] <= '9' && !strcmp(relpath + 4, ".pak"))
+			ispak = true;
 	}
-#else
-	else if (!allow_download_others->intvalue)
-	{
-		valid = false;
-	}
-#endif
 
 #if KINGPIN
 	// MH: if just downloaded a PAK file then tell client to load it
@@ -2492,33 +2636,34 @@ invalid:
 		return;
 	}
 
-	sv_client->downloadsize = FS_LoadFile (name, NULL);
+	if (ismodpath)
+		sv_client->downloadsize = FS_OpenFileInModDir (moddir, relpath, NULL, HANDLE_NONE, NULL);
+	else
+		sv_client->downloadsize = FS_LoadFile (name, NULL);
 
 	if (sv_client->downloadsize == -1)
 	{
 		Com_Printf ("Couldn't download %s to %s\n", LOG_SERVER|LOG_DOWNLOAD|LOG_NOTICE, name, sv_client->name);
 fail:
-#if KINGPIN
 		MSG_BeginWriting (svc_pushdownload);
-#else
-		MSG_BeginWriting (svc_download);
-#endif
 		MSG_WriteShort (-1);
 		MSG_WriteByte (0);
 		SV_AddMessage (sv_client, true);
 		return;
 	}
 
-#if KINGPIN
 	// MH: client may request files (models) before the PAK containing them is downloaded - refuse them
-	if (lastpakfile)
+	if (lastpakfile && !ispak)
 	{
 		const char *pakbase = strrchr(lastpakfile, '/');
-		pakbase = pakbase ? (pakbase + 1) : lastpakfile;
-		if (IsDownloadable(pakbase))
+		const char *checkname = pakbase ? (pakbase + 1) : lastpakfile;
+		qboolean dlable = ismodpath
+			? IsDownloadable(va("@%s/%s", moddir, checkname))
+			: IsDownloadable(checkname);
+		if (dlable)
 		{
 			Com_DPrintf ("Refusing to download %s to %s\n", name, sv_client->name);
-			SV_ClientPrintf (sv_client, PRINT_HIGH, "Download refused: file is in %s\n", pakbase);
+			SV_ClientPrintf (sv_client, PRINT_HIGH, "Download refused: file is in %s\n", checkname);
 			MSG_BeginWriting (svc_download);
 			if (sv_client->patched || sv_client->has_xdownload)
 				MSG_WriteShort (-2);
@@ -2529,7 +2674,6 @@ fail:
 			return;
 		}
 	}
-#endif
 
 	if (sv_max_download_size->intvalue && sv_client->downloadsize > sv_max_download_size->intvalue)
 	{
@@ -2601,7 +2745,10 @@ fail:
 	//download should be ok by here
 	{ // MH: streaming the file from disk/cache instead of preloading it all to memory
 		qboolean closeHandle;
-		if (FS_FOpenFile(name, &sv_client->download, HANDLE_DUPE, &closeHandle) == -1)
+		int openret = ismodpath
+			? FS_OpenFileInModDir(moddir, relpath, &sv_client->download, HANDLE_DUPE, &closeHandle)
+			: FS_FOpenFile(name, &sv_client->download, HANDLE_DUPE, &closeHandle);
+		if (openret == -1)
 		{
 			Com_Printf("Couldn't open %s\n", LOG_SERVER | LOG_DOWNLOAD | LOG_NOTICE, name);
 			goto fail;
@@ -2676,9 +2823,13 @@ fail:
 	sv_client->downloadpak = ispak;
 
 	{
-		// MH: set initial download tokens (allows 0.5s burst)
-		int dlrate = GetDownloadRate();
-		sv_client->downloadtokens = dlrate * 0.5f;
+		// MH + KPX: set initial download tokens (allows 0.25s burst, min 32 KB) and millisecond refill timestamp
+		int dlrate = SV_GetDownloadRateForClient (sv_client);
+		float init_tokens = dlrate * 0.25f;
+		if (init_tokens < 32.0f)
+			init_tokens = 32.0f;
+		sv_client->downloadtokens = init_tokens;
+		sv_client->downloadtoken_time = curtime;
 		// MH: update patched client's download speed limit
 		if ((sv_client->patched || sv_client->has_xdownload) && sv_client->downloadrate != dlrate)
 		{
@@ -2698,8 +2849,8 @@ fail:
 		SV_AddMessage (sv_client, true);
 	}
 
-	// MH: compress full files (offset == 0) over 100KB if compression is available and not a WAV/PNG
-	if (offset == 0 && sv_compress_downloads->intvalue > 0 && sv_client->has_xdownload && sv_client->downloadsize >= 100000 && !strstr(name, ".wav") && !strstr(name, ".png"))
+	// MH + KPX: compress compressible full files >= 16 KB (skipping already-compressed formats; async pool + LRU cap)
+	if (offset == 0 && sv_compress_downloads->intvalue > 0 && sv_client->has_xdownload && SV_DownloadShouldCompress (name, sv_client->downloadsize))
 	{
 		if (sv_compress_downloads->intvalue > Z_BEST_COMPRESSION)
 			Cvar_Set("sv_compress_downloads", va("%d", Z_BEST_COMPRESSION));
@@ -2828,25 +2979,9 @@ static void SV_ClientServerinfo_f (void)
 		"Server Protocol Settings\n"
 		"------------------------\n"
 		"Server FPS     : %d (%d ms)\n"
-		"Your FPS       : %lu (%lu ms)\n"
-#if KINGPIN
-		,
-#else
-		"Your protocol  : %d\n"
-		"Your max packet: %d (server max allowed: %d)\n"
-		"Strafejump hack: %s\n"
-		"Optimize deltas: %s\n",
-#endif
+		"Your FPS       : %lu (%lu ms)\n",
 		sfps, 1000 / sfps,
-		cfps, 1000UL / cfps,
-#if KINGPIN
-		0);
-#else
-		sv_client->protocol,
-		sv_client->netchan.message.buffsize, maxLen,
-		strafejump_msg,
-		optimize_msg);
-#endif
+		cfps, 1000UL / cfps);
 }
 
 static void SV_NoGameData_f (void)
@@ -3322,6 +3457,8 @@ void SetClientUpdateRate(client_t *cl, int fps)
 	}
 	cl->settings[CLSET_FPS] = fps;
 	cl->framediv = sv_fps->intvalue / fps;
+	if (cl->framediv < 1)
+		cl->framediv = 1;
 
 #if KINGPIN
 	cl->edict->client->framerate = fps;
@@ -3351,6 +3488,10 @@ static void SV_Patched_f (void)
 	{
 		if (svs.game_features & GMF_VARIABLE_FPS)
 			SetClientUpdateRate(sv_client, atoi(Cmd_Argv(2)));
+	}
+	else
+	{
+		SV_Vote_HandlePatchCmd (sv_client);
 	}
 }
 #endif
@@ -3580,8 +3721,22 @@ static void SV_ExecuteUserCommand (char *s)
 	}
 
 #if KINGPIN
-	if (!strcmp(Cmd_Argv(0), "-activate"))
+	// Forward -activate for Crash, sv_stealth_doors, OR sv_pull_doors
+	if (!strcmp(Cmd_Argv(0), "-activate")
+		&& Q_strncasecmp(Cvar_VariableString("game"), "crash", 5) != 0
+		&& Q_strncasecmp(Cvar_VariableString("gamedir"), "crash", 5) != 0)
+	{
+		cvar_t *sd = Cvar_FindVar ("sv_stealth_doors");
+		cvar_t *pd = Cvar_FindVar ("sv_pull_doors");
+		if ((!sd || sd->intvalue == 0) && (!pd || pd->intvalue == 0))
+			return;
+	}
+
+	if (!strcmp(Cmd_Argv(0), "putaway") && SV_Vote_TextMenuActive (sv_client))
+	{
+		SV_Vote_HandleClientCmd (sv_client);
 		return;
+	}
 
 	// MH: open options menu even if scoreboard is showing when Esc key is pressed (unless disabled by game)
 	if (!strcmp(Cmd_Argv(0), "putaway") && !(sv_client->edict->client->ps.stats[STAT_LAYOUTS] & 6))
@@ -3714,7 +3869,10 @@ static void SV_ExecuteUserCommand (char *s)
 
 	//r1ch: pointless if !u->name, why would we be here?
 	if (sv.state == ss_game)
-		ge->ClientCommand (sv_player);
+	{
+		if (!SV_Vote_HandleClientCmd (sv_client))
+			ge->ClientCommand (sv_player);
+	}
 }
 
 /*
@@ -4153,10 +4311,9 @@ void SV_ExecuteClientMessage (client_t *cl)
 				break;
 			}
 
-			// if the checksum fails, ignore the rest of the packet (MH: moved to before the stuff below)
-#if KINGPIN
+			// if the checksum fails, ignore the rest of the packet (#14: use net_message.data for fragmented KPX buffers!)
 			calculatedChecksum = COM_BlockSequenceCheckByte (
-				net_message_buffer + checksumIndex + 1,
+				net_message.data + checksumIndex + 1,
 				net_message.readcount - checksumIndex - 1,
 				cl->netchan.incoming_sequence,
 				cl->challenge);
@@ -4168,21 +4325,6 @@ void SV_ExecuteClientMessage (client_t *cl)
 					cl->netchan.incoming_sequence);
 				return;
 			}
-#else
-			//r1ch: removed, this has been hacked to death anyway so is waste of cycles
-			/*calculatedChecksum = COM_BlockSequenceCRCByte (
-				net_message_buffer + checksumIndex + 1,
-				net_message.readcount - checksumIndex - 1,
-				cl->netchan.incoming_sequence);
-
-			if (calculatedChecksum != checksum)
-			{
-				Com_DPrintf ("Failed command checksum for %s (%d != %d)/%d\n", 
-					cl->name, calculatedChecksum, checksum, 
-					cl->netchan.incoming_sequence);
-				return;
-			}*/
-#endif
 
 			// MH: get the known command duration (not including unknown dropped packets)
 			cmd_msec = newcmd.msec;

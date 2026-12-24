@@ -20,6 +20,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // sv_game.c -- interface to the game dll
 
 #include "server.h"
+#include "sv_plugin.h"
+#include <stddef.h>
 
 game_export_t	*ge;
 
@@ -59,8 +61,20 @@ typedef struct mdx_head_s
 } mdx_head_t;
 
 static int objectc = 0;
-static char *objectbounds_filename[MAX_MODELS];
-static int object_bounds[MAX_MODELS][MAX_MODELPART_OBJECTS];
+static int objectbounds_cap = 0;
+static char **objectbounds_filename = NULL;
+static int (*object_bounds)[MAX_MODELPART_OBJECTS] = NULL;
+
+static void MDX_EnsureObjectBoundsCap (int cap)
+{
+	if (cap <= objectbounds_cap)
+		return;
+	objectbounds_filename = (char **)Z_Realloc (objectbounds_filename, (size_t)cap * sizeof(char *));
+	object_bounds = (int (*)[MAX_MODELPART_OBJECTS])Z_Realloc (object_bounds, (size_t)cap * sizeof(int[MAX_MODELPART_OBJECTS]));
+	memset (objectbounds_filename + objectbounds_cap, 0, (size_t)(cap - objectbounds_cap) * sizeof(char *));
+	memset (object_bounds + objectbounds_cap, 0, (size_t)(cap - objectbounds_cap) * sizeof(int[MAX_MODELPART_OBJECTS]));
+	objectbounds_cap = cap;
+}
 
 void EXPORT MDX_ClearObjectBoundsCached(void)
 {
@@ -70,15 +84,19 @@ void EXPORT MDX_ClearObjectBoundsCached(void)
 void EXPORT MDX_GetObjectBounds(const char *mdx_filename, model_part_t *model_part)
 {
 	int i, j;
+	int max_models = sv.kpx_active ? (int)sv.kpx_caps.max_models : MAX_MODELS;
+	int max_bounds = svs.kpx_game_ex ? KPX_DEFAULT_MAX_OBJECT_BOUNDS : MAX_OBJECT_BOUNDS;
+
+	MDX_EnsureObjectBoundsCap (max_models);
 	for (i=0; i<objectc; i++)
 	{
 		if (!Q_stricmp(objectbounds_filename[i], mdx_filename))
 			goto ok;
 	}
 	memset(model_part->object_bounds, 0, sizeof(model_part->object_bounds));
-	if (objectc == MAX_MODELS)
+	if (objectc >= max_models)
 	{
-		Com_Printf ("ERROR: MDX_GetObjectBounds: Reached MAX_MODELS limit, unable to load object-bounds\n", LOG_SERVER|LOG_ERROR);
+		Com_Printf ("ERROR: MDX_GetObjectBounds: Reached max_models (%d) limit, unable to load object-bounds\n", LOG_SERVER|LOG_ERROR, max_models);
 		return;
 	}
 	else
@@ -95,18 +113,18 @@ void EXPORT MDX_GetObjectBounds(const char *mdx_filename, model_part_t *model_pa
 			int *NumObjectBounds = ge->GetNumObjectBounds();
 			void **ObjectBoundsPointer = ge->GetObjectBoundsPointer();
 			mdx_head_t head;
-			if (size < sizeof(head))
+			if (size < (int)sizeof(head))
 			{
 invalid:
 				FS_FreeFile(data);
 				Com_Printf("ERROR: MDX_GetObjectBounds: Invalid MDX file \"%s\"\n", LOG_SERVER|LOG_ERROR, mdx_filename);
 				return;
 			}
-			for (j=0; j<sizeof(head)/4; j++)
+			for (j=0; j<(int)(sizeof(head)/4); j++)
 				((int32*)&head)[j] = LittleLong(((int32*)data)[j]);
 			if (head.ident != 0x58504449 || head.num_subobj < 0 || head.num_subobj > MAX_MODELPART_OBJECTS || head.ofs_bboxs + head.num_subobj * head.num_frames * 24 > size)
 				goto invalid;
-			if (*NumObjectBounds + head.num_subobj >= MAX_OBJECT_BOUNDS)
+			if (*NumObjectBounds + head.num_subobj >= max_bounds)
 			{
 				FS_FreeFile(data);
 				Com_Printf ("ERROR: MDX_GetObjectBounds: Out of ObjectBounds items\n", LOG_SERVER|LOG_ERROR);
@@ -206,6 +224,31 @@ void EXPORT PF_Unicast (edict_t *ent, qboolean reliable)
 			return;
 		}
 	}
+#if KINGPIN
+	if (SV_IsKPXPatchMsg (MSG_GetData (), MSG_GetLength ()))
+	{
+		const sv_codec_t *codec = SV_Codec_ForClient (client);
+		if (!codec->accepts_kpx_patch)
+		{
+			char	patch_buf[256];
+			int		plen = MSG_GetLength () - 1;
+			if (plen > 0)
+			{
+				if (plen >= (int)sizeof(patch_buf))
+					plen = (int)sizeof(patch_buf) - 1;
+				memcpy (patch_buf, MSG_GetData () + 1, (size_t)plen);
+				patch_buf[plen] = 0;
+			}
+			else
+				patch_buf[0] = 0;
+
+			MSG_FreeData ();
+			if (patch_buf[0] && codec->handle_filtered_kpx_patch)
+				codec->handle_filtered_kpx_patch (client, patch_buf);
+			return;
+		}
+	}
+#endif
 	SV_AddMessage (client, reliable);
 }
 
@@ -238,6 +281,80 @@ void EXPORT PF_dprintf (const char *fmt, ...)
 	Com_Printf ("%s", LOG_GAME|LOG_DEBUG, msg);
 }
 
+
+#if KINGPIN
+static void SV_ApplyKillerStatsCodec (client_t *cl, edict_t *victim, int level, char *msg, size_t msg_size)
+{
+	const sv_codec_t	*codec;
+	cvar_t				*ka;
+	qboolean			ka_on;
+	qboolean			has_stats = false;
+	int					a1 = 0, a2 = 0, a3 = 0;
+	char				killer_name[64];
+	char				out[256];
+
+	if (!cl || !victim || !msg || !msg[0] || (level & 3) != PRINT_MEDIUM)
+		return;
+
+	codec = SV_Codec_ForClient (cl);
+	if (!codec || !codec->format_killer_stats)
+		return;
+
+	ka = Cvar_FindVar ("sv_killer_armor");
+	ka_on = (ka && ka->value != 0.0f) ? true : false;
+
+	if (ka_on && ge && ge->edicts && maxclients
+		&& SV_Codec_ParseKillerPlainMsg (msg, killer_name, sizeof(killer_name), NULL, NULL))
+	{
+		size_t	klen = strlen (killer_name);
+		int		i, mc = maxclients->intvalue;
+		int		cs_ps = sv.kpx_active ? (int)sv.kpx_caps.cs_playerskins : CS_PLAYERSKINS;
+		edict_t	*killer = NULL;
+
+		for (i = 0; i < mc && (i + 1) < ge->num_edicts; i++)
+		{
+			edict_t *ke = EDICT_NUM (i + 1);
+			if (!ke->inuse || !ke->client || ke == victim)
+				continue;
+
+			if (sv.configstrings)
+			{
+				const char *ps = sv.configstrings[cs_ps + i];
+				if (ps && ps[0])
+				{
+					const char *bs = strchr (ps, '\\');
+					size_t plen = bs ? (size_t)(bs - ps) : strlen (ps);
+					if (plen == klen && memcmp (ps, killer_name, klen) == 0)
+					{
+						killer = ke;
+						break;
+					}
+				}
+			}
+			if (svs.clients && svs.clients[i].state >= cs_connected
+				&& strcmp (svs.clients[i].name, killer_name) == 0)
+			{
+				killer = ke;
+				break;
+			}
+		}
+
+		if (killer && killer->client)
+		{
+			a1 = killer->client->ps.stats[STAT_ARMOR1];
+			a2 = killer->client->ps.stats[STAT_ARMOR2];
+			a3 = killer->client->ps.stats[STAT_ARMOR3];
+			has_stats = true;
+		}
+	}
+
+	if (codec->format_killer_stats (cl, level, msg, a1, a2, a3, has_stats, ka_on, out, sizeof(out)))
+	{
+		if (strlen (out) < msg_size)
+			strcpy (msg, out);
+	}
+}
+#endif
 
 /*
 ===============
@@ -299,6 +416,9 @@ void EXPORT PF_cprintf (edict_t *ent, int level, const char *fmt, ...)
 			return;
 		}
 
+#if KINGPIN
+		SV_ApplyKillerStatsCodec (client, ent, level, msg, sizeof(msg));
+#endif
 		SV_ClientPrintf (client, level, "%s", msg);
 	}
 	else
@@ -466,9 +586,13 @@ void EXPORT PF_Configstring (int index, char *val)
 {
 	char	safestring[MAX_QPATH];
 	size_t	length;
+	int		max_cs = sv.kpx_active ? sv.kpx_caps.max_configstrings : MAX_CONFIGSTRINGS;
+	int		cs_playerskins = sv.kpx_active ? sv.kpx_caps.cs_playerskins : CS_PLAYERSKINS;
+	int		cs_models = sv.kpx_active ? sv.kpx_caps.cs_models : CS_MODELS;
+	int		cs_general = sv.kpx_active ? sv.kpx_caps.cs_general : CS_GENERAL;
 			
 
-	if (index < 0 || index >= MAX_CONFIGSTRINGS)
+	if (index < 0 || index >= max_cs)
 		Com_Error (ERR_DROP, "configstring: bad index %i (data: %s)", index, MakePrintable(val, 0));
 
 	if (!val)
@@ -485,7 +609,7 @@ void EXPORT PF_Configstring (int index, char *val)
 
 	//r1: note, only checking up to maxclients. some mod authors are unaware of CS_GENERAL
 	//and override playerskins with custom info, ugh :(
-	if (val[0] && sv_validate_playerskins->intvalue && index >= CS_PLAYERSKINS && index < CS_PLAYERSKINS + maxclients->intvalue)
+	if (val[0] && sv_validate_playerskins->intvalue && index >= cs_playerskins && index < cs_playerskins + maxclients->intvalue)
 	{
 		char	*p;
 		char	*player_name;
@@ -591,7 +715,7 @@ fixed:
 
 	length = strlen(val);
 
-	if (index > CS_MODELS && index < CS_GENERAL)
+	if (index > cs_models && index < cs_general)
 	{
 		//r1: more configstring validation - some mods don't check the name\model/skin lengths and
 		//this results in overwrite of CS_PLAYERSKINS subscripts.
@@ -604,7 +728,7 @@ fixed:
 			val = safestring;
 		}
 	}
-	else if (length > (sizeof(sv.configstrings[index])*(MAX_CONFIGSTRINGS-index))-1)
+	else if (length > (sizeof(sv.configstrings[index])*(max_cs-index))-1)
 	{
 		//way too long, bail out
 		Com_Error (ERR_DROP, "configstring: index %d, '%s': too long", index, val);
@@ -782,7 +906,10 @@ void EXPORT PF_WriteString (const char *s) {
 }
 
 void EXPORT PF_WritePos (vec3_t pos) {
+	int prev = MSG_GetWriteProtocol ();
+	MSG_SetWriteProtocol (sv.kpx_active ? PROTOCOL_KPX : PROTOCOL_ORIGINAL);
 	MSG_WritePos (pos);
+	MSG_SetWriteProtocol (prev);
 }
 
 void EXPORT PF_WriteDir (vec3_t dir) {
@@ -880,29 +1007,34 @@ void EXPORT PF_StartSound (edict_t *entity, int channel, int sound_num, float vo
 		return;
 	}
 
-	if (sound_num >= MAX_SOUNDS || sound_num < 0)
 	{
-		Com_Printf ("GAME ERROR: PF_StartSound with illegal soundindex %d, ignored\n", LOG_SERVER|LOG_GAMEDEBUG|LOG_ERROR, sound_num);
+		int max_sounds = sv.kpx_active ? (int)sv.kpx_caps.max_sounds : MAX_SOUNDS;
+		int cs_sounds = sv.kpx_active ? sv.kpx_caps.cs_sounds : CS_SOUNDS;
 
-		if (sv_gamedebug->intvalue >= 2)
-			Sys_DebugBreak ();
-		return;
-	}
+		if (sound_num >= max_sounds || sound_num < 0)
+		{
+			Com_Printf ("GAME ERROR: PF_StartSound with illegal soundindex %d, ignored\n", LOG_SERVER|LOG_GAMEDEBUG|LOG_ERROR, sound_num);
 
-	channel &= ~CHAN_SERVER_ATTN_CALC;
+			if (sv_gamedebug->intvalue >= 2)
+				Sys_DebugBreak ();
+			return;
+		}
+
+		channel &= ~CHAN_SERVER_ATTN_CALC;
 
 #if KINGPIN
-	{
-		// MH: drop curse sounds when parental lock is enabled
-		int p = NUM_FOR_EDICT(entity);
-		if (p >= 1 && p <= maxclients->intvalue && svs.clients[p - 1].nocurse)
 		{
-			const char *path = sv.configstrings[CS_SOUNDS + sound_num];
-			if (((!strncmp(path, "actors/male/", 12) || !strncmp(path, "actors/female/", 14)) && strchr(path + 14, '/')) || !strncmp(path, "actors/player/male/profanity/", 29))
-				return;
+			// MH: drop curse sounds when parental lock is enabled
+			int p = NUM_FOR_EDICT(entity);
+			if (p >= 1 && p <= maxclients->intvalue && svs.clients[p - 1].nocurse)
+			{
+				const char *path = sv.configstrings[cs_sounds + sound_num];
+				if (((!strncmp(path, "actors/male/", 12) || !strncmp(path, "actors/female/", 14)) && strchr(path + 14, '/')) || !strncmp(path, "actors/player/male/profanity/", 29))
+					return;
+			}
 		}
-	}
 #endif
+	}
 
 #if !KINGPIN
 	//r1: func_plat and friends trickery
@@ -969,8 +1101,12 @@ void SV_ShutdownGameProgs (void)
 	if (!ge)
 		return;
 	ge->Shutdown ();
+	SV_PluginUnloadAll ();
 	Sys_UnloadGame ();
 	ge = NULL;
+	svs.kpx_game_ex = false;
+	svs.kpx_client_pmove_ex_offset = 0;
+	svs.kpx_set_level_mode = NULL;
 
 	Cvar_ForceSet ("g_features", "0");
 	svs.game_features = 0;
@@ -980,6 +1116,38 @@ void SV_ShutdownGameProgs (void)
 
 	//r1: check all memory from game was cleaned.
 	Z_CheckGameLeaks();
+}
+
+void SV_GetClientPmoveEx (const edict_t *ent, int out_origin[3], int out_velocity[3])
+{
+	if (!ent || !ent->client)
+	{
+		out_origin[0] = out_origin[1] = out_origin[2] = 0;
+		out_velocity[0] = out_velocity[1] = out_velocity[2] = 0;
+		return;
+	}
+	if (svs.kpx_game_ex && svs.kpx_client_pmove_ex_offset > 0)
+	{
+		const kpx_pmove_coords_t *coords = (const kpx_pmove_coords_t *)((const byte *)ent->client + svs.kpx_client_pmove_ex_offset);
+		out_origin[0] = coords->origin[0];
+		out_origin[1] = coords->origin[1];
+		out_origin[2] = coords->origin[2];
+		out_velocity[0] = coords->velocity[0];
+		out_velocity[1] = coords->velocity[1];
+		out_velocity[2] = coords->velocity[2];
+		return;
+	}
+	out_origin[0] = ent->client->ps.pmove.origin[0];
+	out_origin[1] = ent->client->ps.pmove.origin[1];
+	out_origin[2] = ent->client->ps.pmove.origin[2];
+	out_velocity[0] = ent->client->ps.pmove.velocity[0];
+	out_velocity[1] = ent->client->ps.pmove.velocity[1];
+	out_velocity[2] = ent->client->ps.pmove.velocity[2];
+}
+
+void EXPORT SV_PmoveEx (pmove_t *pm, int origin32[3], int velocity32[3])
+{
+	PmoveEx (pm, origin32, velocity32);
 }
 
 /*
@@ -1080,15 +1248,49 @@ void EXPORT SCR_DebugGraph (float value, int color)
 }
 #endif
 
+static void SV_FillGameLimitsFromCaps (kpx_game_limits_t *dst, const kpx_caps_t *caps, int max_object_bounds)
+{
+	memset (dst, 0, sizeof(*dst));
+	dst->max_edicts = (int)caps->max_edicts;
+	dst->max_models = (int)caps->max_models;
+	dst->max_sounds = (int)caps->max_sounds;
+	dst->max_images = (int)caps->max_images;
+	dst->max_lightflares = (int)caps->max_lightflares;
+	dst->max_juniors = (int)caps->max_juniors;
+	dst->max_clients = (int)caps->max_clients;
+	dst->max_object_bounds = max_object_bounds;
+	dst->coord_bits = (int)caps->coord_bits;
+	dst->cs_models = caps->cs_models;
+	dst->cs_sounds = caps->cs_sounds;
+	dst->cs_images = caps->cs_images;
+	dst->cs_modelskins = caps->cs_modelskins;
+	dst->cs_lights = caps->cs_lights;
+	dst->cs_items = caps->cs_items;
+	dst->cs_playerskins = caps->cs_playerskins;
+	dst->cs_lightflares = caps->cs_lightflares;
+	dst->cs_juniors = caps->cs_juniors;
+	dst->cs_general = caps->cs_general;
+	dst->max_configstrings = caps->max_configstrings;
+}
+
 void SV_InitGameProgs (void)
 {
 	edict_t			*ent;
 	int				i;
 	game_import_t	import;
+	game_import_t	wrapped_import;
+	game_export_t	*real_ge = NULL;
+	kpx_caps_t		stock_caps;
 
 	// unload anything we have now
 	if (ge)
 		SV_ShutdownGameProgs ();
+
+	KPX_CapsInitStock (&stock_caps);
+	SV_FillGameLimitsFromCaps (&svs.kpx_stock_limits, &stock_caps, MAX_OBJECT_BOUNDS);
+	svs.kpx_set_level_mode = NULL;
+	svs.kpx_game_ex = false;
+	svs.kpx_client_pmove_ex_offset = 0;
 
 	// load a new game dll
 	import.multicast = SV_Multicast;
@@ -1152,33 +1354,89 @@ void SV_InitGameProgs (void)
 	import.SaveCurrentGame = SV_SaveNewLevel;
 #endif
 
-	ge = (game_export_t *)Sys_GetGameAPI (&import, sv.attractloop);
+	SV_PluginWrapImports (&import, &wrapped_import);
 
-	if (!ge)
-		Com_Error (ERR_HARD, "failed to load game DLL");
-
-	i = ge->apiversion;
-
-	if (i != GAME_API_VERSION)
+	if (kp_extlimits_game && kp_extlimits_game->value != 0)
 	{
-		//note, don't call usual unloadgame since that executes DLL code (which is invalid)
-		Sys_UnloadGame ();
-		ge = NULL;
-#if KINGPIN
-		Com_Error (ERR_HARD, "Game is API version %i (not supported).", i);
-#else
-		Com_Error (ERR_HARD, "Game is API version %i (not supported by this version R1Q2).", i);
-#endif
-		return;
+		game_import_ex_t	import_ex;
+		game_export_ex_t	*ge_ex;
+		qboolean			found_ex = false;
+		kpx_caps_t			caps;
+
+		KPX_CapsInitExtended (&caps);
+		svs.kpx_caps = caps;
+		SV_FillGameLimitsFromCaps (&svs.kpx_ext_limits, &caps, KPX_DEFAULT_MAX_OBJECT_BOUNDS);
+
+		memset (&import_ex, 0, sizeof(import_ex));
+		import_ex.apiversion = GAME_API_VERSION_KPX;
+		import_ex.struct_size = (int)sizeof(import_ex);
+		import_ex.base = wrapped_import;
+		import_ex.limits = svs.kpx_ext_limits;
+		import_ex.PmoveEx = SV_PmoveEx;
+
+		ge_ex = (game_export_ex_t *)Sys_GetGameAPIEx (&import_ex, sv.attractloop, &found_ex);
+		if (!found_ex)
+		{
+			/* Graceful v3 fallback: never crash stock/legacy v3 game DLLs when kp_extlimits_game is enabled */
+			Com_Printf ("Note: Game DLL does not export GetGameAPIEx (v%i); falling back to Protocol 32 v3 API.\n",
+				LOG_SERVER | LOG_NOTICE, GAME_API_VERSION_KPX);
+		}
+		else
+		{
+			if (!ge_ex)
+				Com_Error (ERR_HARD, "failed to load KPX game DLL");
+			if (ge_ex->apiversion != GAME_API_VERSION_KPX
+				|| ge_ex->struct_size < (int)offsetof(game_export_ex_t, SetLevelMode))
+			{
+				Sys_UnloadGame ();
+				ge = NULL;
+				Com_Error (ERR_HARD, "KPX game DLL is API version %i (size %i), expected %i",
+					ge_ex->apiversion, ge_ex->struct_size, GAME_API_VERSION_KPX);
+				return;
+			}
+			svs.kpx_game_ex = true;
+			svs.kpx_client_pmove_ex_offset = ge_ex->client_pmove_ex_offset;
+			if (ge_ex->struct_size >= (int)sizeof(game_export_ex_t))
+				svs.kpx_set_level_mode = ge_ex->SetLevelMode;
+			real_ge = &ge_ex->base;
+			Com_Printf ("Loaded KPX Game DLL, version %d%s\n", LOG_SERVER, ge_ex->apiversion,
+				svs.kpx_set_level_mode ? " (per-map P32/P33 SetLevelMode)" : "");
+		}
 	}
 
-	Com_Printf ("Loaded Game DLL, version %d\n", LOG_SERVER, ge->apiversion);
+	if (!real_ge)
+	{
+		KPX_CapsInitStock (&svs.kpx_caps);
+		svs.kpx_game_ex = false;
+		svs.kpx_client_pmove_ex_offset = 0;
+		svs.kpx_set_level_mode = NULL;
+
+		real_ge = (game_export_t *)Sys_GetGameAPI (&wrapped_import, sv.attractloop);
+
+		if (!real_ge)
+			Com_Error (ERR_HARD, "failed to load game DLL");
+
+		i = real_ge->apiversion;
+
+		if (i != GAME_API_VERSION)
+		{
+			//note, don't call usual unloadgame since that executes DLL code (which is invalid)
+			Sys_UnloadGame ();
+			ge = NULL;
+			Com_Error (ERR_HARD, "Game is API version %i (not supported).", i);
+			return;
+		}
+
+		Com_Printf ("Loaded Game DLL, version %d\n", LOG_SERVER, real_ge->apiversion);
+	}
 
 	//r1: verify we got essential exports
-	if (!ge->ClientCommand || !ge->ClientBegin || !ge->ClientConnect || !ge->ClientDisconnect || !ge->ClientUserinfoChanged ||
-		!ge->ReadGame || !ge->ReadLevel || !ge->RunFrame || !ge->ServerCommand || !ge->Shutdown || !ge->SpawnEntities ||
-		!ge->WriteGame || !ge->WriteLevel || !ge->Init)
+	if (!real_ge->ClientCommand || !real_ge->ClientBegin || !real_ge->ClientConnect || !real_ge->ClientDisconnect || !real_ge->ClientUserinfoChanged ||
+		!real_ge->ReadGame || !real_ge->ReadLevel || !real_ge->RunFrame || !real_ge->ServerCommand || !real_ge->Shutdown || !real_ge->SpawnEntities ||
+		!real_ge->WriteGame || !real_ge->WriteLevel || !real_ge->Init)
 		Com_Error (ERR_HARD, "Game is missing required exports");
+
+	ge = SV_PluginLoadAll (real_ge);
 
 	ge->Init ();
 	if (!ge->edicts)

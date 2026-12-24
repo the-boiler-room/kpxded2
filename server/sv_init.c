@@ -29,6 +29,177 @@ extern	time_t	server_start_time;
 server_static_t	svs;				// persistant server info
 server_t		sv;					// local server
 
+static qboolean	sv_kpx_load_overflow = false;
+
+void SV_FreeLevelBuffers (void)
+{
+	SV_PurgeTickEntities ();
+	free (sv.models);
+	sv.models = NULL;
+	free (sv.configstrings);
+	sv.configstrings = NULL;
+	sv.dlconfigstrings = NULL;
+	free (sv.kpx_baselines);
+	sv.kpx_baselines = NULL;
+}
+
+void SV_AllocLevelBuffers (qboolean kpx_active)
+{
+	kpx_caps_t	caps;
+
+	SV_FreeLevelBuffers ();
+	if (kpx_active)
+		KPX_CapsInitExtended (&caps);
+	else
+		KPX_CapsInitStock (&caps);
+
+	sv.kpx_active = kpx_active;
+	sv.kpx_caps = caps;
+
+	sv.models = (struct cmodel_s **)calloc ((size_t)caps.max_models, sizeof(struct cmodel_s *));
+	sv.configstrings = (char (*)[MAX_QPATH])calloc ((size_t)(caps.max_configstrings + caps.max_images), MAX_QPATH);
+	sv.dlconfigstrings = sv.configstrings + caps.max_configstrings;
+
+	if (kpx_active)
+		sv.kpx_baselines = (entity_state_t *)calloc ((size_t)caps.max_edicts, sizeof(entity_state_t));
+
+	if (!sv.models || !sv.configstrings || (kpx_active && !sv.kpx_baselines))
+		Com_Error (ERR_FATAL, "SV_AllocLevelBuffers: out of memory");
+}
+
+static qboolean SV_WorldspawnRequestsKPX (const char *entstr)
+{
+	const char	*p = entstr;
+	char		key[64], val[64];
+
+	if (!p)
+		return false;
+
+	/* Parse only the first entity block (worldspawn) */
+	while (*p && *p != '{')
+		p++;
+	if (*p != '{')
+		return false;
+	p++;
+
+	while (*p)
+	{
+		size_t n;
+		while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+			p++;
+		if (*p == '}' || !*p)
+			break;
+		if (*p != '"')
+		{
+			while (*p && *p != '\n' && *p != '}')
+				p++;
+			continue;
+		}
+		p++;
+		n = 0;
+		while (*p && *p != '"' && n + 1 < sizeof(key))
+			key[n++] = *p++;
+		key[n] = 0;
+		while (*p && *p != '"')
+			p++;
+		if (*p == '"')
+			p++;
+
+		while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+			p++;
+		if (*p != '"')
+			continue;
+		p++;
+		n = 0;
+		while (*p && *p != '"' && n + 1 < sizeof(val))
+			val[n++] = *p++;
+		val[n] = 0;
+		while (*p && *p != '"')
+			p++;
+		if (*p == '"')
+			p++;
+
+		if ((!Q_stricmp (key, "kpx_only") || !Q_stricmp (key, "kpx_require") || !Q_stricmp (key, "kpx"))
+			&& atoi (val) != 0)
+			return true;
+	}
+	return false;
+}
+
+qboolean SV_MapRequiresKPX (server_state_t serverstate, const char **out_reason)
+{
+	vec3_t	wmins, wmaxs;
+	int		i;
+
+	if (out_reason)
+		*out_reason = "";
+
+	if (!svs.kpx_game_ex)
+		return false;
+
+	/* Legacy KPX v4 DLL without SetLevelMode stays fixed in P33 mode */
+	if (!svs.kpx_set_level_mode)
+	{
+		if (out_reason)
+			*out_reason = "kpx_v4_fixed";
+		return true;
+	}
+
+	if (sv_kpx_force && sv_kpx_force->intvalue != 0)
+	{
+		if (out_reason)
+			*out_reason = "sv_kpx_force";
+		return true;
+	}
+
+	if (maxclients && maxclients->intvalue > MAX_CLIENTS)
+	{
+		if (out_reason)
+			*out_reason = "maxclients > 256";
+		return true;
+	}
+
+	if (serverstate == ss_game)
+	{
+		if (CM_IsQBSP ())
+		{
+			if (out_reason)
+				*out_reason = "QBSP map";
+			return true;
+		}
+		CM_WorldBounds (wmins, wmaxs);
+		for (i = 0; i < 3; i++)
+		{
+			if (wmins[i] < -4095.0f || wmaxs[i] > 4095.0f)
+			{
+				if (out_reason)
+					*out_reason = "world bounds > 4096";
+				return true;
+			}
+		}
+		if (CM_NumInlineModels >= 254)
+		{
+			if (out_reason)
+				*out_reason = "inline models >= 254";
+			return true;
+		}
+		if (CM_NumAreas () > MAX_MAP_AREAS)
+		{
+			if (out_reason)
+				*out_reason = "areas > 256";
+			return true;
+		}
+		if (SV_WorldspawnRequestsKPX (CM_EntityString ()))
+		{
+			if (out_reason)
+				*out_reason = "worldspawn kpx_only";
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /*
 ================
 SV_FindIndex
@@ -38,6 +209,15 @@ SV_FindIndex
 int SV_FindIndex (const char *name, int start, int maxIndex, qboolean create)
 {
 	int		i;
+	int		cs_sounds = sv.kpx_active ? sv.kpx_caps.cs_sounds : CS_SOUNDS;
+	int		cs_models = sv.kpx_active ? sv.kpx_caps.cs_models : CS_MODELS;
+	int		cs_items = sv.kpx_active ? sv.kpx_caps.cs_items : CS_ITEMS;
+	int		cs_images = sv.kpx_active ? sv.kpx_caps.cs_images : CS_IMAGES;
+	int		cs_lights = sv.kpx_active ? sv.kpx_caps.cs_lights : CS_LIGHTS;
+	int		cs_general = sv.kpx_active ? sv.kpx_caps.cs_general : CS_GENERAL;
+	int		max_sounds = sv.kpx_active ? (int)sv.kpx_caps.max_sounds : MAX_SOUNDS;
+	int		max_models = sv.kpx_active ? (int)sv.kpx_caps.max_models : MAX_MODELS;
+	int		max_images = sv.kpx_active ? (int)sv.kpx_caps.max_images : MAX_IMAGES;
 	
 	if (!name || !name[0])
 	{
@@ -60,6 +240,12 @@ int SV_FindIndex (const char *name, int start, int maxIndex, qboolean create)
 		return 0;
 
 	if (i == maxIndex) {
+		/* 2-pass P32 -> P33 auto-promotion when map precaches exceed stock limits */
+		if (sv.state == ss_loading && !sv.kpx_active && svs.kpx_game_ex && svs.kpx_set_level_mode)
+		{
+			sv_kpx_load_overflow = true;
+			return 0;
+		}
 		Com_Printf ("ERROR: Ran out of configstrings while attempting to add '%s' (%d,%d)\n", LOG_SERVER|LOG_ERROR, name, start, maxIndex);
 		Com_Printf ("Dumping configstrings in use to 'configstrings.txt'...", LOG_SERVER|LOG_ERROR);
 		{
@@ -69,27 +255,27 @@ int SV_FindIndex (const char *name, int start, int maxIndex, qboolean create)
 				Com_Printf ("failed.\n", LOG_SERVER|LOG_ERROR);
 			} else {
 				fprintf (cs, "configstring dump:\n\nCS_SOUNDS:\n");
-				for (i = CS_SOUNDS; i < CS_SOUNDS+MAX_SOUNDS; i++)
+				for (i = cs_sounds; i < cs_sounds+max_sounds; i++)
 					fprintf (cs, "%i: %s\n", i, sv.configstrings[i]);
 
 				fprintf (cs, "\nCS_MODELS:\n");
-				for (i = CS_MODELS; i < CS_MODELS+MAX_MODELS; i++)
+				for (i = cs_models; i < cs_models+max_models; i++)
 					fprintf (cs, "%i: %s\n", i, sv.configstrings[i]);
 
 				fprintf (cs, "\nCS_ITEMS:\n");
-				for (i = CS_ITEMS; i < CS_ITEMS+MAX_ITEMS; i++)
+				for (i = cs_items; i < cs_items+MAX_ITEMS; i++)
 					fprintf (cs, "%i: %s\n", i, sv.configstrings[i]);
 
 				fprintf (cs, "\nCS_IMAGES:\n");
-				for (i = CS_IMAGES; i < CS_IMAGES+MAX_IMAGES; i++)
+				for (i = cs_images; i < cs_images+max_images; i++)
 					fprintf (cs, "%i: %s\n", i, sv.configstrings[i]);
 
 				fprintf (cs, "\nCS_LIGHTS:\n");
-				for (i = CS_LIGHTS; i < CS_LIGHTS+MAX_LIGHTSTYLES; i++)
+				for (i = cs_lights; i < cs_lights+MAX_LIGHTSTYLES; i++)
 					fprintf (cs, "%i: %s\n", i, sv.configstrings[i]);
 
 				fprintf (cs, "\nCS_GENERAL:\n");
-				for (i = CS_GENERAL; i < CS_GENERAL+MAX_GENERAL; i++)
+				for (i = cs_general; i < cs_general+MAX_GENERAL; i++)
 					fprintf (cs, "%i: %s\n", i, sv.configstrings[i]);
 
 				fclose (cs);
@@ -132,10 +318,82 @@ int SV_FindIndex (const char *name, int start, int maxIndex, qboolean create)
 	connecting.
 */
 
+qboolean SV_IsBlockedDownloadExt (const char *name)
+{
+	static const char *blocked_exts[] = {
+		"dll", "exe", "bat", "cmd", "com", "msi", "ps1", "vbs",
+		"js", "scr", "pif", "reg", "sys", "ocx", "cpl", "lnk", "hta", "so", "sh", NULL
+	};
+	const char *ext;
+	int i;
+
+	if (!name || !name[0])
+		return true;
+	ext = strrchr(name, '.');
+	if (!ext)
+		return false;
+	ext++;
+	for (i = 0; blocked_exts[i]; i++)
+	{
+		if (!Q_stricmp(ext, blocked_exts[i]))
+			return true;
+	}
+	return false;
+}
+
+qboolean SV_ParseModStackPath (const char *path, char *moddir, int moddir_size, const char **relpath_out)
+{
+	int count, i, best_idx = -1;
+	size_t best_len = 0;
+	const char *p, *rel;
+
+	if (moddir && moddir_size > 0)
+		moddir[0] = 0;
+	if (relpath_out)
+		*relpath_out = NULL;
+	if (!path || path[0] != '@')
+		return false;
+
+	p = path + 1;
+	count = FS_GetPackDirCount();
+	for (i = 0; i < count; i++)
+	{
+		const char *m = FS_GetPackDir(i);
+		size_t len;
+		if (!m || !m[0])
+			continue;
+		len = strlen(m);
+		if (len > best_len && !Q_strncasecmp(p, m, (int)len) && p[len] == '/')
+		{
+			best_len = len;
+			best_idx = i;
+		}
+	}
+	if (best_idx < 0)
+		return false;
+
+	rel = p + best_len + 1;
+	if (!rel[0] || strstr(rel, "..") || strchr(rel, '\\') || strchr(rel, ':') || rel[0] == '/')
+		return false;
+	if (SV_IsBlockedDownloadExt(rel))
+		return false;
+
+	if (moddir && moddir_size > 0)
+	{
+		Q_strncpy(moddir, FS_GetPackDir(best_idx), (size_t)(moddir_size - 1));
+		moddir[moddir_size - 1] = 0;
+	}
+	if (relpath_out)
+		*relpath_out = rel;
+	return true;
+}
+
 static void DownloadIndex(const char *name)
 {
-	char lwrname[MAX_QPATH], *ext;
-	int i;
+	char lwrname[MAX_QPATH], moddir[64], owner[64];
+	const char *relpath = NULL;
+	qboolean ismodpath = false;
+	int i, max_dl;
 
 	// only add to the downloadable files list during the map loading phase
 	if (!allow_download->intvalue || sv.state != ss_loading)
@@ -151,58 +409,89 @@ static void DownloadIndex(const char *name)
 		return;
 	}
 
-	ext = strrchr(lwrname, '.');
-	if (ext && (!strcmp(ext+1, "dll") || !strcmp(ext+1, "exe")))
+	if (SV_IsBlockedDownloadExt(lwrname))
 	{
-		Com_Printf ("WARNING: '%s' will not be downloadable because it is an executable.\n", LOG_SERVER|LOG_WARNING, lwrname);
+		Com_Printf ("WARNING: '%s' will not be downloadable because its file type is blocked.\n", LOG_SERVER|LOG_WARNING, lwrname);
 		return;
 	}
 
-	if (!strchr(lwrname, '/') && !Cvar_VariableString("clientdir")[0])
+	if (lwrname[0] == '@')
 	{
-		Com_Printf ("WARNING: '%s' will not be downloadable because it is not in a subdirectory.\n", LOG_SERVER|LOG_WARNING, lwrname);
-		return;
+		size_t rlen;
+		qboolean ispak;
+
+		if (!SV_ParseModStackPath(lwrname, moddir, sizeof(moddir), &relpath))
+			return;
+		if (FS_OpenFileInModDir(moddir, relpath, NULL, HANDLE_NONE, NULL) <= 0)
+			return;
+		rlen = strlen(relpath);
+		ispak = (rlen == 8 && !strncmp(relpath, "pak", 3) && relpath[3] >= '0' && relpath[3] <= '9' && !strcmp(relpath + 4, ".pak"));
+		if (!ispak && lastpakfile)
+			return;
+		ismodpath = true;
+	}
+	else
+	{
+		if (!strchr(lwrname, '/') && !Cvar_VariableString("clientdir")[0])
+		{
+			Com_Printf ("WARNING: '%s' will not be downloadable because it is not in a subdirectory.\n", LOG_SERVER|LOG_WARNING, lwrname);
+			return;
+		}
+
+		// don't add files that are in a PAK
+		if (FS_LoadFile(lwrname, NULL) > 0 && lastpakfile)
+			return;
 	}
 
-	// don't add files that are in a PAK
-	if (FS_LoadFile(lwrname, NULL) > 0 && lastpakfile)
-		return;
+	max_dl = sv.kpx_active ? (int)sv.kpx_caps.max_images : MAX_IMAGES;
 
-	for (i=0; i<MAX_IMAGES && sv.dlconfigstrings[i][0]; i++)
+	for (i=0; i<max_dl && sv.dlconfigstrings[i][0]; i++)
 		if (!strcmp(sv.dlconfigstrings[i], lwrname))
 			return;
-	if (i == MAX_IMAGES)
+	if (i == max_dl)
 	{
 		Com_Printf ("WARNING: Ran out of download configstrings while attempting to add '%s'\n", LOG_SERVER|LOG_WARNING, lwrname);
 		return;
 	}
 
 	strcpy(sv.dlconfigstrings[i], lwrname);
+
+	if (!ismodpath && FS_FindFileOwnerModDir(lwrname, owner, sizeof(owner)))
+	{
+		if (1 + strlen(owner) + 1 + strlen(lwrname) < sizeof(lwrname))
+			DownloadIndex(va("@%s/%s", owner, lwrname));
+	}
 }
 
 int EXPORT SV_ModelIndex (const char *name)
 {
 	char lwrname[MAX_QPATH];
+	int cs_models = sv.kpx_active ? sv.kpx_caps.cs_models : CS_MODELS;
+	int max_models = sv.kpx_active ? (int)sv.kpx_caps.max_models : MAX_MODELS;
 
 	if (!name || !name[0] || strlen(name) >= sizeof(sv.configstrings[0]))
 		return 0;
 	strcpy(lwrname, name);
 	Q_strlwr(lwrname);
+	if (sv.kpx_active && strcmp(lwrname, KPX_RESERVED_PLAYER_MODEL_NAME) == 0)
+		return KPX_RESERVED_PLAYER_MODEL_INDEX;
 
-	return SV_FindIndex (lwrname, CS_MODELS, MAX_MODELS, true);
+	return SV_FindIndex (lwrname, cs_models, max_models, true);
 }
 
 int EXPORT SV_SoundIndex (const char *name)
 {
 	char lwrname[MAX_QPATH];
 	int i;
+	int cs_sounds = sv.kpx_active ? sv.kpx_caps.cs_sounds : CS_SOUNDS;
+	int max_sounds = sv.kpx_active ? (int)sv.kpx_caps.max_sounds : MAX_SOUNDS;
 
 	if (!name || !name[0] || strlen(name) >= sizeof(lwrname))
 		return 0;
 	strcpy(lwrname, name);
 	Q_strlwr(lwrname);
 
-	i = SV_FindIndex (lwrname, CS_SOUNDS, MAX_SOUNDS, true);
+	i = SV_FindIndex (lwrname, cs_sounds, max_sounds, true);
 	if (i && lwrname[0] != '*')
 	{
 		char buf[MAX_QPATH + 1];
@@ -221,6 +510,8 @@ int EXPORT SV_ImageIndex (const char *name)
 {
 	char lwrname[MAX_QPATH];
 	int i;
+	int cs_images = sv.kpx_active ? sv.kpx_caps.cs_images : CS_IMAGES;
+	int max_images = sv.kpx_active ? (int)sv.kpx_caps.max_images : MAX_IMAGES;
 
 	if (!name || !name[0] || !strchr(name+1,'/') || strlen(name) >= sizeof(lwrname))
 		return 0;
@@ -229,7 +520,7 @@ int EXPORT SV_ImageIndex (const char *name)
 
 	// Kingpin always begins image files with "/pics/"
 	if (!strncmp(lwrname, "/pics/", 6))
-		i = SV_FindIndex (lwrname, CS_IMAGES, MAX_IMAGES, true);
+		i = SV_FindIndex (lwrname, cs_images, max_images, true);
 	else
 		i = 0;
 	DownloadIndex(lwrname[0] == '/' ? lwrname+1 : lwrname);
@@ -240,8 +531,11 @@ int	EXPORT SV_SkinIndex(int modelindex, const char *name)
 {
 	char lwrname[MAX_QPATH];
 	int i, len, len2;
+	int cs_models = sv.kpx_active ? sv.kpx_caps.cs_models : CS_MODELS;
+	int cs_modelskins = sv.kpx_active ? sv.kpx_caps.cs_modelskins : CS_MODELSKINS;
+	int max_models = sv.kpx_active ? (int)sv.kpx_caps.max_models : MAX_MODELS;
 
-	if ((uint32)modelindex >= MAX_MODELS)
+	if ((uint32)modelindex >= (uint32)max_models)
 		return 0;
 
 	len = strlen(name);
@@ -249,7 +543,7 @@ int	EXPORT SV_SkinIndex(int modelindex, const char *name)
 	{
 		if (sv_gamedebug->intvalue)
 		{
-			Com_Printf("GAME WARNING: skinindex: Abnormal skin length (%d) for model %s\n", LOG_WARNING | LOG_GAMEDEBUG | LOG_SERVER, len, sv.configstrings[CS_MODELS + modelindex]);
+			Com_Printf("GAME WARNING: skinindex: Abnormal skin length (%d) for model %s\n", LOG_WARNING | LOG_GAMEDEBUG | LOG_SERVER, len, sv.configstrings[cs_models + modelindex]);
 			if (sv_gamedebug->intvalue >= 3)
 				Sys_DebugBreak();
 		}
@@ -259,26 +553,26 @@ int	EXPORT SV_SkinIndex(int modelindex, const char *name)
 	strcpy(lwrname, name);
 	Q_strlwr(lwrname);
 
-	len2 = strlen(sv.configstrings[CS_MODELSKINS + modelindex]);
+	len2 = strlen(sv.configstrings[cs_modelskins + modelindex]);
 	for (i = 0; i < len2; i += len)
-		if (!strncmp(sv.configstrings[CS_MODELSKINS + modelindex] + i, lwrname, len))
+		if (!strncmp(sv.configstrings[cs_modelskins + modelindex] + i, lwrname, len))
 			return i;
 
 	if (len2 + len >= MAX_QPATH)
 	{
-		Com_Printf("GAME ERROR: skinindex: Too many skins for model %s\n", LOG_ERROR | LOG_GAMEDEBUG | LOG_SERVER, sv.configstrings[CS_MODELS + modelindex]);
+		Com_Printf("GAME ERROR: skinindex: Too many skins for model %s\n", LOG_ERROR | LOG_GAMEDEBUG | LOG_SERVER, sv.configstrings[cs_models + modelindex]);
 		if (sv_gamedebug->intvalue >= 2)
 			Sys_DebugBreak();
 		return 0;
 	}
 
-	strcpy(sv.configstrings[CS_MODELSKINS + modelindex] + len2, lwrname);
+	strcpy(sv.configstrings[cs_modelskins + modelindex] + len2, lwrname);
 
 	if (sv.state != ss_loading)
 	{
 		MSG_BeginWriting (svc_configstring);
-		MSG_WriteShort (CS_MODELSKINS + modelindex);
-		MSG_WriteString (sv.configstrings[CS_MODELSKINS + modelindex]);
+		MSG_WriteShort (cs_modelskins + modelindex);
+		MSG_WriteString (sv.configstrings[cs_modelskins + modelindex]);
 		MSG_WriteByte (len);
 		SV_Multicast (NULL, MULTICAST_ALL_R);
 	}
@@ -360,35 +654,29 @@ clients along with it.
 */
 static void SV_SpawnServer (const char *server, const char *spawnpoint, server_state_t serverstate, qboolean attractloop, qboolean loadgame)
 {
-	int			i;
-	uint32		checksum;
+	int			i, pass;
+	uint32		checksum = 0;
 	char		*cmd;
-	char		playerskins[MAX_CLIENTS][MAX_QPATH];
+	char		playerskins[KPX_DEFAULT_MAX_CLIENTS][MAX_QPATH];
+	char		mapfile[MAX_QPATH];
+	cmodel_t	*world_cmodel;
+	qboolean	level_kpx;
+	const char	*kpx_reason = "";
+	int			ibsp_lm = 0, ibsp_faces = 0, ibsp_verts = 0;
 
 #if KINGPIN
 	// clear download cache
 	ClearCachedDownloads();
+	SV_Vote_Reset ();
 #endif
 
-#if !KINGPIN
-	//r1: get latched vars
-	if (Cvar_GetNumLatchedVars() || sv_recycle->intvalue)
-	{
-		Com_Printf ("SV_SpawnServer: Reloading Game DLL.\n", LOG_SERVER);
-		SV_InitGame();
-
-		if (sv_recycle->intvalue != 2)
-			Cvar_ForceSet ("sv_recycle", "0");
-	}
-	else
-#endif
 	// MH: apply latched cvars with NORELOAD set
 	Cvar_GetLatchedVars();
 
 	Cvar_ForceSet ("$mapname", server);
 
 	// MH: disable idle mode
-	Cvar_ForceSet ("g_idle", "0");
+	SV_ExitIdle ();
 
 #ifndef DEDICATED_ONLY
 	if (dedicated->intvalue)
@@ -432,236 +720,299 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 	Com_SetServerState (sv.state);
 
 	// MH: retain player skins for downloads at start of new map
-	memcpy(playerskins, sv.configstrings[CS_PLAYERSKINS], sizeof(playerskins));
-
-	// wipe the entire per-level structure
-	memset (&sv, 0, sizeof(sv));
-
-	//r1: randomize serverframe to thwart some map timers
-	if (sv_randomframe->intvalue)
-		sv.randomframe = (int)(random() * 0xFFFF);
-
-	svs.realtime = 0;
-	sv.loadgame = loadgame;
-	sv.attractloop = attractloop;
-
-	// save name for levels that don't set message
-	strncpy (sv.configstrings[CS_NAME], server, sizeof(sv.configstrings[CS_NAME])-1);
-
-#if KINGPIN
-	Com_sprintf(sv.configstrings[CS_SERVER_VERSION], sizeof(sv.configstrings[CS_SERVER_VERSION]), "%.0f", atof(VERSION) * 100);
-#else
-	if (Cvar_IntValue ("deathmatch"))
+	memset(playerskins, 0, sizeof(playerskins));
+	if (sv.configstrings)
 	{
-		Com_sprintf(sv.configstrings[CS_AIRACCEL], sizeof(sv.configstrings[CS_AIRACCEL]), "%d", sv_airaccelerate->intvalue);
-		pm_airaccelerate = (qboolean)sv_airaccelerate->intvalue;
+		int prev_ps = sv.kpx_active ? sv.kpx_caps.cs_playerskins : CS_PLAYERSKINS;
+		int prev_mc = sv.kpx_active ? (int)sv.kpx_caps.max_clients : MAX_CLIENTS;
+		if (prev_mc > KPX_DEFAULT_MAX_CLIENTS)
+			prev_mc = KPX_DEFAULT_MAX_CLIENTS;
+		memcpy(playerskins, sv.configstrings[prev_ps], (size_t)prev_mc * MAX_QPATH);
 	}
-	else
-	{
-		strcpy(sv.configstrings[CS_AIRACCEL], "0");
-		pm_airaccelerate = false;
-	}
-#endif
 
-	//SZ_Init (&sv.multicast, sv.multicast_buf, sizeof(sv.multicast_buf));
-
-	strcpy (sv.name, server);
-
-	// leave slots at start for clients only
-	for (i=0 ; i<maxclients->intvalue ; i++)
-	{
-		// needs to reconnect
-		if (svs.clients[i].state == cs_spawned)
-			svs.clients[i].state = cs_connected;
-		svs.clients[i].lastframe = -1;
-		svs.clients[i].packetCount = 0;
-
-		// MH: retain player skins for downloads at start of new map
-		if (svs.clients[i].state == cs_connected)
-			strcpy(sv.configstrings[CS_PLAYERSKINS + i], playerskins[i]);
-
-		// MH: clear layout message buffer
-		svs.clients[i].layout[0] = 0;
-
-		// MH: don't count acks during reconnect
-		svs.clients[i].netchan.countacks = false;
-
-		// MH: reset command time measurement
-		svs.clients[i].lastcmd_time = 0;
-
-		// clear stale antilag timestamps and cached perf state from previous map
-		svs.clients[i].antilag_time = 0;
-		svs.clients[i].antilag_head = 0;
-		memset(svs.clients[i].antilag_history, 0, sizeof(svs.clients[i].antilag_history));
-		svs.clients[i].vis_leafnum = -1;
-		svs.clients[i].num_dirty_ents = 0;
-		svs.clients[i].msg_ring_cursor = 1;
-		svs.clients[i].rate_last_us = 0;
-		svs.clients[i].rate_tokens = 0.0;
-		svs.clients[i].rate_ewma_us = 0;
-		svs.clients[i].rate_bps_ewma = 0.0;
-		memset(svs.clients[i].awh_last_corner, 0, sizeof(svs.clients[i].awh_last_corner));
-	}
-	AntiLag_ResetAll();
-
-	//strcpy (sv.name, server);
-	//strcpy (sv.configstrings[CS_NAME], server);
-
+	// Load collision map FIRST so SV_MapRequiresKPX inspects real QBSP/bounds/areas/worldspawn
 	if (serverstate != ss_game)
 	{
-		sv.models[1] = CM_LoadMap ("", false, &checksum);	// no real map
+		mapfile[0] = 0;
+		world_cmodel = CM_LoadMap ("", false, &checksum);
 	}
 	else
 	{
-#if !KINGPIN
-		char	*p;
-#endif
-		Com_sprintf (sv.configstrings[CS_MODELS+1],sizeof(sv.configstrings[CS_MODELS+1]),
-			"maps/%s.bsp", server);
-		sv.models[1] = CM_LoadMap (sv.configstrings[CS_MODELS+1], false, &checksum);
-
-		//FUCKING HUGE AND UGLY hack to allow map overriding
-		strcpy (sv.configstrings[CS_MODELS+1], CM_MapName());
-#if !KINGPIN // MH: this code doesn't seem to be necessary?
-		strcpy (sv.name, CM_MapName() + 5);
-		p = strrchr(sv.name, '.');
-		if (!p)
-			Com_Error (ERR_DROP, "Aiee, sv.name is missing its period: %s", sv.name);
-		p[0] = 0;
-#endif
+		Com_sprintf (mapfile, sizeof(mapfile), "maps/%s.bsp", server);
+		world_cmodel = CM_LoadMap (mapfile, false, &checksum);
+		Q_strncpy (mapfile, CM_MapName (), sizeof(mapfile) - 1);
+		mapfile[sizeof(mapfile) - 1] = 0;
 	}
+	CM_GetRenderLimits (&ibsp_lm, &ibsp_faces, &ibsp_verts);
+	level_kpx = SV_MapRequiresKPX (serverstate, &kpx_reason);
 
-	Com_sprintf (sv.configstrings[CS_MAPCHECKSUM],sizeof(sv.configstrings[CS_MAPCHECKSUM]),
-		"%i", checksum);
-
-	//
-	// clear physics interaction links
-	//
-	SV_ClearWorld ();
-	
-	for (i=1 ; i< CM_NumInlineModels ; i++)
+	for (pass = 0; pass < 2; pass++)
 	{
-		Com_sprintf (sv.configstrings[CS_MODELS+1+i], sizeof(sv.configstrings[CS_MODELS+1+i]),
-			"*%i", i);
-		sv.models[i+1] = CM_InlineModel (sv.configstrings[CS_MODELS+1+i]);
-	}
+		int cs_models, cs_playerskins;
 
-	//
-	// spawn the rest of the entities on the map
-	//	
-
-	// precache and static commands can be issued during
-	// map initialization
-	sv.state = ss_loading;
-	Com_SetServerState (sv.state);
-
-#if KINGPIN
-	// MH: look for PAK files to make downloadable (but not in "main")
-	if (allow_download_paks->intvalue && Cvar_VariableString("clientdir")[0])
-	{
-		for (i = 0; i < 10; i++)
+		// wipe the entire per-level structure and size buffers strictly to P32 or P33
+		SV_FreeLevelBuffers ();
+		memset (&sv, 0, sizeof(sv));
+		SV_AllocLevelBuffers (level_kpx);
+		sv.ibsp_lightmap_bytes = ibsp_lm;
+		sv.ibsp_num_faces = ibsp_faces;
+		sv.ibsp_num_verts = ibsp_verts;
+		if (kpx_reason && kpx_reason[0])
 		{
-			int len;
-			char pak[16], path[2 * MAX_QPATH];
-			Com_sprintf(pak, sizeof(pak), "pak%d.pak", i);
-			Com_sprintf(path, sizeof(path), "%s/%s", FS_Gamedir(), pak);
-			len = Sys_FileLength(path);
-			if (len > 0)
-			{
-				if (!i)
-				{
-					Com_Printf("WARNING: This game has a pak0.pak file but it will not be downloadable.\n", LOG_SERVER | LOG_WARNING);
-					continue;
-				}
-				DownloadIndex(pak);
-			}
+			Q_strncpy (sv.kpx_reason, kpx_reason, sizeof(sv.kpx_reason) - 1);
+			sv.kpx_reason[sizeof(sv.kpx_reason) - 1] = 0;
 		}
-	}
 
-	// MH: make other client files downloadable
-	if (clientfiles.next)
-	{
-		linkednamelist_t *cf = &clientfiles;
-		while (cf->next)
+		if (svs.kpx_game_ex && svs.kpx_set_level_mode)
+			svs.kpx_set_level_mode (level_kpx, level_kpx ? &svs.kpx_ext_limits : &svs.kpx_stock_limits);
+
+		sv_kpx_load_overflow = false;
+
+		if (sv.kpx_active && sv.kpx_caps.max_models > KPX_RESERVED_PLAYER_MODEL_INDEX)
+			strcpy (sv.configstrings[sv.kpx_caps.cs_models + KPX_RESERVED_PLAYER_MODEL_INDEX], KPX_RESERVED_PLAYER_MODEL_NAME);
+
+		//r1: randomize serverframe to thwart some map timers
+		if (sv_randomframe->intvalue)
+			sv.randomframe = (int)(random() * 0xFFFF);
+
+		svs.realtime = 0;
+		sv.loadgame = loadgame;
+		sv.attractloop = attractloop;
+
+		// save name for levels that don't set message
+		strncpy (sv.configstrings[CS_NAME], server, sizeof(sv.configstrings[0])-1);
+		Com_sprintf(sv.configstrings[CS_SERVER_VERSION], sizeof(sv.configstrings[0]), "%.0f", atof(VERSION) * 100);
+		strcpy (sv.name, server);
+
+		cs_playerskins = sv.kpx_active ? sv.kpx_caps.cs_playerskins : CS_PLAYERSKINS;
+		cs_models = sv.kpx_active ? sv.kpx_caps.cs_models : CS_MODELS;
+
+		// leave slots at start for clients only
+		for (i=0 ; i<maxclients->intvalue ; i++)
 		{
-			char path[2 * MAX_QPATH];
-			cf = cf->next;
-			Com_sprintf(path, sizeof(path), "%s/%s", FS_Gamedir(), cf->name);
-			if (Sys_FileLength(path) > 0)
-				DownloadIndex(cf->name);
+			// needs to reconnect
+			if (svs.clients[i].state == cs_spawned)
+				svs.clients[i].state = cs_connected;
+			svs.clients[i].lastframe = -1;
+			svs.clients[i].packetCount = 0;
+
+			// MH: retain player skins for downloads at start of new map
+			if (svs.clients[i].state == cs_connected && i < KPX_DEFAULT_MAX_CLIENTS)
+				strcpy(sv.configstrings[cs_playerskins + i], playerskins[i]);
+
+			// MH: clear layout message buffer
+			svs.clients[i].layout[0] = 0;
+
+			// MH: don't count acks during reconnect
+			svs.clients[i].netchan.countacks = false;
+
+			// MH: reset command time measurement
+			svs.clients[i].lastcmd_time = 0;
+
+			// clear stale antilag timestamps and cached perf state from previous map
+			svs.clients[i].antilag_time = 0;
+			svs.clients[i].antilag_head = 0;
+			memset(svs.clients[i].antilag_history, 0, sizeof(svs.clients[i].antilag_history));
+			svs.clients[i].vis_leafnum = -1;
+			svs.clients[i].num_dirty_ents = 0;
+			svs.clients[i].msg_ring_cursor = 1;
+			svs.clients[i].rate_last_us = 0;
+			svs.clients[i].rate_tokens = 0.0;
+			svs.clients[i].rate_ewma_us = 0;
+			svs.clients[i].rate_bps_ewma = 0.0;
+			memset(svs.clients[i].awh_last_corner, 0, sizeof(svs.clients[i].awh_last_corner));
 		}
-	}
-#endif
+		AntiLag_ResetAll();
 
-	// load and spawn all other entities
-	if (sv.attractloop)
-	{
-		strcpy (sv.configstrings[CS_MAXCLIENTS], "1");
-	}
-	else
-	{
-		char *entities = CM_EntityString();
-#if KINGPIN
-		// MH: workaround for a bug that goes back to the original Kingpin SDK!
-		char *p = entities;
-		while (p = strstr(p, "\"weapon_barmachinegun\""))
-			memcpy(p, "\"weapon_flamethrower\" ", 22);
-#endif
-		ge->SpawnEntities ( sv.name, entities, spawnpoint );
+		sv.models[1] = world_cmodel;
+		if (serverstate == ss_game)
+			Q_strncpy (sv.configstrings[cs_models+1], mapfile, sizeof(sv.configstrings[0]) - 1);
 
-		//r1ch: override what the game dll may or may not have set for this with the true value
-		Com_sprintf (sv.configstrings[CS_MAXCLIENTS], sizeof(sv.configstrings[CS_MAXCLIENTS]), "%d", maxclients->intvalue);
+		Com_sprintf (sv.configstrings[CS_MAPCHECKSUM], sizeof(sv.configstrings[0]), "%i", checksum);
 
-#if KINGPIN
-		if (allow_download_maps->intvalue)
+		// clear physics interaction links
+		SV_ClearWorld ();
+
+		for (i=1 ; i< CM_NumInlineModels ; i++)
 		{
-			// MH: make sky files downloadable
-			if (sv.configstrings[CS_SKY][0])
-			{
-				qboolean dodgy = !strncmp(sv.configstrings[CS_SKY], "../", 3); // for "../textures/" paths
-				for (i = 0; i < 7; i++)
-				{
-					static const char *env_suf[7] = { "rt", "bk", "lf", "ft", "up", "dn", "winrefl" };
-					char buf[MAX_QPATH];
-					if (dodgy)
-						Com_sprintf(buf, sizeof(buf), "%s%s.tga", sv.configstrings[CS_SKY] + 3, env_suf[i]);
-					else
-						Com_sprintf(buf, sizeof(buf), "env/%s%s.tga", sv.configstrings[CS_SKY], env_suf[i]);
-					if (i < 6 || FS_LoadFile(buf, NULL) > 0)
-						DownloadIndex(buf);
-				}
-			}
-/*			{
-				// MH: make hi-res textures downloadable
-				extern int			numtexinfo;
-				extern mapsurface_t	map_surfaces[];
+			int slot = (sv.kpx_active && (i + 1) >= KPX_RESERVED_PLAYER_MODEL_INDEX) ? (i + 2) : (i + 1);
+			if (slot >= (int)sv.kpx_caps.max_models)
+				Com_Error (ERR_DROP, "SV_SpawnServer: inline brush model %i exceeds max_models %u", i, sv.kpx_caps.max_models);
+			Com_sprintf (sv.configstrings[cs_models+slot], sizeof(sv.configstrings[0]), "*%i", i);
+			sv.models[slot] = CM_InlineModel (sv.configstrings[cs_models+slot]);
+		}
 
-				for (i = 0; i < numtexinfo; i++)
+		// precache and static commands can be issued during map initialization
+		sv.state = ss_loading;
+		Com_SetServerState (sv.state);
+
+		// MH: look for PAK files to make downloadable (but not in "main")
+		if (allow_download_paks->intvalue && Cvar_VariableString("clientdir")[0])
+		{
+			for (i = 0; i < 10; i++)
+			{
+				int len;
+				char pak[16], path[2 * MAX_QPATH];
+				Com_sprintf(pak, sizeof(pak), "pak%d.pak", i);
+				Com_sprintf(path, sizeof(path), "%s/%s", FS_Gamedir(), pak);
+				len = Sys_FileLength(path);
+				if (len > 0)
 				{
-					char buf[2 * MAX_QPATH];
-					int len = Com_sprintf(buf, sizeof(buf), "hires/textures/%s.tga", map_surfaces[i].rname);
-					if (FS_LoadFile(buf, NULL) > 0)
-						DownloadIndex(buf);
-					else
+					if (!i)
 					{
-						strcpy(buf + len - 3, "png");
-						if (FS_LoadFile(buf, NULL) > 0)
+						Com_Printf("WARNING: This game has a pak0.pak file but it will not be downloadable.\n", LOG_SERVER | LOG_WARNING);
+						continue;
+					}
+					DownloadIndex(pak);
+				}
+			}
+		}
+
+		// MH: make other client files downloadable
+		if (clientfiles.next)
+		{
+			linkednamelist_t *cf = &clientfiles;
+			while (cf->next)
+			{
+				char path[2 * MAX_QPATH];
+				cf = cf->next;
+				Com_sprintf(path, sizeof(path), "%s/%s", FS_Gamedir(), cf->name);
+				if (Sys_FileLength(path) > 0)
+					DownloadIndex(cf->name);
+			}
+		}
+
+		// Joyeuse: advertise PAKs, ragdoll.rgt, clientfiles.txt, and loose mod-owned map from stacked mod dirs
+		{
+			int p, npacks = FS_GetPackDirCount();
+			char owner[64];
+
+			for (p = 0; p < npacks; p++)
+			{
+				const char *moddir = FS_GetPackDir(p);
+				char listpath[MAX_OSPATH];
+				FILE *lf;
+
+				if (!moddir || !moddir[0])
+					continue;
+
+				if (allow_download_paks->intvalue)
+				{
+					for (i = 0; i < 10; i++)
+					{
+						char diskpak[MAX_OSPATH], dlname[MAX_QPATH];
+						Com_sprintf(diskpak, sizeof(diskpak), "%s/%s/pak%d.pak", FS_Basedir(), moddir, i);
+						if (Sys_FileLength(diskpak) > 0)
+						{
+							Com_sprintf(dlname, sizeof(dlname), "@%s/pak%d.pak", moddir, i);
+							DownloadIndex(dlname);
+						}
+					}
+				}
+
+				{
+					char rgtdisk[MAX_OSPATH], rgtdl[MAX_QPATH];
+					Com_sprintf(rgtdisk, sizeof(rgtdisk), "%s/%s/ragdoll.rgt", FS_Basedir(), moddir);
+					if (Sys_FileLength(rgtdisk) > 0)
+					{
+						Com_sprintf(rgtdl, sizeof(rgtdl), "@%s/ragdoll.rgt", moddir);
+						DownloadIndex(rgtdl);
+					}
+				}
+
+				Com_sprintf(listpath, sizeof(listpath), "%s/%s/clientfiles.txt", FS_Basedir(), moddir);
+				lf = fopen(listpath, "r");
+				if (lf)
+				{
+					char line[MAX_QPATH];
+					while (fgets(line, sizeof(line), lf))
+					{
+						char *s = line;
+						size_t n;
+						while (*s == ' ' || *s == '\t')
+							s++;
+						n = strlen(s);
+						while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t'))
+							s[--n] = 0;
+						if (!s[0] || s[0] == '#' || (s[0] == '/' && s[1] == '/'))
+							continue;
+						if (1 + strlen(moddir) + 1 + n < MAX_QPATH)
+							DownloadIndex(va("@%s/%s", moddir, s));
+					}
+					fclose(lf);
+				}
+			}
+
+			if (sv.configstrings[cs_models + 1][0] &&
+				FS_FindFileOwnerModDir(sv.configstrings[cs_models + 1], owner, sizeof(owner)))
+			{
+				if (1 + strlen(owner) + 1 + strlen(sv.configstrings[cs_models + 1]) < MAX_QPATH)
+					DownloadIndex(va("@%s/%s", owner, sv.configstrings[cs_models + 1]));
+			}
+		}
+
+		// load and spawn all other entities
+		if (sv.attractloop)
+		{
+			strcpy (sv.configstrings[CS_MAXCLIENTS], "1");
+			break;
+		}
+		else
+		{
+			char *entities = CM_EntityString();
+			// MH: workaround for a bug that goes back to the original Kingpin SDK!
+			char *p = entities;
+			while ((p = strstr(p, "\"weapon_barmachinegun\"")) != NULL)
+				memcpy(p, "\"weapon_flamethrower\" ", 22);
+
+			SV_ItemTimers_Reset ();
+			ge->SpawnEntities ( sv.name, entities, spawnpoint );
+
+			if (pass == 0 && !level_kpx && svs.kpx_game_ex && svs.kpx_set_level_mode
+				&& (sv_kpx_load_overflow || ge->num_edicts > MAX_EDICTS))
+			{
+				level_kpx = true;
+				kpx_reason = sv_kpx_load_overflow ? "precaches overflowed P32" : "edicts > 2048";
+				Com_Printf ("Map '%s' promoted to KPX Protocol 33 (%s); reloading entities.\n",
+					LOG_SERVER | LOG_NOTICE, server, kpx_reason);
+				continue;
+			}
+
+			//r1ch: override what the game dll may or may not have set for this with the true value
+			Com_sprintf (sv.configstrings[CS_MAXCLIENTS], sizeof(sv.configstrings[0]), "%d", maxclients->intvalue);
+
+			if (allow_download_maps->intvalue)
+			{
+				// MH: make sky files downloadable
+				if (sv.configstrings[CS_SKY][0])
+				{
+					qboolean dodgy = !strncmp(sv.configstrings[CS_SKY], "../", 3); // for "../textures/" paths
+					for (i = 0; i < 7; i++)
+					{
+						static const char *env_suf[7] = { "rt", "bk", "lf", "ft", "up", "dn", "winrefl" };
+						char buf[MAX_QPATH];
+						if (dodgy)
+							Com_sprintf(buf, sizeof(buf), "%s%s.tga", sv.configstrings[CS_SKY] + 3, env_suf[i]);
+						else
+							Com_sprintf(buf, sizeof(buf), "env/%s%s.tga", sv.configstrings[CS_SKY], env_suf[i]);
+						if (i < 6 || FS_LoadFile(buf, NULL) > 0)
 							DownloadIndex(buf);
 					}
 				}
-			}*/
-		}
-#endif
+			}
 
-		// run two frames to allow everything to settle
-		ge->RunFrame ();
-		ge->RunFrame ();
-		// MH: keep server and game framenums in sync
-		sv.framenum += 2;
+			// run two frames to allow everything to settle
+			ge->RunFrame ();
+			ge->RunFrame ();
+			// MH: keep server and game framenums in sync
+			sv.framenum += 2;
+			break;
+		}
 	}
 
 	// MH: initialize server time
 	sv.time = sv.framenum * (1000 / sv_fps->intvalue);
+	sv.map_boot_time = curtime;
 
 	//verify game didn't clobber important stuff
 	if ((int)checksum != atoi(sv.configstrings[CS_MAPCHECKSUM]))
@@ -670,17 +1021,17 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 	// all precaches are complete
 	sv.state = serverstate;
 	Com_SetServerState (sv.state);
-	
-	// create a baseline for more efficient communications
-
-	//r1: baslines are now allocated on a per client basis
-	//SV_CreateBaseline ();
+	if (sv.state == ss_game)
+		SV_ItemTimers_RunFrame ();
 
 	// check for a savegame
 	SV_CheckForSavegame ();
 
-	// set serverinfo variable
+	// set serverinfo variables (per-map kpx 0/1)
 	Cvar_FullSet ("mapname", sv.name, CVAR_SERVERINFO | CVAR_NOSET);
+	Cvar_FullSet ("kpx", sv.kpx_active ? "1" : "0", CVAR_SERVERINFO | CVAR_NOSET);
+
+	SV_AutoRecordOnMapStart ();
 
 #ifndef DEDICATED_ONLY
 	if (dedicated->intvalue)

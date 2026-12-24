@@ -55,10 +55,11 @@ qboolean CompressBuffer(byte *in, int inlen, sizebuf_t *out, qboolean multi)
 	}
 	else // continue a multi-block compression
 	{
+		int max_in = (out->maxsize > 8192) ? 65532 : 8192;
 		if (!zs.avail_out)
 			return false; // done
-		if (zs.total_in + inlen > 8192)
-			return false; // the patch has an 8K limit
+		if ((int)zs.total_in + inlen > max_in)
+			return false; // the patch has an 8K limit (64K in KPX)
 	}
 
 	zs.next_in = in;
@@ -321,7 +322,9 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 	data = MSG_GetData();
 	if (data[0] == svc_layout)
 	{
-		if (MSG_GetLength() > 1025)
+		const sv_codec_t *codec = SV_Codec_ForClient (cl);
+		int max_layout = codec->clamp_layout ? codec->clamp_layout (cl, cl->netchan.message.buffsize) : 1024;
+		if (MSG_GetLength() > max_layout + 1)
 		{
 			if (sv_gamedebug->intvalue)
 			{
@@ -330,13 +333,14 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 					Sys_DebugBreak ();
 			}
 			// truncate it to avoid wasting bandwidth
-			data[1024] = 0;
-			MSG_GetRawMsg()->cursize = 1025;
+			data[max_layout] = 0;
+			MSG_GetRawMsg()->cursize = max_layout + 1;
 		}
 
 		if (!strcmp((char *)data + 1, cl->layout) && (!reliable || !cl->layout_unreliable))
 			return;
 		strncpy(cl->layout, (char *)data + 1, sizeof(cl->layout) - 1);
+		cl->layout[sizeof(cl->layout) - 1] = 0;
 		if (reliable)
 			cl->layout_unreliable = 0;
 	}
@@ -396,9 +400,11 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 */
 	if (cl->state != cs_spawned && data[0] == svc_configstring && MSG_GetLength() >= 4)
 	{
-		int16 cs;
+		uint16 cs;
+		int cs_modelskins = sv.kpx_active ? sv.kpx_caps.cs_modelskins : CS_MODELSKINS;
+		int max_models = sv.kpx_active ? (int)sv.kpx_caps.max_models : MAX_MODELS;
 		memcpy(&cs, data + 1, sizeof(cs));
-		if (cs > CS_MODELSKINS && cs < CS_MODELSKINS + MAX_MODELS && data[MSG_GetLength() - 1] == 3)
+		if (cs > cs_modelskins && cs < cs_modelskins + max_models && data[MSG_GetLength() - 1] == 3)
 		{
 			sizebuf_t *raw = MSG_GetRawMsg();
 			if (raw->cursize + 3 <= raw->maxsize)
@@ -463,19 +469,40 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 			}
 		}
 	}
-	// MH: undo antilag move for blood (unless in eyecam) so it's seen at victim's current position
-	// Restrict strictly to TE_BLOOD (never corrupt other svc_temp_entity payload layouts)
-	else if (next->data[0] == svc_temp_entity && next->cursize >= 8
-		&& next->data[1] == TE_BLOOD
-		&& sv.antilag_lastclient && !VectorCompare(sv.antilag_lastdelta, vec3_origin)
-		&& !((svs.game_features & GMF_CLIENTNUM) && cl->edict && cl->edict->client && cl->edict->client->clientNum == sv.antilag_lastclient - 1 && sv_antilagspec->intvalue))
+	// Step 7 codec temp-entity translation (e.g. TE_SPLASH SPLASH_ARMOR 8 -> SPLASH_SPARKS 1 for legacy)
+	// plus MH antilag shift strictly on TE_BLOOD (supporting both P32 int16 and P33 int32 coords)
+	else if (next->data[0] == svc_temp_entity)
 	{
-		int16 pos[3];
-		memcpy(pos, next->data + 2, sizeof(pos));
-		pos[0] = (int16)(pos[0] + (int)(sv.antilag_lastdelta[0] * 8.0f));
-		pos[1] = (int16)(pos[1] + (int)(sv.antilag_lastdelta[1] * 8.0f));
-		pos[2] = (int16)(pos[2] + (int)(sv.antilag_lastdelta[2] * 8.0f));
-		memcpy(next->data + 2, pos, sizeof(pos));
+		const sv_codec_t *codec = SV_Codec_ForClient (cl);
+		if (codec->translate_temp_entity)
+			codec->translate_temp_entity (cl, next->data, next->cursize);
+
+		if (next->data[1] == TE_BLOOD
+			&& sv.antilag_lastclient && !VectorCompare(sv.antilag_lastdelta, vec3_origin)
+			&& !((svs.game_features & GMF_CLIENTNUM) && cl->edict && cl->edict->client && cl->edict->client->clientNum == sv.antilag_lastclient - 1 && sv_antilagspec->intvalue))
+		{
+			if (cl->protocol == PROTOCOL_KPX)
+			{
+				if (next->cursize >= 14)
+				{
+					int32 pos[3];
+					memcpy(pos, next->data + 2, sizeof(pos));
+					pos[0] += (int32)(sv.antilag_lastdelta[0] * 8.0f);
+					pos[1] += (int32)(sv.antilag_lastdelta[1] * 8.0f);
+					pos[2] += (int32)(sv.antilag_lastdelta[2] * 8.0f);
+					memcpy(next->data + 2, pos, sizeof(pos));
+				}
+			}
+			else if (next->cursize >= 8)
+			{
+				int16 pos[3];
+				memcpy(pos, next->data + 2, sizeof(pos));
+				pos[0] = (int16)(pos[0] + (int)(sv.antilag_lastdelta[0] * 8.0f));
+				pos[1] = (int16)(pos[1] + (int)(sv.antilag_lastdelta[1] * 8.0f));
+				pos[2] = (int16)(pos[2] + (int)(sv.antilag_lastdelta[2] * 8.0f));
+				memcpy(next->data + 2, pos, sizeof(pos));
+			}
+		}
 	}
 }
 
@@ -602,6 +629,10 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 	qboolean		reliable;
 	int				area1, area2;
 	byte			msgtype;
+	qboolean		is_kpx_patch;
+	char			kpx_patch_copy[256];
+	client_t		*fallback_clients[MAX_CLIENTS];
+	int				num_fallback_clients = 0;
 
 	reliable = false;
 
@@ -670,6 +701,19 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 	}
 
 	msgtype = MSG_GetType ();
+	is_kpx_patch = SV_IsKPXPatchMsg (MSG_GetData (), MSG_GetLength ());
+	kpx_patch_copy[0] = 0;
+	if (is_kpx_patch)
+	{
+		int plen = MSG_GetLength () - 1;
+		if (plen > 0)
+		{
+			if (plen >= (int)sizeof(kpx_patch_copy))
+				plen = (int)sizeof(kpx_patch_copy) - 1;
+			memcpy (kpx_patch_copy, MSG_GetData () + 1, (size_t)plen);
+			kpx_patch_copy[plen] = 0;
+		}
+	}
 
 	// send the data to all relevent clients
 	for (j = 0, client = svs.clients; j < maxclients->intvalue; j++, client++)
@@ -685,9 +729,7 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 					//r1: don't send these types to connecting clients, they are pointless even if reliable.
 						msgtype == svc_muzzleflash ||
 						msgtype == svc_muzzleflash2 ||
-#if KINGPIN
 						msgtype == svc_muzzleflash3 ||
-#endif
 						msgtype == svc_temp_entity ||
 						msgtype == svc_print ||
 						msgtype == svc_sound ||
@@ -697,14 +739,15 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 			)
 			continue;
 
-#if KINGPIN
 		// MH: don't send image configstring updates while downloadables are in their place
 		if (client->state != cs_spawned && msgtype == svc_configstring)
 		{
 			byte *data = MSG_GetData();
-			int16 cs;
+			uint16 cs;
+			int cs_images = sv.kpx_active ? sv.kpx_caps.cs_images : CS_IMAGES;
+			int max_images = sv.kpx_active ? (int)sv.kpx_caps.max_images : MAX_IMAGES;
 			memcpy(&cs, data + 1, sizeof(cs));
-			if (cs > CS_IMAGES && cs < CS_IMAGES + MAX_IMAGES)
+			if (cs > cs_images && cs < cs_images + max_images)
 				continue;
 		}
 
@@ -717,7 +760,6 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 				msgtype == svc_temp_entity)
 				continue;
 		}
-#endif
 
 		if (mask)
 		{
@@ -728,13 +770,24 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 				continue;
 		}
 
+		if (is_kpx_patch)
+		{
+			const sv_codec_t *codec = SV_Codec_ForClient (client);
+			if (!codec->accepts_kpx_patch)
+			{
+				if (kpx_patch_copy[0] && codec->handle_filtered_kpx_patch && num_fallback_clients < MAX_CLIENTS)
+					fallback_clients[num_fallback_clients++] = client;
+				continue;
+			}
+		}
+
 		// MH: delay muzzleflashes until visibility checking for sv_antiwallhack
 		if (msgtype == svc_muzzleflash && sv_antiwallhack->intvalue > 0)
 		{
 			byte *data = MSG_GetData();
 			uint16 e;
 			memcpy(&e, data + 1, sizeof(e));
-			if (e < ge->num_edicts && client->entity_state)
+			if (e < ge->num_edicts && client->entity_state && (int)e < client->entity_state_count)
 			{
 				if (!client->entity_state[e].muzzleflash && !client->entity_state[e].event)
 					SV_MarkDirtyEntityState (client, e);
@@ -747,8 +800,789 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 	}
 
 	MSG_FreeData();
+
+	/* Run legacy Step 7 fallbacks (e.g. stealth-door sound / autobal notice) AFTER MSG_FreeData() */
+	for (j = 0; j < num_fallback_clients; j++)
+	{
+		const sv_codec_t *codec = SV_Codec_ForClient (fallback_clients[j]);
+		if (codec->handle_filtered_kpx_patch)
+			codec->handle_filtered_kpx_patch (fallback_clients[j], kpx_patch_copy);
+	}
 	//SV_CheckForOverflow();
 }
+
+#if KINGPIN
+typedef struct {
+	const char	*cvar;
+	const char	*stock_default;
+} kpx_sync_opt_t;
+
+static const kpx_sync_opt_t kpx_sync_opts[] = {
+	{ "sv_no_weapon_rng",       "0"  },
+	{ "sv_melee_balance",       "0"  },
+	{ "sv_killer_armor",        "0"  },
+	{ "sv_killer_health",       "0"  },
+	{ "sv_respawn_time",        "1"  },
+	{ "sv_item_timers",         "0"  },
+	{ "sv_respawn_armor",       "-1" },
+	{ "sv_respawn_health",      "-1" },
+	{ "sv_respawn_mods",        "-1" },
+	{ "sv_respawn_weapons",     "-1" },
+	{ "sv_respawn_ammo",        "-1" },
+	{ "sv_respawn_powerups",    "-1" },
+	{ "sv_activate_range",      "0"  },
+	{ "sv_melee_cone",          "0"  },
+	{ "sv_flame_hit",           "0"  },
+	{ "sv_magmod_drop_invuln",  "0"  },
+	{ "sv_persist_pistol_mods", "0"  },
+	{ "sv_allow_dm_entities",   "0"  },
+	{ "sv_dm_cutscenes",        "0"  },
+	{ "sv_fall_impact",         "0"  },
+	{ "bm_cash_transfer",       "0"  },
+	{ "bm_team_grenades",       "0"  },
+	{ "bm_cash_particles",      "0"  },
+	{ "bm_bag_return_near",     "0"  },
+	{ "bm_bag_return_auto",     "0"  },
+	{ "bm_team_softcoll",       "0"  },
+	{ "sv_easy_ladders",        "1"  },
+	{ "sv_stealth_doors",       "0"  },
+	{ "sv_pull_doors",          "0"  },
+	{ "sv_team_outline",        "0"  },
+	{ "sv_auto_balance",        "0"  },
+	{ "crash_quick_nade",       "0"  },
+	{ "crash_fast_equip",       "0"  },
+	{ "crash_nade_sync",        "0"  },
+	{ "crash_sniper_hs",        "0"  },
+	{ "crash_fix_corpses",      "0"  },
+	{ "crash_bomb_retract",     "0"  },
+	{ "crash_team_outline",     "0"  },
+	{ "crash_kick",             "0"  },
+	{ "sv_kpx_vr_cmds",         "0"  },
+	{ "sv_xmas",                "0"  },
+	/* Live vote-menu & bot state cvars (NULL stock_default = only emit when registered on server) */
+	{ "timelimit",              NULL },
+	{ "map_timelimit",          NULL },
+	{ "cashlimit",              NULL },
+	{ "fraglimit",              NULL },
+	{ "sv_gravity",             NULL },
+	{ "sv_reload_cancel",       NULL },
+	{ "g_weapon_cancel",        NULL },
+	{ "crash_easy_bomb",        NULL },
+	{ "crash_extra_models",     NULL },
+	{ "crash_pointblank_2x",    NULL },
+	{ "crash_melee_50",         NULL },
+	{ "crash_backstab",         NULL },
+	{ "crash_radar_teammates",  NULL },
+	{ "crash_weap_order",       NULL },
+	{ "crash_round_hold",       NULL },
+	{ "jb_crash_bot_vip",       NULL },
+	{ "jb_crash_bot_bomb",      NULL },
+	{ "dm_ragdoll_corpses",     NULL },
+	{ "dm_gore",                NULL },
+	{ "dm_realmode",            NULL },
+	{ "dm_props",               NULL },
+	{ "dm_lightramp",           NULL },
+	{ "dm_cast_bum",            NULL },
+	{ "dm_jumppad_lock",        NULL },
+	{ "dm_modern_entities",     NULL },
+	{ "dm_cast",                NULL },
+	{ "bm_cash_models",         NULL },
+	{ "sv_antilag",             NULL },
+	{ "sv_dm_spawn_fix",        NULL },
+	{ "g_props_model",          NULL },
+	{ "g_entity_scale",         NULL },
+	{ "g_unrestricted_keys",    NULL },
+	{ "g_rat_no_damage",        NULL },
+	{ "antilag",                NULL },
+	{ "props",                  NULL },
+	{ "bonus",                  NULL },
+	{ "no_zoom",                NULL },
+	{ "anti_spawncamp",         NULL },
+	{ "jb_skill",               NULL },
+	{ "jb_chat",                NULL },
+	{ "jb_min_players",         NULL },
+	{ "jb_bot_mode",            NULL }
+};
+
+#define KPX_SYNC_OPT_COUNT ((int)(sizeof(kpx_sync_opts) / sizeof(kpx_sync_opts[0])))
+
+int SV_KPXSyncOptCount (void)
+{
+	return KPX_SYNC_OPT_COUNT;
+}
+
+const char *SV_KPXSyncOptName (int index)
+{
+	if (index < 0 || index >= KPX_SYNC_OPT_COUNT)
+		return NULL;
+	return kpx_sync_opts[index].cvar;
+}
+
+static void SV_ItemTimers_NoteDllNative (void);
+
+qboolean SV_IsKPXPatchMsg (const byte *data, int len)
+{
+	if (!data || len < 4)
+		return false;
+	if (data[0] == svc_stufftext && data[1] == 0x7f && data[2] == 'p' && data[3] == ' ')
+	{
+		if (len >= 8 && data[4] == 'i' && data[5] == 't' && data[6] == 'm'
+			&& (data[7] == ' ' || (len >= 9 && data[7] == 'c'
+				&& (data[8] == ' ' || data[8] == '\n' || data[8] == 0))))
+		{
+			SV_ItemTimers_NoteDllNative ();
+		}
+		return true;
+	}
+	return false;
+}
+
+qboolean SV_ClientAcceptsKPXPatch (const client_t *cl)
+{
+	if (!cl)
+		return false;
+	return SV_Codec_ForClient (cl)->accepts_kpx_patch;
+}
+
+static void SV_GetKPXOptionValue (const kpx_sync_opt_t *opt, cvar_t *v, char *out, int out_size)
+{
+	const char	*src;
+	int			n = 0;
+
+	if (!out || out_size <= 0)
+		return;
+	out[0] = 0;
+	if (v && v->string && v->string[0])
+		src = v->string;
+	else if (opt->stock_default)
+		src = opt->stock_default;
+	else
+		return;
+	while (*src && n < out_size - 1)
+	{
+		unsigned char c = (unsigned char)*src++;
+		if (c == ';' || c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == '"')
+			continue;
+		out[n++] = (char)c;
+	}
+	out[n] = 0;
+}
+
+static void SV_SendKPXOptsLine (client_t *cl, const char *line)
+{
+	if (!cl || !line || !line[0])
+		return;
+	MSG_BeginWriting (svc_stufftext);
+	MSG_WriteString (line);
+	SV_AddMessage (cl, true);
+}
+
+void SV_SendKPXOptionsToClient (client_t *cl)
+{
+	int		i, len;
+	char	line[280];
+
+	if (!cl || !cl->has_kpxopts)
+		return;
+
+	strcpy (line, "\x7fp opts ");
+	len = (int)strlen (line);
+
+	for (i = 0; i < KPX_SYNC_OPT_COUNT; i++)
+	{
+		cvar_t	*v = Cvar_FindVar (kpx_sync_opts[i].cvar);
+		char	val[32], pair[96];
+		int		plen;
+
+		SV_GetKPXOptionValue (&kpx_sync_opts[i], v, val, sizeof(val));
+		if (!val[0])
+			continue;
+		Com_sprintf (pair, sizeof(pair), "%s=%s;", kpx_sync_opts[i].cvar, val);
+		plen = (int)strlen (pair);
+		if (len + plen + 2 >= (int)sizeof(line))
+		{
+			line[len++] = '\n';
+			line[len] = 0;
+			SV_SendKPXOptsLine (cl, line);
+			strcpy (line, "\x7fp opts ");
+			len = (int)strlen (line);
+		}
+		memcpy (line + len, pair, (size_t)plen + 1);
+		len += plen;
+	}
+	if (len > 8)
+	{
+		line[len++] = '\n';
+		line[len] = 0;
+		SV_SendKPXOptsLine (cl, line);
+	}
+	SV_SendKPXOptsLine (cl, "\x7fp optsend\n");
+}
+
+void SV_CheckKPXOptionsSync (void)
+{
+	static char		s_last_vals[KPX_SYNC_OPT_COUNT][32];
+	static cvar_t	*s_opt_cvars[KPX_SYNC_OPT_COUNT];
+	static int		s_last_spawncount = -1;
+	int				i, j, len;
+	char			line[280];
+	qboolean		any_changed = false;
+	qboolean		have_kpx_client = false;
+
+	if (sv.state != ss_game)
+		return;
+
+	if (s_last_spawncount != svs.spawncount)
+	{
+		s_last_spawncount = svs.spawncount;
+		for (i = 0; i < KPX_SYNC_OPT_COUNT; i++)
+		{
+			s_opt_cvars[i] = Cvar_FindVar (kpx_sync_opts[i].cvar);
+			SV_GetKPXOptionValue (&kpx_sync_opts[i], s_opt_cvars[i], s_last_vals[i], sizeof(s_last_vals[i]));
+		}
+		return;
+	}
+
+	for (j = 0; j < maxclients->intvalue; j++)
+	{
+		if (svs.clients[j].state == cs_spawned && svs.clients[j].has_kpxopts)
+		{
+			have_kpx_client = true;
+			break;
+		}
+	}
+
+	strcpy (line, "\x7fp opts ");
+	len = (int)strlen (line);
+
+	for (i = 0; i < KPX_SYNC_OPT_COUNT; i++)
+	{
+		char	val[32], pair[96];
+		int		plen;
+
+		if (!s_opt_cvars[i])
+			s_opt_cvars[i] = Cvar_FindVar (kpx_sync_opts[i].cvar);
+		SV_GetKPXOptionValue (&kpx_sync_opts[i], s_opt_cvars[i], val, sizeof(val));
+		if (strcmp (val, s_last_vals[i]) == 0)
+			continue;
+
+		strcpy (s_last_vals[i], val);
+		if (!val[0])
+			continue;
+		any_changed = true;
+		if (!have_kpx_client)
+			continue;
+
+		Com_sprintf (pair, sizeof(pair), "%s=%s;", kpx_sync_opts[i].cvar, val);
+		plen = (int)strlen (pair);
+		if (len + plen + 2 >= (int)sizeof(line))
+		{
+			line[len++] = '\n';
+			line[len] = 0;
+			for (j = 0; j < maxclients->intvalue; j++)
+			{
+				if (svs.clients[j].state == cs_spawned && svs.clients[j].has_kpxopts)
+					SV_SendKPXOptsLine (&svs.clients[j], line);
+			}
+			strcpy (line, "\x7fp opts ");
+			len = (int)strlen (line);
+		}
+		memcpy (line + len, pair, (size_t)plen + 1);
+		len += plen;
+	}
+
+	if (any_changed && have_kpx_client)
+	{
+		if (len > 8)
+		{
+			line[len++] = '\n';
+			line[len] = 0;
+			for (j = 0; j < maxclients->intvalue; j++)
+			{
+				if (svs.clients[j].state == cs_spawned && svs.clients[j].has_kpxopts)
+					SV_SendKPXOptsLine (&svs.clients[j], line);
+			}
+		}
+		for (j = 0; j < maxclients->intvalue; j++)
+		{
+			if (svs.clients[j].state == cs_spawned && svs.clients[j].has_kpxopts)
+				SV_SendKPXOptsLine (&svs.clients[j], "\x7fp optsend\n");
+		}
+	}
+}
+
+/*
+=================
+SV_ItemTimers_*
+
+Dynamic-capacity server-side pickup respawn cooldown tracking for 3rd-party / JoyBots
+game DLLs (sized to active max_edicts and purged completely on SV_EnterIdle).
+=================
+*/
+typedef struct {
+	short	modelindex;
+	byte	state;		/* 0=untracked, 1=visible pickup, 2=active cooldown */
+	byte	cat;		/* 0=armor, 1=health, 2=mods, 3=weapons, 4=ammo, 5=powerups */
+	int		dur_ms;
+	int		end_time_ms;
+	vec3_t	origin;
+	char	icon[32];
+} sv_item_track_t;
+
+static sv_item_track_t	*s_itimer_slots = NULL;
+static int				s_itimer_cap = 0;
+static int				s_itimer_hi = 0;
+static int				s_itimer_spawncount = -1;
+static qboolean			s_itimer_dll_native = false;
+static qboolean			s_itimer_prev_on = false;
+
+static qboolean SV_ItemTimers_EnsureCap (int need)
+{
+	sv_item_track_t *grown;
+	int newcap;
+
+	if (need <= s_itimer_cap && s_itimer_slots)
+		return true;
+	newcap = (need < 512) ? 512 : ((need + 255) & ~255);
+	grown = (sv_item_track_t *)realloc (s_itimer_slots, (size_t)newcap * sizeof(sv_item_track_t));
+	if (!grown)
+		return false;
+	memset (grown + s_itimer_cap, 0, (size_t)(newcap - s_itimer_cap) * sizeof(sv_item_track_t));
+	s_itimer_slots = grown;
+	s_itimer_cap = newcap;
+	return true;
+}
+
+void SV_ItemTimers_Purge (void)
+{
+	free (s_itimer_slots);
+	s_itimer_slots = NULL;
+	s_itimer_cap = 0;
+	s_itimer_hi = 0;
+}
+
+static void SV_ItemTimers_NoteDllNative (void)
+{
+	if (!s_itimer_dll_native)
+	{
+		s_itimer_dll_native = true;
+		SV_ItemTimers_Purge ();
+	}
+}
+
+static qboolean SV_HasPrefixCI (const char *s, const char *prefix)
+{
+	if (!s || !prefix)
+		return false;
+	while (*prefix)
+	{
+		unsigned char a = (unsigned char)*s++;
+		unsigned char b = (unsigned char)*prefix++;
+		if (a == '\\')
+			a = '/';
+		if (a >= 'A' && a <= 'Z')
+			a = (unsigned char)(a - 'A' + 'a');
+		if (a != b)
+			return false;
+	}
+	return true;
+}
+
+static qboolean SV_ContainsCI (const char *s, const char *needle)
+{
+	size_t	nlen;
+
+	if (!s || !needle || !needle[0])
+		return false;
+	nlen = strlen (needle);
+	for (; *s; s++)
+	{
+		size_t	i;
+		for (i = 0; i < nlen; i++)
+		{
+			unsigned char a = (unsigned char)s[i];
+			unsigned char b = (unsigned char)needle[i];
+			if (!a)
+				return false;
+			if (a == '\\') a = '/';
+			if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+			if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+			if (a != b)
+				break;
+		}
+		if (i == nlen)
+			return true;
+	}
+	return false;
+}
+
+static qboolean SV_ClassifyPickupModel (const char *model, int *out_cat, int *out_delay_ms, const char **out_icon)
+{
+	if (!model || !model[0])
+		return false;
+	while (*model == '/' || *model == '\\')
+		model++;
+
+	/* 0: Armor (45s stock) */
+	if (SV_HasPrefixCI (model, "models/pu_icon/armor"))
+	{
+		*out_cat = 0;
+		*out_delay_ms = 45000;
+		if (out_icon)
+		{
+			if (SV_HasPrefixCI (model, "models/pu_icon/armor_head"))
+				*out_icon = SV_ContainsCI (model, "_hd") ? "h_helmet_hvy" : "h_helmet_lt";
+			else if (SV_HasPrefixCI (model, "models/pu_icon/armor_lo"))
+				*out_icon = SV_ContainsCI (model, "_hd") ? "h_pants_hvy" : "h_pants_lt";
+			else
+				*out_icon = SV_ContainsCI (model, "hd") ? "h_chest_hvy" : "h_chest_lt";
+		}
+		return true;
+	}
+
+	/* 1: Health */
+	if (SV_HasPrefixCI (model, "models/pu_icon/health")
+		|| SV_HasPrefixCI (model, "models/items/healing/"))
+	{
+		*out_cat = 1;
+		*out_delay_ms = 30000;
+		if (out_icon)
+			*out_icon = SV_HasPrefixCI (model, "models/pu_icon/health_s") ? "h_smed" : "h_lmed";
+		return true;
+	}
+	if (SV_HasPrefixCI (model, "models/items/mega_h/"))
+	{
+		*out_cat = 1;
+		*out_delay_ms = 25000;
+		if (out_icon)
+			*out_icon = "h_lmed";
+		return true;
+	}
+
+	/* 2: Weapon/Pistol Mods */
+	if (SV_HasPrefixCI (model, "models/pu_icon/coolmod/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/modcool/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/ro_fire_mod/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/reload_mod/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/magmod/"))
+	{
+		*out_cat = 2;
+		*out_delay_ms = 30000;
+		if (out_icon)
+		{
+			if (SV_HasPrefixCI (model, "models/pu_icon/ro_fire_mod/"))
+				*out_icon = "h_pistol_rof";
+			else if (SV_HasPrefixCI (model, "models/pu_icon/reload_mod/"))
+				*out_icon = "h_pistol_rl";
+			else if (SV_HasPrefixCI (model, "models/pu_icon/magmod/"))
+				*out_icon = "h_pistol_mag";
+			else
+				*out_icon = "h_heavymachinegun_cooling";
+		}
+		return true;
+	}
+
+	/* 3: Weapons */
+	if (SV_HasPrefixCI (model, "models/weapons/g_")
+		|| SV_HasPrefixCI (model, "models/weapons/e_")
+		|| SV_HasPrefixCI (model, "models/weapons/silencer_mdx/")
+		|| SV_HasPrefixCI (model, "models/weapons/blakjak/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/flame_shell/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/crowbar/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/silencer/"))
+	{
+		*out_cat = 3;
+		*out_delay_ms = 30000;
+		if (out_icon)
+		{
+			if (SV_ContainsCI (model, "rocket") || SV_ContainsCI (model, "bazooka"))
+				*out_icon = "h_bazooka";
+			else if (SV_ContainsCI (model, "tomgun") || SV_ContainsCI (model, "tommy"))
+				*out_icon = "h_tgun";
+			else if (SV_ContainsCI (model, "shotgun"))
+				*out_icon = "h_shotgun";
+			else if (SV_ContainsCI (model, "hmg"))
+				*out_icon = "h_hmg";
+			else if (SV_ContainsCI (model, "grenade_launcher") || SV_ContainsCI (model, "glauncher"))
+				*out_icon = "h_grenade_l";
+			else if (SV_ContainsCI (model, "flame"))
+				*out_icon = "h_flamethrower";
+			else if (SV_ContainsCI (model, "silencer"))
+				*out_icon = "h_silencer";
+			else if (SV_ContainsCI (model, "pistol"))
+				*out_icon = "h_pistol";
+			else if (SV_ContainsCI (model, "crowbar") || SV_ContainsCI (model, "blakjak"))
+				*out_icon = "h_cbar";
+			else if (SV_ContainsCI (model, "sniper"))
+				*out_icon = "h_sniper";
+			else
+				*out_icon = "h_tgun";
+		}
+		return true;
+	}
+
+	/* 4: Ammo */
+	if (SV_HasPrefixCI (model, "models/pu_icon/grenade/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/shotgun_shell/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/pclip/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/rocket/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/hmgclip/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/tgclip/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/flametank/"))
+	{
+		*out_cat = 4;
+		*out_delay_ms = 30000;
+		if (out_icon)
+		{
+			if (SV_HasPrefixCI (model, "models/pu_icon/rocket/"))
+				*out_icon = "h_missle";
+			else if (SV_HasPrefixCI (model, "models/pu_icon/shotgun_shell/"))
+				*out_icon = "h_shots";
+			else if (SV_HasPrefixCI (model, "models/pu_icon/pclip/"))
+				*out_icon = "h_bullet";
+			else if (SV_HasPrefixCI (model, "models/pu_icon/hmgclip/"))
+				*out_icon = "h_hmg_clip";
+			else if (SV_HasPrefixCI (model, "models/pu_icon/tgclip/"))
+				*out_icon = "h_tclip";
+			else if (SV_HasPrefixCI (model, "models/pu_icon/flametank/"))
+				*out_icon = "h_ftank";
+			else
+				*out_icon = "h_grenade";
+		}
+		return true;
+	}
+
+	/* 5: Powerups */
+	if (SV_HasPrefixCI (model, "models/pu_icon/adrenaline/")
+		|| SV_HasPrefixCI (model, "models/pu_icon/head/"))
+	{
+		*out_cat = 5;
+		*out_delay_ms = 60000;
+		if (out_icon)
+			*out_icon = "h_adrenaline";
+		return true;
+	}
+	if (SV_HasPrefixCI (model, "models/pu_icon/backpack/"))
+	{
+		*out_cat = 5;
+		*out_delay_ms = 180000;
+		if (out_icon)
+			*out_icon = "h_backpack";
+		return true;
+	}
+	if (SV_HasPrefixCI (model, "models/pu_icon/f_light/")
+		|| SV_HasPrefixCI (model, "models/items/misc/jetpack/"))
+	{
+		*out_cat = 5;
+		*out_delay_ms = 30000;
+		if (out_icon)
+			*out_icon = SV_HasPrefixCI (model, "models/items/misc/jetpack/") ? "h_jetpack" : "h_flashl";
+		return true;
+	}
+
+	return false;
+}
+
+static void SV_ItemTimers_SendAll (const char *line)
+{
+	int	j, max_cl;
+
+	if (!svs.clients || !maxclients || !line || !line[0])
+		return;
+	max_cl = maxclients->intvalue;
+	for (j = 0; j < max_cl; j++)
+	{
+		if (svs.clients[j].state == cs_spawned && SV_ClientAcceptsKPXPatch (&svs.clients[j]))
+			SV_SendKPXOptsLine (&svs.clients[j], line);
+	}
+}
+
+void SV_ItemTimers_Reset (void)
+{
+	if (s_itimer_slots && s_itimer_hi > 0 && s_itimer_hi < s_itimer_cap)
+		memset (s_itimer_slots, 0, sizeof(s_itimer_slots[0]) * (size_t)(s_itimer_hi + 1));
+	s_itimer_hi = 0;
+	s_itimer_spawncount = svs.spawncount;
+	s_itimer_dll_native = false;
+	s_itimer_prev_on = false;
+}
+
+void SV_ItemTimers_SyncClient (client_t *cl)
+{
+	int		e, now_ms;
+	char	cmd[128];
+
+	if (!cl || !SV_ClientAcceptsKPXPatch (cl) || !s_itimer_slots)
+		return;
+	if (sv.state != ss_game || s_itimer_dll_native)
+		return;
+	if (Cvar_VariableValue ("deathmatch") == 0.0f || Cvar_VariableValue ("sv_item_timers") == 0.0f)
+		return;
+
+	now_ms = (int)sv.time;
+	for (e = 1; e <= s_itimer_hi && e < s_itimer_cap; e++)
+	{
+		sv_item_track_t	*slot = &s_itimer_slots[e];
+		int				rem_ms;
+
+		if (slot->state != 2)
+			continue;
+		rem_ms = slot->end_time_ms - now_ms;
+		if (rem_ms <= 50)
+			continue;
+		if (slot->icon[0])
+			Com_sprintf (cmd, sizeof(cmd), "\x7Fp itm %i %.1f %.1f %.1f %i %i %s\n",
+				e, slot->origin[0], slot->origin[1], slot->origin[2], rem_ms, (int)slot->cat, slot->icon);
+		else
+			Com_sprintf (cmd, sizeof(cmd), "\x7Fp itm %i %.1f %.1f %.1f %i %i\n",
+				e, slot->origin[0], slot->origin[1], slot->origin[2], rem_ms, (int)slot->cat);
+		SV_SendKPXOptsLine (cl, cmd);
+	}
+}
+
+void SV_ItemTimers_RunFrame (void)
+{
+	int			e, max_cl, max_e, cs_models, max_models, now_ms, new_hi;
+	qboolean	timers_on;
+	char		cmd[128];
+
+	if (sv.state != ss_game || !ge || !ge->edicts || !sv.configstrings || !maxclients)
+		return;
+	if (s_itimer_spawncount != svs.spawncount)
+		SV_ItemTimers_Reset ();
+	if (s_itimer_dll_native)
+		return;
+	if (Cvar_VariableValue ("deathmatch") == 0.0f)
+		return;
+
+	timers_on = (Cvar_VariableValue ("sv_item_timers") != 0.0f) ? true : false;
+	if (timers_on != s_itimer_prev_on)
+	{
+		s_itimer_prev_on = timers_on;
+		if (!timers_on)
+		{
+			SV_ItemTimers_SendAll ("\x7Fp itmc\n");
+		}
+		else if (svs.clients)
+		{
+			int j;
+			max_cl = maxclients->intvalue;
+			for (j = 0; j < max_cl; j++)
+			{
+				if (svs.clients[j].state == cs_spawned)
+					SV_ItemTimers_SyncClient (&svs.clients[j]);
+			}
+		}
+	}
+
+	max_cl = maxclients->intvalue;
+	if (max_cl < 0)
+		max_cl = 0;
+	max_e = ge->num_edicts;
+	if (max_e <= max_cl + 1)
+		return;
+
+	if (!SV_ItemTimers_EnsureCap (max_e + 1))
+		return;
+
+	cs_models = sv.kpx_active ? (int)sv.kpx_caps.cs_models : CS_MODELS;
+	max_models = sv.kpx_active ? (int)sv.kpx_caps.max_models : MAX_MODELS;
+	now_ms = (int)sv.time;
+	new_hi = 0;
+
+	/* Cancel any tracked slots that fell beyond current ge->num_edicts */
+	for (e = max_e; e <= s_itimer_hi && e < s_itimer_cap; e++)
+	{
+		if (s_itimer_slots[e].state == 2 && timers_on)
+		{
+			Com_sprintf (cmd, sizeof(cmd), "\x7Fp itmc %i\n", e);
+			SV_ItemTimers_SendAll (cmd);
+		}
+		s_itimer_slots[e].state = 0;
+	}
+
+	for (e = max_cl + 1; e < max_e; e++)
+	{
+		edict_t			*ent = EDICT_NUM (e);
+		sv_item_track_t	*slot = &s_itimer_slots[e];
+		int				m = ent->s.modelindex;
+		int				cat, delay_ms;
+		const char		*icon = NULL;
+
+		if (ent->inuse && !(ent->svflags & SVF_NOCLIENT) && ent->solid == SOLID_TRIGGER
+			&& m > 1 && m < max_models
+			&& SV_ClassifyPickupModel (sv.configstrings[cs_models + m], &cat, &delay_ms, &icon))
+		{
+			if (slot->state == 2 && timers_on)
+			{
+				Com_sprintf (cmd, sizeof(cmd), "\x7Fp itmc %i\n", e);
+				SV_ItemTimers_SendAll (cmd);
+			}
+			slot->state = 1;
+			slot->modelindex = (short)m;
+			slot->cat = (byte)cat;
+			slot->dur_ms = delay_ms;
+			if (icon && icon[0])
+			{
+				strncpy (slot->icon, icon, sizeof(slot->icon) - 1);
+				slot->icon[sizeof(slot->icon) - 1] = 0;
+			}
+			else
+				slot->icon[0] = 0;
+			VectorCopy (ent->s.origin, slot->origin);
+			new_hi = e;
+			continue;
+		}
+
+		if (slot->state == 1)
+		{
+			if (ent->inuse && (ent->svflags & SVF_NOCLIENT) && ent->solid == SOLID_NOT
+				&& m == slot->modelindex)
+			{
+				slot->state = 2;
+				slot->end_time_ms = now_ms + slot->dur_ms;
+				VectorCopy (ent->s.origin, slot->origin);
+				if (timers_on)
+				{
+					if (slot->icon[0])
+						Com_sprintf (cmd, sizeof(cmd), "\x7Fp itm %i %.1f %.1f %.1f %i %i %s\n",
+							e, slot->origin[0], slot->origin[1], slot->origin[2],
+							slot->dur_ms, (int)slot->cat, slot->icon);
+					else
+						Com_sprintf (cmd, sizeof(cmd), "\x7Fp itm %i %.1f %.1f %.1f %i %i\n",
+							e, slot->origin[0], slot->origin[1], slot->origin[2],
+							slot->dur_ms, (int)slot->cat);
+					SV_ItemTimers_SendAll (cmd);
+				}
+				new_hi = e;
+			}
+			else
+			{
+				slot->state = 0;
+			}
+		}
+		else if (slot->state == 2)
+		{
+			if (!ent->inuse || m != slot->modelindex || !(ent->svflags & SVF_NOCLIENT)
+				|| (slot->end_time_ms - now_ms) <= 0)
+			{
+				if (timers_on)
+				{
+					Com_sprintf (cmd, sizeof(cmd), "\x7Fp itmc %i\n", e);
+					SV_ItemTimers_SendAll (cmd);
+				}
+				slot->state = 0;
+			}
+			else
+			{
+				new_hi = e;
+			}
+		}
+	}
+
+	s_itimer_hi = new_hi;
+}
+#endif
 
 
 /*  
@@ -805,15 +1639,18 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 		Com_Error (ERR_DROP, "SV_StartSound: timeofs = %f", timeofs);
 
 #if KINGPIN
-	if (soundindex > 255)
 	{
-		if (sv_gamedebug->intvalue)
+		int max_sounds = sv.kpx_active ? (int)sv.kpx_caps.max_sounds : MAX_SOUNDS;
+		if (soundindex < 0 || soundindex >= max_sounds)
 		{
-			Com_Printf("GAME WARNING: Attempt to play sound with too high index %d.\n", LOG_WARNING | LOG_SERVER | LOG_GAMEDEBUG, soundindex);
-			if (sv_gamedebug->intvalue >= 2)
-				Sys_DebugBreak();
+			if (sv_gamedebug->intvalue)
+			{
+				Com_Printf("GAME WARNING: Attempt to play sound with too high index %d.\n", LOG_WARNING | LOG_SERVER | LOG_GAMEDEBUG, soundindex);
+				if (sv_gamedebug->intvalue >= 2)
+					Sys_DebugBreak();
+			}
+			return;
 		}
-		return;
 	}
 
 	if ((channel & 7) == CHAN_VOICE && entity->voice_pitch != 0 && entity->voice_pitch != 1)
@@ -897,9 +1734,10 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 		const byte *src_phs = NULL;
 		const byte *src_pvs = NULL;
 #if KINGPIN
+		int cs_sounds = sv.kpx_active ? sv.kpx_caps.cs_sounds : CS_SOUNDS;
 		qboolean is_curse_sound = false;
 		{
-			const char *path = sv.configstrings[CS_SOUNDS + soundindex];
+			const char *path = sv.configstrings[cs_sounds + soundindex];
 			if (((!strncmp(path, "actors/male/", 12) || !strncmp(path, "actors/female/", 14)) && strchr(path + 14, '/'))
 				|| !strncmp(path, "actors/player/male/profanity/", 29))
 				is_curse_sound = true;
@@ -974,7 +1812,7 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 				}
 
 				// MH: always send position if entity is hidden because client doesn't know where it is
-				if (client->entity_state && client->entity_state[ent].hidden == 2)
+				if (client->entity_state && ent >= 0 && ent < client->entity_state_count && client->entity_state[ent].hidden == 2)
 					clientflags |= SND_POS;
 
 				//server side attenuation calculations, used on doors/plats to avoid multicasting over entire map
@@ -1023,40 +1861,68 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 			if (client->nocurse && is_curse_sound)
 				continue;
 #endif
-
-			MSG_BeginWriting (svc_sound);
-			MSG_WriteByte (clientflags);
-			MSG_WriteByte (soundindex);
-
-			if (clientflags & SND_VOLUME)
-				MSG_WriteByte ((int)(volume*255));
-
-			if (clientflags & SND_ATTENUATION)
 			{
-				if (attenuation >= 4.0f)
+				int prev_proto = MSG_GetWriteProtocol ();
+				int cf = clientflags;
+				qboolean send_ent32 = false;
+
+				if (client->protocol == PROTOCOL_KPX)
 				{
-					Com_Printf ("GAME WARNING: Attempt to play sound '%s' with illegal attenuation %f, fixed.\n", LOG_WARNING|LOG_SERVER|LOG_GAMEDEBUG, sv.configstrings[CS_SOUNDS+soundindex], attenuation);
-					if (sv_gamedebug->intvalue >= 2)
-						Sys_DebugBreak ();
-					attenuation = 3.984375f;
+					if (soundindex > 255)
+						cf |= SND_INDEX16;
+					if ((cf & SND_ENT) && ent >= 8192)
+					{
+						cf |= SND_ENT32;
+						send_ent32 = true;
+					}
 				}
-				MSG_WriteByte ((int)(attenuation*64));
+				else if (soundindex > 255)
+				{
+					continue;
+				}
+
+				MSG_SetWriteProtocol (client->protocol);
+				MSG_BeginWriting (svc_sound);
+				MSG_WriteByte (cf);
+				if (cf & SND_INDEX16)
+					MSG_WriteShort (soundindex);
+				else
+					MSG_WriteByte (soundindex);
+
+				if (cf & SND_VOLUME)
+					MSG_WriteByte ((int)(volume*255));
+
+				if (cf & SND_ATTENUATION)
+				{
+					if (attenuation >= 4.0f)
+					{
+						Com_Printf ("GAME WARNING: Attempt to play sound '%s' with illegal attenuation %f, fixed.\n", LOG_WARNING|LOG_SERVER|LOG_GAMEDEBUG, sv.configstrings[cs_sounds+soundindex], attenuation);
+						if (sv_gamedebug->intvalue >= 2)
+							Sys_DebugBreak ();
+						attenuation = 3.984375f;
+					}
+					MSG_WriteByte ((int)(attenuation*64));
+				}
+
+				if (cf & SND_OFFSET)
+					MSG_WriteByte ((int)(timeofs*1000));
+				else if (cf & SND_PITCH)
+					MSG_WriteByte((int)(timeofs * -64));
+
+				if (cf & SND_ENT)
+				{
+					if (send_ent32)
+						MSG_WriteLong (sendchan);
+					else
+						MSG_WriteShort (sendchan);
+				}
+
+				if (cf & SND_POS)
+					MSG_WritePos (origin);
+
+				SV_AddMessage (client, (channel & CHAN_RELIABLE));
+				MSG_SetWriteProtocol (prev_proto);
 			}
-
-			if (clientflags & SND_OFFSET)
-				MSG_WriteByte ((int)(timeofs*1000));
-#if KINGPIN
-			else if (clientflags & SND_PITCH)
-				MSG_WriteByte((int)(timeofs * -64));
-#endif
-
-			if (clientflags & SND_ENT)
-				MSG_WriteShort (sendchan);
-
-			if (clientflags & SND_POS)
-				MSG_WritePos (origin);
-
-			SV_AddMessage (client, (channel & CHAN_RELIABLE));
 		}
 	}
 	// if the sound doesn't attenuate,send it to everyone
@@ -1107,9 +1973,13 @@ void SV_WriteReliableMessages (client_t *client, int buffSize)
 	{
 		messagelist_t	*message, *last;
 		int				lastmsg = -1; // MH: position of last message
+		qboolean		wrote_serverdata = false;
 
 #if KINGPIN
+		static byte		kpx_comp_buf[KPX_MAX_MSGLEN];
 		byte			comp_buf[MAX_USABLEMSG];
+		byte			*use_comp_buf = (client->protocol == PROTOCOL_KPX) ? kpx_comp_buf : comp_buf;
+		int				comp_buf_cap = (client->protocol == PROTOCOL_KPX) ? (int)sizeof(kpx_comp_buf) : (int)sizeof(comp_buf);
 		sizebuf_t		comp = { 0 }; // MH: compressed packet buffer
 		int				compstart = client->netchan.message.cursize; // MH: start position for compressed packet
 #endif
@@ -1129,6 +1999,14 @@ void SV_WriteReliableMessages (client_t *client, int buffSize)
 			//its a reliable message
 			if (message->reliable)
 			{
+				// KPX: always send svc_serverdata in an unfragmented packet (<= KPX_FRAG_MTU)
+				if (client->protocol == PROTOCOL_KPX &&
+					((wrote_serverdata && client->netchan.message.cursize + message->cursize > KPX_FRAG_MTU) ||
+					 (message->data[0] == svc_serverdata && client->netchan.message.cursize > 0 &&
+					  client->netchan.message.cursize + message->cursize > KPX_FRAG_MTU)))
+				{
+					break;
+				}
 recheck:
 				//but it wouldn't fit.
 				if (message->cursize + client->netchan.message.cursize > client->netchan.message.maxsize)
@@ -1138,7 +2016,12 @@ recheck:
 					if (sv_compress->intvalue > 0 && client->compress && message->data[0] != svc_cpacket)
 					{
 						if (!comp.data)
-							SZ_Init(&comp, comp_buf, client->netchan.message.maxsize - compstart);
+						{
+							int avail = client->netchan.message.maxsize - compstart;
+							if (avail > comp_buf_cap)
+								avail = comp_buf_cap;
+							SZ_Init(&comp, use_comp_buf, avail);
+						}
 						if (client->netchan.message.cursize > compstart + comp.cursize)
 						{
 							if (CompressBuffer(client->netchan.message.data + compstart + comp.cursize, client->netchan.message.cursize - (compstart + comp.cursize), &comp, true))
@@ -1168,11 +2051,7 @@ recheck:
 
 				//it fits, write it in
 				// MH: append text to previous message if possible to save a few bytes
-#if KINGPIN
 				if (lastmsg >= 0 && message->data[0] == svc_print && (message->data[1] & 3) < PRINT_CHAT
-#else
-				if (lastmsg >= 0 && message->data[0] == svc_print && message->data[1] < PRINT_CHAT
-#endif
 					&& client->netchan.message.data[lastmsg] == message->data[0] && client->netchan.message.data[lastmsg + 1] == message->data[1] && client->netchan.message.cursize - lastmsg + message->cursize < 2048)
 				{
 					client->netchan.message.cursize--; // remove terminator
@@ -1182,6 +2061,8 @@ recheck:
 				{
 					lastmsg = client->netchan.message.cursize; // MH: update position of last message
 					SZ_Write (&client->netchan.message, message->data, message->cursize);
+					if (message->data[0] == svc_serverdata)
+						wrote_serverdata = true;
 #if KINGPIN
 					// MH: may be a compressed packet from SV_SendClientDatagram at the head of the list
 					if (message->data[0] == svc_cpacket)
@@ -1218,7 +2099,9 @@ SV_SendClientDatagram
 */
 static qboolean SV_SendClientDatagram (client_t *client)
 {
+	static byte		kpx_msg_buf[KPX_MAX_MSGLEN];
 	byte			msg_buf[MAX_USABLEMSG];
+	byte			*use_msg_buf;
 	sizebuf_t		msg;
 	int				ret;
 	messagelist_t	*message, *last;
@@ -1255,7 +2138,8 @@ static qboolean SV_SendClientDatagram (client_t *client)
 	}
 
 	//init unreliable portion
-	SZ_Init (&msg, msg_buf, client->netchan.message.buffsize);
+	use_msg_buf = (client->protocol == PROTOCOL_KPX) ? kpx_msg_buf : msg_buf;
+	SZ_Init (&msg, use_msg_buf, client->netchan.message.buffsize);
 
 	msg.allowoverflow = true;
 
@@ -1297,17 +2181,20 @@ static qboolean SV_SendClientDatagram (client_t *client)
 	//this will write an unreliable svc_frame to the message list
 	if (!client->nodata)
 	{
-		byte		frame_buf[4096];
+		static byte	kpx_frame_buf[KPX_MAX_MSGLEN];
+		byte		std_frame_buf[4096];
+		byte		*frame_buf = (client->protocol == PROTOCOL_KPX) ? kpx_frame_buf : std_frame_buf;
+		int			frame_buf_size = (client->protocol == PROTOCOL_KPX) ? (int)sizeof(kpx_frame_buf) : (int)sizeof(std_frame_buf);
 		sizebuf_t	frame;
 		qboolean	reduced = false;
 
 		SV_BuildClientFrame (client);
 
 		//we write svc_frame to it's own buffer to allow for compression
-		SZ_Init (&frame, frame_buf, sizeof(frame_buf));
+		SZ_Init (&frame, frame_buf, frame_buf_size);
 		frame.allowoverflow = true;
 
-		client->new_entities = 9999; // MH: reset new entity limit
+		client->new_entities = 0x7FFFFFFF; // MH: reset new entity limit
 
 #if !KINGPIN
 		if (client->protocol == PROTOCOL_ORIGINAL)
@@ -1365,13 +2252,14 @@ recheck:
 					}
 					else if (msg.maxsize < msg.buffsize)
 					{
-						if (client->netchan.reliable_buf[0] != svc_cpacket)
+						byte *rel_buf = client->netchan.kpx_frag_enabled ? client->netchan.kpx_reliable_buf : client->netchan.reliable_buf;
+						if (rel_buf && rel_buf[0] != svc_cpacket)
 						{
 							int maxsize = msg.maxsize;
 							msg.maxsize = msg.buffsize;
-							if (CompressBuffer(client->netchan.reliable_buf, client->netchan.reliable_length, &msg, false))
+							if (CompressBuffer(rel_buf, client->netchan.reliable_length, &msg, false))
 							{
-								memcpy(client->netchan.reliable_buf, msg.data, msg.cursize);
+								memcpy(rel_buf, msg.data, msg.cursize);
 								client->netchan.reliable_length = msg.cursize;
 								msg.maxsize -= msg.cursize;
 								SZ_Clear(&msg);
@@ -1720,18 +2608,47 @@ static qboolean SV_RateDrop (client_t *c)
 	return SV_RateBucket_ShouldDrop (c, Sys_Microseconds ());
 }
 
-static int SV_CollectActiveEntityEvents (int *event_ents, byte *event_vals)
+static int	*sv_event_ents = NULL;
+static byte	*sv_event_vals = NULL;
+static int	sv_event_cap = 0;
+
+void SV_Send_PurgeTransient (void)
+{
+	free (sv_event_ents);
+	sv_event_ents = NULL;
+	free (sv_event_vals);
+	sv_event_vals = NULL;
+	sv_event_cap = 0;
+	SV_ItemTimers_Purge ();
+}
+
+static int SV_CollectActiveEntityEvents (void)
 {
 	edict_t	*e;
 	int		i, count = 0;
+	int		need = ge ? ge->num_edicts : 0;
 
-	for (i = 0; i < ge->num_edicts; i++)
+	if (need <= 0)
+		return 0;
+	if (need > sv_event_cap)
+	{
+		int newcap = (need + 255) & ~255;
+		int *ne = (int *)realloc (sv_event_ents, (size_t)newcap * sizeof(int));
+		byte *nv = (byte *)realloc (sv_event_vals, (size_t)newcap * sizeof(byte));
+		if (!ne || !nv)
+			return 0;
+		sv_event_ents = ne;
+		sv_event_vals = nv;
+		sv_event_cap = newcap;
+	}
+
+	for (i = 0; i < need; i++)
 	{
 		e = EDICT_NUM(i);
 		if (!e->inuse || !e->s.event)
 			continue;
-		event_ents[count] = i;
-		event_vals[count] = (byte)e->s.event;
+		sv_event_ents[count] = i;
+		sv_event_vals[count] = (byte)e->s.event;
 		count++;
 	}
 	return count;
@@ -1741,24 +2658,46 @@ static void SV_SetClientEntityEvents (client_t *cl, const int *event_ents, const
 {
 	int		i;
 
-#if KINGPIN
 	// MH: don't set events when entities are disabled by the game DLL
 	if ((svs.game_features & GMF_CLIENTNOENTS) && cl->edict->client->noents)
 		return;
-#endif
 
-	if (!cl->entity_state)
+	if (!cl->entity_state || !event_ents || !event_vals)
 		return;
 
 	for (i = 0; i < num_events; i++)
 	{
 		int entnum = event_ents[i];
+		if (entnum < 0 || entnum >= cl->entity_state_count)
+			continue;
 		// MH: prioritise teleport events
 		if (cl->entity_state[entnum].event < event_vals[i])
 		{
 			if (!cl->entity_state[entnum].event && !cl->entity_state[entnum].muzzleflash)
 				SV_MarkDirtyEntityState (cl, entnum);
 			cl->entity_state[entnum].event = event_vals[i];
+		}
+	}
+}
+
+void SV_PumpReadyDownloads (void)
+{
+	int			i;
+	client_t	*c;
+
+	if (!svs.clients || !maxclients)
+		return;
+
+	for (i = 0, c = svs.clients; i < maxclients->intvalue; i++, c++)
+	{
+		if (c->state != cs_spawning)
+			continue;
+		if (c->downloadcache && CheckCachedDownload (c->downloadcache) && c->downloadsize != c->downloadcache->compsize)
+		{
+			PushDownload (c, true);
+			SV_WriteReliableMessages (c, c->netchan.message.buffsize);
+			if (c->netchan.message.cursize)
+				Netchan_Transmit (&c->netchan, 0, NULL);
 		}
 	}
 }
@@ -1776,13 +2715,15 @@ void SV_SendClientMessages (void)
 	byte		msgbuf[MAX_MSGLEN];
 	size_t		r;
 	qboolean	events_collected = false;
-	int			event_ents[MAX_EDICTS];
-	byte		event_vals[MAX_EDICTS];
 	int			num_events = 0;
 
 	msglen = 0;
 
 	SV_CheckForOverflow ();
+
+	// Build shared canonical per-tick entity prep array ONCE before the client snapshot loop
+	if (sv.state == ss_game)
+		SV_PrepareTickEntities ();
 
 	// read the next demo message if needed
 	if (sv.demofile && sv.state == ss_demo)
@@ -1831,10 +2772,10 @@ void SV_SendClientMessages (void)
 		{
 			if (!events_collected)
 			{
-				num_events = SV_CollectActiveEntityEvents (event_ents, event_vals);
+				num_events = SV_CollectActiveEntityEvents ();
 				events_collected = true;
 			}
-			SV_SetClientEntityEvents (c, event_ents, event_vals, num_events);
+			SV_SetClientEntityEvents (c, sv_event_ents, sv_event_vals, num_events);
 			continue;
 		}
 
