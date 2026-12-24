@@ -1,0 +1,4 @@
+Upstream repository: https://github.com/kp-community/kp-network-protocol
+Vendored commit:     2d878eb23d3c324031f7756d2f5a89f497213954
+License:             MIT (public headers include/kpnp/) + GPL-2.0-or-later (implementation src/)
+Contents:            Minimal runtime subset (include/kpnp/, src/, LICENSE) -- tests/, fuzz/, rfcs/ omitted.
