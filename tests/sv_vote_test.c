@@ -1665,6 +1665,55 @@ int main (int argc, char **argv)
 		Cvar_Set ("sv_vote_maplist", "");
 	}
 
+	/* 22. SV_Vote_PurgeTransient(): skips while vote active, frees lazy heap tables on idle, reloads cleanly from disk cache */
+	{
+		const char *tmp_gdir = "test_mapcache_purge_tmp";
+		char cache_file[260], plays_file[260];
+		int reads_after_purge;
+
+		_mkdir (tmp_gdir);
+		snprintf (cache_file, sizeof(cache_file), "%s/kpx_mapcache.csv", tmp_gdir);
+		snprintf (plays_file, sizeof(plays_file), "%s/kpx_mapplays.dat", tmp_gdir);
+		remove (cache_file);
+		remove (plays_file);
+
+		SetupWorld (tmp_gdir, 1, 0, 2, false);
+		Cvar_Set ("sv_vote_maplist", "kpdm1 kpdm2 kpdm3");
+		mock_read_bsp_calls = 0;
+		mock_clients[0].has_vote_proto = true;
+		mock_clients[0].has_vote_mapcat = true;
+		mock_clients[0].lastframe = 10;
+		SendCmd (&mock_clients[0], "\x7fp vmaps 2 0");
+		SV_Vote_Frame ();
+		CHECK (mock_read_bsp_calls == 3, "purge test: cold scan read 3 BSPs");
+
+		/* Active vote must NOT be disrupted by SV_Vote_PurgeTransient() */
+		CHECK (SendCmd (&mock_clients[0], "votemap kpdm2") == true, "purge test: started active vote");
+		SV_Vote_PurgeTransient ();
+		CHECK (SendCmd (&mock_clients[1], "no") == true, "purge test: active vote stayed intact across PurgeTransient");
+
+		/* Idle purge frees all 5 lazy heap buffers and resets client cursors cleanly */
+		mock_clients[0].vote_map_cursor = 1;
+		SV_Vote_PurgeTransient ();
+		CHECK (mock_clients[0].vote_map_cursor == -1, "purge test: idle PurgeTransient resets vote_map_cursor");
+
+		/* Re-query after idle purge reloads cleanly from kpx_mapcache.csv with 0 BSP reads */
+		mock_read_bsp_calls = 0;
+		Mock_ResetCaptures ();
+		SendCmd (&mock_clients[0], "\x7fp vmaps 2 0");
+		SV_Vote_Frame ();
+		reads_after_purge = mock_read_bsp_calls;
+		CHECK (reads_after_purge == 0, "purge test: post-idle reload hit kpx_mapcache.csv with 0 FS_ReadBspMetaEx calls");
+		CHECK (cap_stufftext_count > 0, "purge test: post-idle vmaps streamed cleanly");
+		CHECK (SendCmd (&mock_clients[0], "votemap kpdm3") == true, "purge test: votemap works seamlessly after idle purge");
+
+		SV_Vote_Reset ();
+		SV_Vote_PurgeTransient ();
+		remove (cache_file);
+		remove (plays_file);
+		_rmdir (tmp_gdir);
+	}
+
 	if (dump)
 	{
 		Mock_ResetCaptures ();

@@ -221,6 +221,21 @@ void Netchan_FreeKPX (netchan_t *chan)
 		return;
 	if (chan->kpx_magic == KPX_NETCHAN_MAGIC)
 	{
+		/* Preserve in-flight reliable/message payloads on live P33 -> P32 downgrade when <= 1390 */
+		if (chan->kpx_message_buf && chan->message.data == chan->kpx_message_buf)
+		{
+			if (chan->message.cursize > 0 && chan->message.cursize <= 1390)
+				memcpy (chan->message_buf, chan->kpx_message_buf, (size_t)chan->message.cursize);
+			else
+				chan->message.cursize = 0;
+		}
+		if (chan->kpx_reliable_buf)
+		{
+			if (chan->reliable_length > 0 && chan->reliable_length <= 1390)
+				memcpy (chan->reliable_buf, chan->kpx_reliable_buf, (size_t)chan->reliable_length);
+			else
+				chan->reliable_length = 0;
+		}
 		free (chan->kpx_message_buf);
 		free (chan->kpx_reliable_buf);
 		free (chan->kpx_frag_send_buf);
@@ -239,10 +254,12 @@ void Netchan_FreeKPX (netchan_t *chan)
 	chan->kpx_frag_recv_time = 0;
 	chan->kpx_frag_recv_reliable = false;
 	chan->message.data = chan->message_buf;
-	chan->message.maxsize = sizeof(chan->message_buf);
-	chan->message.buffsize = sizeof(chan->message_buf);
-	if (chan->message.cursize > chan->message.maxsize)
-		chan->message.cursize = chan->message.maxsize;
+	chan->message.maxsize = 1390;
+	chan->message.buffsize = 1390;
+	if (chan->message.cursize < 0 || chan->message.cursize > 1390)
+		chan->message.cursize = 0;
+	if (chan->reliable_length < 0 || chan->reliable_length > 1390)
+		chan->reliable_length = 0;
 }
 
 qboolean Netchan_EnableKPX (netchan_t *chan, int max_msglen)

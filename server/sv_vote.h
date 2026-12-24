@@ -14,6 +14,7 @@ of the License, or (at your option) any later version.
 
 void SV_Vote_Init (void);
 void SV_Vote_Reset (void);
+void SV_Vote_PurgeTransient (void);
 void SV_Vote_Frame (void);
 void SV_Vote_ClientBegin (client_t *cl);
 void SV_Vote_ClientDrop (client_t *cl);

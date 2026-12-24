@@ -805,6 +805,170 @@ static void test_step7_misc_and_dispatch (void)
 	CHECK (SV_Codec_SelectForClient (&cl)->id == SV_CODEC_KPX1_P33, "KPX P33 -> SV_CODEC_KPX1_P33");
 }
 
+/*
+==============================================================================
+10. CONNECTED-CLIENT GAMEMAP TRANSITIONS (P32<->P33) & Netchan_FreeKPX HARDENING
+==============================================================================
+*/
+static void cleanup_test_client (client_t *cl)
+{
+	if (cl->messageListData) { Z_Free (cl->messageListData); cl->messageListData = NULL; }
+	if (cl->entities)        { Z_Free (cl->entities);        cl->entities = NULL; }
+	cl->lastlines = NULL;
+	if (cl->entity_state)    { Z_Free (cl->entity_state);    cl->entity_state = NULL; }
+	cl->entity_state_count = 0;
+	Netchan_FreeKPX (&cl->netchan);
+}
+
+static void test_gamemap_p32_p33_transitions (void)
+{
+	client_t cl, cl_modonline;
+	netadr_t adr;
+	char reject[256];
+	entity_state_t *baselines_map1 = NULL;
+	entity_state_t *baselines_map2 = NULL;
+	byte test_msg_bytes[42];
+	byte test_rel_bytes[28];
+	int i;
+
+	memset (&adr, 0, sizeof(adr));
+	adr.type = NA_IP;
+	adr.port = 27901;
+
+	/* ---- 10a. P32 -> P32 (including has_varfps ring resize) ---- */
+	memset (&sv, 0, sizeof(sv));
+	KPX_CapsInitStock (&sv.kpx_caps);
+	sv.kpx_active = false;
+	sv.kpx_baselines = NULL;
+
+	memset (&cl, 0, sizeof(cl));
+	cl.protocol = PROTOCOL_ORIGINAL;
+	cl.has_kpxopts = true;
+	cl.kpx_capable = true;
+	cl.has_varfps = false;
+	cl.codec = SV_Codec_SelectForClient (&cl);
+	Netchan_Setup (NS_SERVER, &cl.netchan, &adr, PROTOCOL_ORIGINAL, 1234, 0);
+
+	CHECK (SV_TransitionClientProtocol (&cl, false, "", "kpdm1", 0, 0, 0, reject, sizeof(reject)) == true,
+		"P32->P32 transition allowed");
+	SV_EnsureClientBuffers (&cl);
+	CHECK (cl.protocol == PROTOCOL_ORIGINAL && cl.codec->id == SV_CODEC_KPX1_P32, "P32->P32 stays KPX1 P32");
+	CHECK (cl.num_entities == UPDATE_BACKUP * 64 && cl.lastlines == cl.entities + cl.num_entities,
+		"P32 initial ring = UPDATE_BACKUP*64 and lastlines at tail");
+	CHECK (cl.entity_state_count == MAX_EDICTS, "P32 entity_state_count == 2048");
+
+	/* Flip has_varfps -> SV_EnsureClientBuffers resizes ring cleanly */
+	cl.has_varfps = true;
+	SV_EnsureClientBuffers (&cl);
+	CHECK (cl.num_entities == UPDATE_BACKUP * 128 && cl.lastlines == cl.entities + cl.num_entities,
+		"P32 has_varfps resizes ring to UPDATE_BACKUP*128 cleanly");
+
+	/* ---- 10b. P32 -> P33 Rejection for non-Full-KPX client (has_kpxopts=1, kpx_capable=0) ---- */
+	memset (&cl_modonline, 0, sizeof(cl_modonline));
+	cl_modonline.protocol = PROTOCOL_ORIGINAL;
+	cl_modonline.has_kpxopts = true;
+	cl_modonline.kpx_capable = false;
+	cl_modonline.codec = SV_Codec_SelectForClient (&cl_modonline);
+	reject[0] = 0;
+	CHECK (SV_TransitionClientProtocol (&cl_modonline, true, "QBSP v38", "mega_qbsp", 0, 0, 0, reject, sizeof(reject)) == false,
+		"P32->P33 rejects KPX Modern-Online client (kpx_capable=false)");
+	CHECK (strstr (reject, KPX_UPDATE_SITE_URL) != NULL, "rejection cites KPX URL");
+
+	/* ---- 10c. P32 -> P33 Promotion for Full-KPX client (kpx_capable=1) ---- */
+	KPX_CapsInitExtended (&sv.kpx_caps);
+	sv.kpx_active = true;
+	baselines_map1 = (entity_state_t *)calloc (sv.kpx_caps.max_edicts, sizeof(entity_state_t));
+	CHECK (baselines_map1 != NULL, "allocated Map 1 P33 kpx_baselines (16384 edicts)");
+	sv.kpx_baselines = baselines_map1;
+	cl.next_entities = 999;
+
+	CHECK (SV_TransitionClientProtocol (&cl, true, "QBSP v38", "mega_qbsp", 0, 0, 0, reject, sizeof(reject)) == true,
+		"P32->P33 transition succeeds for kpx_capable client");
+	SV_EnsureClientBuffers (&cl);
+	CHECK (cl.protocol == PROTOCOL_KPX && cl.netchan.protocol == PROTOCOL_KPX,
+		"P32->P33 upgrades cl.protocol and netchan.protocol to PROTOCOL_KPX");
+	CHECK (cl.codec->id == SV_CODEC_KPX1_P33, "P32->P33 switches codec to SV_CODEC_KPX1_P33");
+	CHECK (cl.netchan.kpx_magic == KPX_NETCHAN_MAGIC && cl.netchan.kpx_frag_enabled == true,
+		"P32->P33 enables KPX netchan");
+	CHECK (cl.num_entities == KPX_P33_CLIENT_ENTITIES && cl.next_entities == 0,
+		"P32->P33 allocates 8192-entry ring and resets next_entities");
+	CHECK (cl.lastlines == baselines_map1, "P32->P33 binds lastlines to sv.kpx_baselines (no heap overflow)");
+	CHECK (cl.entity_state_count == (int)sv.kpx_caps.max_edicts, "P32->P33 resizes entity_state to 16384");
+	/* Simulate SV_CreateBaseline memset across full 16384 edicts */
+	memset (cl.lastlines, 0x5A, (size_t)sv.kpx_caps.max_edicts * sizeof(entity_state_t));
+
+	/* ---- 10d. P33 -> P33 gamemap: sv.kpx_baselines reallocated -> cl.lastlines MUST refresh (no UAF!) ---- */
+	free (baselines_map1);
+	baselines_map1 = NULL;
+	baselines_map2 = (entity_state_t *)calloc (sv.kpx_caps.max_edicts, sizeof(entity_state_t));
+	CHECK (baselines_map2 != NULL, "allocated Map 2 P33 kpx_baselines");
+	sv.kpx_baselines = baselines_map2;
+
+	CHECK (SV_TransitionClientProtocol (&cl, true, "QBSP v38", "mega_qbsp2", 0, 0, 0, reject, sizeof(reject)) == true,
+		"P33->P33 transition succeeds");
+	SV_EnsureClientBuffers (&cl);
+	CHECK (cl.lastlines == baselines_map2, "P33->P33 refreshes cl.lastlines to new sv.kpx_baselines (0 UAF)");
+	memset (cl.lastlines, 0, (size_t)sv.kpx_caps.max_edicts * sizeof(entity_state_t));
+
+	/* ---- 10e. P33 -> P32 Live Downgrade: net_message rebind + payload preservation + 1390 limits ---- */
+	for (i = 0; i < (int)sizeof(test_msg_bytes); i++) test_msg_bytes[i] = (byte)(0x10 + i);
+	for (i = 0; i < (int)sizeof(test_rel_bytes); i++) test_rel_bytes[i] = (byte)(0x80 + i);
+	memcpy (cl.netchan.kpx_message_buf, test_msg_bytes, sizeof(test_msg_bytes));
+	cl.netchan.message.data = cl.netchan.kpx_message_buf;
+	cl.netchan.message.cursize = (int)sizeof(test_msg_bytes);
+	memcpy (cl.netchan.kpx_reliable_buf, test_rel_bytes, sizeof(test_rel_bytes));
+	cl.netchan.reliable_length = (int)sizeof(test_rel_bytes);
+
+	/* Point net_message into kpx_frag_recv_buf to test safe rebind before Netchan_FreeKPX */
+	memcpy (cl.netchan.kpx_frag_recv_buf, "ABnew\n", 6);
+	net_message.data = cl.netchan.kpx_frag_recv_buf;
+	net_message.maxsize = (int)sv.kpx_caps.max_msglen;
+	net_message.buffsize = (int)sv.kpx_caps.max_msglen;
+	net_message.cursize = 6;
+	net_message.readcount = 2;
+
+	free (baselines_map2);
+	baselines_map2 = NULL;
+	KPX_CapsInitStock (&sv.kpx_caps);
+	sv.kpx_active = false;
+	sv.kpx_baselines = NULL;
+	cl.next_entities = 5000;
+
+	CHECK (SV_TransitionClientProtocol (&cl, false, "", "kpdm1", 0, 0, 0, reject, sizeof(reject)) == true,
+		"P33->P32 downgrade succeeds");
+	SV_EnsureClientBuffers (&cl);
+	CHECK (net_message.data == net_message_buffer && net_message.cursize == 6 && net_message.readcount == 2
+		&& memcmp (net_message.data, "ABnew\n", 6) == 0,
+		"P33->P32 safely rebinds net_message into net_message_buffer before freeing kpx_frag_recv_buf");
+	CHECK (cl.protocol == PROTOCOL_ORIGINAL && cl.netchan.protocol == PROTOCOL_ORIGINAL,
+		"P33->P32 restores PROTOCOL_ORIGINAL");
+	CHECK (cl.codec->id == SV_CODEC_KPX1_P32, "P33->P32 selects SV_CODEC_KPX1_P32");
+	CHECK (cl.netchan.kpx_magic == 0 && cl.netchan.kpx_frag_enabled == false,
+		"P33->P32 frees KPX netchan buffers");
+	CHECK (cl.netchan.message.data == cl.netchan.message_buf
+		&& cl.netchan.message.maxsize == 1390 && cl.netchan.message.buffsize == 1390,
+		"Netchan_FreeKPX restores maxsize=buffsize=1390 (MAX_USABLEMSG)");
+	CHECK (cl.netchan.message.cursize == (int)sizeof(test_msg_bytes)
+		&& memcmp (cl.netchan.message_buf, test_msg_bytes, sizeof(test_msg_bytes)) == 0,
+		"Netchan_FreeKPX preserves <=1390B message payload on live downgrade");
+	CHECK (cl.netchan.reliable_length == (int)sizeof(test_rel_bytes)
+		&& memcmp (cl.netchan.reliable_buf, test_rel_bytes, sizeof(test_rel_bytes)) == 0,
+		"Netchan_FreeKPX preserves <=1390B reliable_buf payload on live downgrade");
+	CHECK (cl.lastlines == cl.entities + cl.num_entities && cl.entity_state_count == MAX_EDICTS && cl.next_entities == 0,
+		"P33->P32 reallocates P32 entities/lastlines/entity_state(2048) and resets ring cursor");
+
+	/* ---- 10f. Netchan_FreeKPX oversized (>1390B) live payload guard ---- */
+	CHECK (Netchan_EnableKPX (&cl.netchan, KPX_MAX_MSGLEN) == true, "re-enable KPX for oversize downgrade test");
+	cl.netchan.message.cursize = 2000;
+	cl.netchan.reliable_length = 2000;
+	Netchan_FreeKPX (&cl.netchan);
+	CHECK (cl.netchan.message.cursize == 0 && cl.netchan.reliable_length == 0
+		&& cl.netchan.message.maxsize == 1390 && cl.netchan.message.buffsize == 1390,
+		"Netchan_FreeKPX clears >1390B payloads cleanly instead of overflowing P32 buffers");
+
+	cleanup_test_client (&cl);
+}
+
 int main (void)
 {
 	if (setjmp (abortframe))
@@ -830,6 +994,7 @@ int main (void)
 	test_idle_policy_and_cache_purge ();
 	test_netchan_frag_hardening ();
 	test_step7_misc_and_dispatch ();
+	test_gamemap_p32_p33_transitions ();
 
 	printf ("test_kpx_contract: %d checks, %d failures\n", g_checks, g_fails);
 	return g_fails ? 1 : 0;

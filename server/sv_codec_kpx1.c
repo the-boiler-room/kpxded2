@@ -29,9 +29,13 @@ static qboolean KPX1_CheckMapCompatP32 (const client_t *cl, qboolean kpx_active,
 
 	if (kpx_active)
 	{
+		/* Full KPX clients (kpx_capable=true) on a P32 map seamlessly promote to P33 on map change;
+		   clients without kp_extlimits_game=1 (kpx_capable=false) cannot enter a P33 map. */
+		if (cl && cl->kpx_capable)
+			return true;
 		if (reject_msg && reject_size > 0)
 			Com_sprintf (reject_msg, (int)reject_size,
-				"Map '%s' requires KPX Protocol 33 (%s). Update KPX at %s\n",
+				"Map '%s' requires KPX Protocol 33 (%s). Update KPX or enable Full KPX at %s\n",
 				mname, (kpx_reason && kpx_reason[0]) ? kpx_reason : "extended limits", KPX_UPDATE_SITE_URL);
 		return false;
 	}
@@ -245,6 +249,181 @@ const sv_codec_t *SV_Codec_ForClient (const client_t *cl)
 	if (cl && cl->codec)
 		return cl->codec;
 	return SV_Codec_SelectForClient (cl);
+}
+
+/*
+ * Allocate, resize, or refresh per-client buffers for the client's active protocol.
+ * Safe across all connected-client gamemap transitions (P32->P32, P32->P33, P33->P33, P33->P32):
+ *  - Always refreshes cl->lastlines = sv.kpx_baselines on P33 (prevents UAF after SV_FreeLevelBuffers)
+ *  - Reallocates cl->entities and cl->entity_state whenever protocol, max_edicts, or ring size changes
+ */
+void SV_EnsureClientBuffers (client_t *cl)
+{
+	int			max_edicts = (cl->protocol == PROTOCOL_KPX) ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
+	uint32		want_num_entities;
+	qboolean	need_realloc_ents = false;
+
+	if (max_edicts < MAX_EDICTS)
+		max_edicts = MAX_EDICTS;
+
+	if (cl->protocol == PROTOCOL_KPX)
+		want_num_entities = (uint32)KPX_P33_CLIENT_ENTITIES;
+	else
+		want_num_entities = (uint32)(cl->has_varfps ? (UPDATE_BACKUP * 128) : (UPDATE_BACKUP * 64));
+
+	if (!cl->messageListData)
+	{
+		cl->messageListData = Z_TagMalloc (sizeof(messagelist_t) * MAX_MESSAGES_PER_LIST, TAGMALLOC_CL_MESSAGES);
+		memset (cl->messageListData, 0, sizeof(messagelist_t) * MAX_MESSAGES_PER_LIST);
+		cl->msgListEnd = cl->msgListStart = cl->messageListData;
+		cl->msgListStart->data = NULL;
+	}
+
+	if (!cl->entities || cl->num_entities != want_num_entities)
+		need_realloc_ents = true;
+	else if (cl->protocol == PROTOCOL_KPX && cl->lastlines == cl->entities + cl->num_entities)
+		need_realloc_ents = true;
+	else if (cl->protocol != PROTOCOL_KPX && cl->lastlines != cl->entities + cl->num_entities)
+		need_realloc_ents = true;
+
+	if (need_realloc_ents)
+	{
+		if (cl->entities)
+		{
+			Z_Free (cl->entities);
+			cl->entities = NULL;
+			cl->lastlines = NULL;
+		}
+		cl->num_entities = want_num_entities;
+		if (cl->protocol == PROTOCOL_KPX)
+		{
+			/* Cap P33 per-client entity ring at 8192 (16 * 512, power-of-2; delta-safe with KPX 32768 ring) */
+			cl->entities = Z_TagMalloc (sizeof(entity_state_t) * cl->num_entities, TAGMALLOC_CL_ENTS);
+			cl->lastlines = sv.kpx_baselines;
+		}
+		else
+		{
+			cl->entities = Z_TagMalloc (sizeof(entity_state_t) * (cl->num_entities + MAX_EDICTS), TAGMALLOC_CL_ENTS);
+			cl->lastlines = cl->entities + cl->num_entities;
+		}
+		cl->next_entities = 0;
+		cl->invalid_entities = 0;
+		memset (cl->frames, 0, sizeof(cl->frames));
+	}
+	else if (cl->protocol == PROTOCOL_KPX)
+	{
+		/* Always refresh across P33 -> P33 map changes (SV_FreeLevelBuffers reallocates sv.kpx_baselines) */
+		cl->lastlines = sv.kpx_baselines;
+	}
+
+	if (!cl->entity_state || cl->entity_state_count != max_edicts)
+	{
+		if (cl->entity_state)
+		{
+			Z_Free (cl->entity_state);
+			cl->entity_state = NULL;
+		}
+		cl->entity_state_count = max_edicts;
+		cl->entity_state = Z_TagMalloc (sizeof(*cl->entity_state) * (size_t)cl->entity_state_count, TAGMALLOC_CL_ENTS);
+		memset (cl->entity_state, 0, sizeof(*cl->entity_state) * (size_t)cl->entity_state_count);
+		cl->num_dirty_ents = 0;
+	}
+}
+
+/*
+ * Check map compatibility and dynamically switch connected clients between
+ * Protocol 32 and Protocol 33 across gamemap transitions inside SV_New_f.
+ * Returns true if the client may proceed to spawn (buffers ready); returns
+ * false with reject_msg populated if the client must be cleanly dropped.
+ */
+qboolean SV_TransitionClientProtocol (client_t *cl,
+	qboolean kpx_active, const char *kpx_reason, const char *mapname,
+	int lightmap_bytes, int num_faces, int num_verts,
+	char *reject_msg, size_t reject_size)
+{
+	const sv_codec_t	*codec;
+	uint32				want_proto;
+
+	if (!cl)
+		return false;
+
+	if (reject_msg && reject_size > 0)
+		reject_msg[0] = 0;
+
+	codec = SV_Codec_ForClient (cl);
+	if (codec->check_map_compat && !codec->check_map_compat (cl, kpx_active, kpx_reason, mapname,
+		lightmap_bytes, num_faces, num_verts, reject_msg, reject_size))
+	{
+		return false;
+	}
+
+	if (kpx_active && !cl->kpx_capable)
+	{
+		const sv_codec_t *leg = SV_Codec_Get (SV_CODEC_LEGACY_STOCK);
+		if (leg->check_map_compat)
+			leg->check_map_compat (cl, true, kpx_reason, mapname, lightmap_bytes, num_faces, num_verts, reject_msg, reject_size);
+		return false;
+	}
+
+	want_proto = kpx_active ? (uint32)PROTOCOL_KPX : (uint32)PROTOCOL_ORIGINAL;
+	if (cl->protocol != want_proto)
+	{
+		if (want_proto == PROTOCOL_KPX)
+		{
+			int msglen = (sv.kpx_caps.max_msglen >= MAX_MSGLEN) ? (int)sv.kpx_caps.max_msglen : KPX_MAX_MSGLEN;
+			if (!Netchan_EnableKPX (&cl->netchan, msglen))
+			{
+				if (reject_msg && reject_size > 0)
+					Com_sprintf (reject_msg, (int)reject_size, "Server out of memory.\n");
+				return false;
+			}
+		}
+		else
+		{
+			/* Rebind net_message before freeing kpx_frag_recv_buf so SV_ExecuteClientMessage
+			   never reads freed memory if this "new" command arrived in a fragmented KPX packet. */
+			if (cl->netchan.kpx_frag_recv_buf && net_message.data == cl->netchan.kpx_frag_recv_buf)
+			{
+				int copy_len = net_message.cursize;
+				if (copy_len < 0)
+					copy_len = 0;
+				if (copy_len > (int)sizeof(net_message_buffer))
+					copy_len = (int)sizeof(net_message_buffer);
+				if (copy_len > 0)
+					memcpy (net_message_buffer, net_message.data, (size_t)copy_len);
+				net_message.data = net_message_buffer;
+				net_message.maxsize = (int)sizeof(net_message_buffer);
+				net_message.buffsize = (int)sizeof(net_message_buffer);
+				net_message.cursize = copy_len;
+				if (net_message.readcount > copy_len)
+					net_message.readcount = copy_len;
+			}
+			Netchan_FreeKPX (&cl->netchan);
+		}
+
+		cl->protocol = want_proto;
+		cl->netchan.protocol = want_proto;
+		cl->codec = SV_Codec_SelectForClient (cl);
+
+		if (cl->entities)
+		{
+			Z_Free (cl->entities);
+			cl->entities = NULL;
+		}
+		cl->lastlines = NULL;
+		if (cl->entity_state)
+		{
+			Z_Free (cl->entity_state);
+			cl->entity_state = NULL;
+		}
+		cl->entity_state_count = 0;
+		cl->next_entities = 0;
+		cl->invalid_entities = 0;
+		cl->num_dirty_ents = 0;
+		memset (cl->frames, 0, sizeof(cl->frames));
+	}
+
+	return true;
 }
 
 /*

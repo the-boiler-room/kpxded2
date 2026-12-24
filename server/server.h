@@ -283,6 +283,7 @@ typedef struct client_s
 	qboolean		has_vote_proto;		// KPX: client sent "vote=1"
 	qboolean		has_vote_mapcat;	// KPX: client sent "vmapcat=1" or "\x7fp vmaps 2"
 	qboolean		has_kpxopts;		// KPX: client sent "kpxopts=1" (synced server options & "\x7Fp" visuals)
+	qboolean		kpx_capable;		// KPX: client offered PROTOCOL_KPX or "kpx=1" (can dynamically switch P32 <-> P33 on map change)
 	qboolean		kpx_advertised;		// KPX: one-time sv_kpx_advertise notice already sent
 	int				vote_map_cursor;	// KPX: incremental vote maplist streaming cursor (-1 = idle)
 	unsigned int	vote_map_req_hash;	// KPX: client's cached maplist CRC32
@@ -826,6 +827,7 @@ void SV_ItemTimers_SyncClient (client_t *cl);
 void SV_Send_PurgeTransient (void);
 void SV_Vote_Init (void);
 void SV_Vote_Reset (void);
+void SV_Vote_PurgeTransient (void);
 void SV_Vote_Frame (void);
 void SV_Vote_ClientBegin (client_t *cl);
 void SV_Vote_ClientDrop (client_t *cl);

@@ -805,8 +805,11 @@ static void SV_CreateBaseline (client_t *cl)
 {
 	edict_t			*svent;
 	int				entnum;
-	int				max_edicts = sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
+	int				max_edicts = (cl->protocol == PROTOCOL_KPX) ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
 	static int		kpx_baseline_spawncount = 0;
+
+	if (!cl->lastlines)
+		return;
 
 	if (cl->protocol == PROTOCOL_KPX)
 	{
@@ -1101,22 +1104,23 @@ static void SV_New_f (void)
 		return;
 	}
 
-	// On map change (e.g. P32 -> P33 or IBSP >2MB lightmap), check codec compatibility before spawning
+	// On map change (P32 <-> P33 or IBSP >2MB lightmap), validate compatibility and
+	// dynamically switch KPX-capable clients between Protocol 32 and Protocol 33 safely.
 	{
-		const sv_codec_t *codec = SV_Codec_ForClient (sv_client);
 		char reject_msg[256];
-		if (codec->check_map_compat && !codec->check_map_compat (sv_client, sv.kpx_active, sv.kpx_reason, sv.name,
+		if (!SV_TransitionClientProtocol (sv_client, sv.kpx_active, sv.kpx_reason, sv.name,
 			sv.ibsp_lightmap_bytes, sv.ibsp_num_faces, sv.ibsp_num_verts, reject_msg, sizeof(reject_msg)))
 		{
 			SV_EnsureClientBuffers (sv_client);
-			SV_ClientPrintf (sv_client, PRINT_HIGH, "%s", reject_msg);
+			if (reject_msg[0])
+				SV_ClientPrintf (sv_client, PRINT_HIGH, "%s", reject_msg);
 			SV_DropClient (sv_client, true);
 			return;
 		}
 	}
 
-	// Allocate deferred per-client buffers (messageListData, entities/lastlines, entity_state) now
-	// so half-open cs_connected slots allocate 0 heap bytes.
+	// Allocate or refresh per-client buffers (messageListData, entities/lastlines, entity_state) now
+	// so half-open cs_connected slots allocate 0 heap bytes and P33->P33 refreshes sv.kpx_baselines.
 	SV_EnsureClientBuffers (sv_client);
 
 	// demo servers just dump the file message

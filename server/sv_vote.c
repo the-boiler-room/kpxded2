@@ -61,7 +61,7 @@ typedef struct
 } sv_vote_state_t;
 
 static sv_vote_state_t	sv_vote;
-static kp_vote_map_t	sv_vote_maps[KP_VOTE_MAX_MAPS];
+static kp_vote_map_t	*sv_vote_maps = NULL;
 static int				sv_vote_map_count = 0;
 static unsigned int		sv_vote_map_hash = 0u;
 static int				sv_vote_cache_dm = -1;
@@ -70,7 +70,7 @@ static char				sv_vote_cache_gamedir[MAX_OSPATH];
 static char				sv_vote_cache_maplist[256];
 static unsigned int		sv_vote_cache_explicit_hash = 0u;
 static qboolean			sv_vote_cache_valid = false;
-static kp_vote_map_t	sv_vote_scan_all[KP_VOTE_MAX_MAPS];
+static kp_vote_map_t	*sv_vote_scan_all = NULL;
 static int				sv_vote_scan_all_count = 0;
 static char				**sv_vote_scan_files = NULL;
 static int				sv_vote_scan_num = 0;
@@ -92,12 +92,51 @@ typedef struct
 	char			title[KP_VOTE_TITLE_LEN];
 } sv_vote_dc_entry_t;
 
-static sv_vote_dc_entry_t	sv_vote_dc[KP_VOTE_MAX_MAPS];
+static sv_vote_dc_entry_t	*sv_vote_dc = NULL;
 static int					sv_vote_dc_count = 0;
-static int					sv_vote_dc_hash[SV_VOTE_DC_HASH_SIZE];
+static int					*sv_vote_dc_hash = NULL;
 static char					sv_vote_dc_gamedir[MAX_OSPATH];
 static qboolean				sv_vote_dc_loaded = false;
 static qboolean				sv_vote_dc_dirty = false;
+
+static qboolean SV_Vote_EnsureMapsBuf (void)
+{
+	if (!sv_vote_maps)
+		sv_vote_maps = (kp_vote_map_t *)calloc (KP_VOTE_MAX_MAPS, sizeof(kp_vote_map_t));
+	return sv_vote_maps ? true : false;
+}
+
+static qboolean SV_Vote_EnsureScanBuf (void)
+{
+	if (!sv_vote_scan_all)
+		sv_vote_scan_all = (kp_vote_map_t *)calloc (KP_VOTE_MAX_MAPS, sizeof(kp_vote_map_t));
+	return sv_vote_scan_all ? true : false;
+}
+
+static qboolean SV_Vote_EnsureDiskCacheBuf (void)
+{
+	int i;
+	if (!sv_vote_dc)
+		sv_vote_dc = (sv_vote_dc_entry_t *)calloc (KP_VOTE_MAX_MAPS, sizeof(sv_vote_dc_entry_t));
+	if (!sv_vote_dc_hash)
+	{
+		sv_vote_dc_hash = (int *)malloc (SV_VOTE_DC_HASH_SIZE * sizeof(int));
+		if (sv_vote_dc_hash)
+		{
+			for (i = 0; i < SV_VOTE_DC_HASH_SIZE; i++)
+				sv_vote_dc_hash[i] = -1;
+		}
+	}
+	if (!sv_vote_dc || !sv_vote_dc_hash)
+	{
+		free (sv_vote_dc);
+		free (sv_vote_dc_hash);
+		sv_vote_dc = NULL;
+		sv_vote_dc_hash = NULL;
+		return false;
+	}
+	return true;
+}
 
 static unsigned int SV_Vote_HashNameCI (const char *s)
 {
@@ -117,6 +156,8 @@ static void SV_Vote_DiskCacheClear (void)
 	int i;
 	sv_vote_dc_count = 0;
 	sv_vote_dc_dirty = false;
+	if (!sv_vote_dc_hash)
+		return;
 	for (i = 0; i < SV_VOTE_DC_HASH_SIZE; i++)
 		sv_vote_dc_hash[i] = -1;
 }
@@ -124,9 +165,12 @@ static void SV_Vote_DiskCacheClear (void)
 static int SV_Vote_DiskCacheFind (const char *bsp)
 {
 	unsigned int mask = SV_VOTE_DC_HASH_SIZE - 1u;
-	unsigned int slot = SV_Vote_HashNameCI (bsp) & mask;
+	unsigned int slot;
 	int probe;
 
+	if (!sv_vote_dc || !sv_vote_dc_hash)
+		return -1;
+	slot = SV_Vote_HashNameCI (bsp) & mask;
 	for (probe = 0; probe < SV_VOTE_DC_HASH_SIZE; probe++)
 	{
 		int idx = sv_vote_dc_hash[slot];
@@ -142,9 +186,12 @@ static int SV_Vote_DiskCacheFind (const char *bsp)
 static void SV_Vote_DiskCacheInsertSlot (int idx)
 {
 	unsigned int mask = SV_VOTE_DC_HASH_SIZE - 1u;
-	unsigned int slot = SV_Vote_HashNameCI (sv_vote_dc[idx].bsp) & mask;
+	unsigned int slot;
 	int probe;
 
+	if (!sv_vote_dc || !sv_vote_dc_hash)
+		return;
+	slot = SV_Vote_HashNameCI (sv_vote_dc[idx].bsp) & mask;
 	for (probe = 0; probe < SV_VOTE_DC_HASH_SIZE; probe++)
 	{
 		if (sv_vote_dc_hash[slot] < 0)
@@ -165,7 +212,9 @@ static void SV_Vote_LoadDiskCache (void)
 
 	if (!gdir || !gdir[0])
 		return;
-	if (sv_vote_dc_loaded && strcmp (sv_vote_dc_gamedir, gdir) == 0)
+	if (sv_vote_dc_loaded && sv_vote_dc && sv_vote_dc_hash && strcmp (sv_vote_dc_gamedir, gdir) == 0)
+		return;
+	if (!SV_Vote_EnsureDiskCacheBuf ())
 		return;
 
 	SV_Vote_DiskCacheClear ();
@@ -218,7 +267,7 @@ static void SV_Vote_SaveDiskCache (void)
 	FILE	*f;
 	int		i;
 
-	if (!sv_vote_dc_loaded || !sv_vote_dc_dirty || !sv_vote_dc_gamedir[0])
+	if (!sv_vote_dc || !sv_vote_dc_loaded || !sv_vote_dc_dirty || !sv_vote_dc_gamedir[0])
 		return;
 	Com_sprintf (path, sizeof(path), "%s/kpx_mapcache.csv", sv_vote_dc_gamedir);
 	FS_CreatePath (path);
@@ -276,7 +325,7 @@ static qboolean SV_Vote_ReadBspMetaCached (const char *bsp, char *out_title, int
 	if (out_title)
 		SV_Vote_SanitizeTitle (out_title);
 
-	if (have_stat)
+	if (have_stat && sv_vote_dc && sv_vote_dc_hash)
 	{
 		unsigned int store_mtime = (out_mtime && *out_mtime > 0u) ? *out_mtime : fmtime;
 		int store_flags = out_flags ? *out_flags : 0;
@@ -318,11 +367,18 @@ typedef struct
 	int		plays;
 } sv_vote_play_t;
 
-static sv_vote_play_t	sv_vote_plays[KP_VOTE_MAX_MAPS];
+static sv_vote_play_t	*sv_vote_plays = NULL;
 static int				sv_vote_play_count = 0;
 static char				sv_vote_plays_gamedir[MAX_OSPATH];
 static qboolean			sv_vote_plays_loaded = false;
 static qboolean			sv_vote_map_counted = false;
+
+static qboolean SV_Vote_EnsurePlaysBuf (void)
+{
+	if (!sv_vote_plays)
+		sv_vote_plays = (sv_vote_play_t *)calloc (KP_VOTE_MAX_MAPS, sizeof(sv_vote_play_t));
+	return sv_vote_plays ? true : false;
+}
 
 /* Empty-server option reset: snapshot server.cfg / startup defaults for all voteable cvars
  * and automatically restore them once all human players have disconnected (bots ignored). */
@@ -360,7 +416,9 @@ static void SV_Vote_LoadMapPlays (void)
 
 	if (!gdir || !gdir[0])
 		return;
-	if (sv_vote_plays_loaded && strcmp (sv_vote_plays_gamedir, gdir) == 0)
+	if (sv_vote_plays_loaded && sv_vote_plays && strcmp (sv_vote_plays_gamedir, gdir) == 0)
+		return;
+	if (!SV_Vote_EnsurePlaysBuf ())
 		return;
 
 	sv_vote_play_count = 0;
@@ -409,7 +467,7 @@ static void SV_Vote_SaveMapPlays (void)
 	FILE	*f;
 	int		i;
 
-	if (!sv_vote_plays_loaded || !sv_vote_plays_gamedir[0])
+	if (!sv_vote_plays || !sv_vote_plays_loaded || !sv_vote_plays_gamedir[0])
 		return;
 	Com_sprintf (path, sizeof(path), "%s/kpx_mapplays.dat", sv_vote_plays_gamedir);
 	FS_CreatePath (path);
@@ -427,7 +485,7 @@ static void SV_Vote_SaveMapPlays (void)
 static int SV_Vote_GetLiveMapPlays (const char *bsp)
 {
 	int i;
-	if (!bsp || !bsp[0])
+	if (!sv_vote_plays || !bsp || !bsp[0])
 		return 0;
 	for (i = 0; i < sv_vote_play_count; i++)
 	{
@@ -448,6 +506,11 @@ static void SV_Vote_RefreshMapListHash (void)
 {
 	int i;
 	SV_Vote_LoadMapPlays ();
+	if (!sv_vote_maps)
+	{
+		sv_vote_map_hash = 0u;
+		return;
+	}
 	for (i = 0; i < sv_vote_map_count; i++)
 		sv_vote_maps[i].plays = SV_Vote_GetTotalMapPlays (sv_vote_maps[i].bsp);
 	sv_vote_map_hash = KP_Vote_HashMapList (sv_vote_maps, sv_vote_map_count);
@@ -462,6 +525,8 @@ static void SV_Vote_RecordMapPlay (const char *mapname)
 	if (!mapname || !mapname[0] || !SV_Vote_MapNameSafe (mapname))
 		return;
 	SV_Vote_LoadMapPlays ();
+	if (!sv_vote_plays)
+		return;
 	for (i = 0; i < sv_vote_play_count; i++)
 	{
 		if (Q_stricmp (sv_vote_plays[i].bsp, mapname) == 0)
@@ -645,6 +710,8 @@ static void SV_Vote_AddMapEntry (const char *bsp)
 
 	if (sv_vote_map_count >= KP_VOTE_MAX_MAPS || !SV_Vote_MapNameSafe (bsp))
 		return;
+	if (!SV_Vote_EnsureMapsBuf ())
+		return;
 	if (KP_Vote_IsKpq2Map (bsp) && !KP_Vote_IsKpq2Gamedir (FS_Gamedir ()))
 		return;
 	for (i = 0; i < sv_vote_map_count; i++)
@@ -718,6 +785,8 @@ static void SV_Vote_AbortScan (void)
 		free (sv_vote_scan_files);
 		sv_vote_scan_files = NULL;
 	}
+	free (sv_vote_scan_all);
+	sv_vote_scan_all = NULL;
 	sv_vote_scan_num = 0;
 	sv_vote_scan_pos = 0;
 	sv_vote_scan_all_count = 0;
@@ -897,24 +966,27 @@ static void SV_Vote_FinalizeAutoScan (void)
 	int i;
 
 	sv_vote_map_count = 0;
-	for (i = 0; i < sv_vote_scan_all_count && sv_vote_map_count < KP_VOTE_MAX_MAPS; i++)
-	{
-		if (SV_Vote_MapMatchesMode (&sv_vote_scan_all[i], sv_vote_scan_dm, sv_vote_scan_tp, sv_vote_scan_gamedir))
-			sv_vote_maps[sv_vote_map_count++] = sv_vote_scan_all[i];
-	}
-
-	if (sv_vote_map_count == 0)
+	if (sv_vote_scan_all && SV_Vote_EnsureMapsBuf ())
 	{
 		for (i = 0; i < sv_vote_scan_all_count && sv_vote_map_count < KP_VOTE_MAX_MAPS; i++)
 		{
-			if (KP_Vote_IsKpq2Map (sv_vote_scan_all[i].bsp) && !KP_Vote_IsKpq2Gamedir (sv_vote_scan_gamedir))
-				continue;
-			sv_vote_maps[sv_vote_map_count++] = sv_vote_scan_all[i];
+			if (SV_Vote_MapMatchesMode (&sv_vote_scan_all[i], sv_vote_scan_dm, sv_vote_scan_tp, sv_vote_scan_gamedir))
+				sv_vote_maps[sv_vote_map_count++] = sv_vote_scan_all[i];
 		}
-	}
 
-	if (sv_vote_map_count > 1)
-		qsort (sv_vote_maps, (size_t)sv_vote_map_count, sizeof(sv_vote_maps[0]), SV_Vote_MapSortCmp);
+		if (sv_vote_map_count == 0)
+		{
+			for (i = 0; i < sv_vote_scan_all_count && sv_vote_map_count < KP_VOTE_MAX_MAPS; i++)
+			{
+				if (KP_Vote_IsKpq2Map (sv_vote_scan_all[i].bsp) && !KP_Vote_IsKpq2Gamedir (sv_vote_scan_gamedir))
+					continue;
+				sv_vote_maps[sv_vote_map_count++] = sv_vote_scan_all[i];
+			}
+		}
+
+		if (sv_vote_map_count > 1)
+			qsort (sv_vote_maps, (size_t)sv_vote_map_count, sizeof(sv_vote_maps[0]), SV_Vote_MapSortCmp);
+	}
 
 	SV_Vote_SaveDiskCache ();
 	SV_Vote_RefreshMapListHash ();
@@ -1032,6 +1104,11 @@ static void SV_Vote_StartMapCache (void)
 	VoteStrCpy (sv_vote_scan_maplist, ml_cvar, sizeof(sv_vote_scan_maplist));
 	sv_vote_scan_all_count = 0;
 	sv_vote_scan_pos = 0;
+	if (!SV_Vote_EnsureScanBuf ())
+	{
+		SV_Vote_FinalizeAutoScan ();
+		return;
+	}
 	sv_vote_scan_files = FS_ListMapsAll (&sv_vote_scan_num);
 	sv_vote_scan_active = true;
 
@@ -1046,6 +1123,11 @@ static void SV_Vote_StepMapScan (void)
 
 	if (!sv_vote_scan_active)
 		return;
+	if (!sv_vote_scan_all && !SV_Vote_EnsureScanBuf ())
+	{
+		SV_Vote_AbortScan ();
+		return;
+	}
 
 	dm = Cvar_IntValue ("deathmatch");
 	tp = Cvar_IntValue ("teamplay");
@@ -1120,10 +1202,13 @@ static const kp_vote_map_t *SV_Vote_FindAllowedMap (const char *bsp)
 
 	if (SV_Vote_CacheMatches (dm, tp, gdir, ml_cvar))
 	{
-		for (i = 0; i < sv_vote_map_count; i++)
+		if (sv_vote_maps)
 		{
-			if (Q_stricmp (sv_vote_maps[i].bsp, bsp) == 0)
-				return &sv_vote_maps[i];
+			for (i = 0; i < sv_vote_map_count; i++)
+			{
+				if (Q_stricmp (sv_vote_maps[i].bsp, bsp) == 0)
+					return &sv_vote_maps[i];
+			}
 		}
 		return NULL;
 	}
@@ -1213,6 +1298,11 @@ static void SV_Vote_PumpMapList (client_t *cl)
 	SV_Vote_StartMapCache ();
 	if (sv_vote_scan_active || !sv_vote_cache_valid)
 		return;
+	if (sv_vote_map_count > 0 && !sv_vote_maps)
+	{
+		cl->vote_map_cursor = -1;
+		return;
+	}
 	SV_Vote_LoadMapPlays ();
 	if (sv_vote_map_hash == 0u && sv_vote_map_count > 0)
 		SV_Vote_RefreshMapListHash ();
@@ -3111,7 +3201,7 @@ static void SV_Vote_ShowMapConsoleHint (client_t *cl)
 		"Map voting uses console because there are too many maps for a text menu.\n"
 		"Usage: votemap <mapname>\n");
 
-	if (sv_vote_cache_valid && sv_vote_map_count > 0)
+	if (sv_vote_cache_valid && sv_vote_maps && sv_vote_map_count > 0)
 	{
 		char sample[320];
 		int n, show = sv_vote_map_count < 8 ? sv_vote_map_count : 8;
@@ -4354,6 +4444,60 @@ qboolean SV_Vote_HandleClientCmd (client_t *cl)
 		return true;
 
 	return false;
+}
+
+/*
+ * Release lazily heap-allocated vote catalog, scan, disk-cache, and play-count
+ * tables (~2.37 MB) when entering near-free idle mode or shutting down.
+ * Flushes any dirty disk-cache entries first and never disrupts an active vote.
+ */
+void SV_Vote_PurgeTransient (void)
+{
+	int i;
+
+	if (sv_vote.active)
+		return;
+
+	SV_Vote_SaveDiskCache ();
+	SV_Vote_AbortScan ();
+
+	if (svs.clients && maxclients)
+	{
+		int max_ci = maxclients->intvalue;
+		if (max_ci > 256)
+			max_ci = 256;
+		for (i = 0; i < max_ci; i++)
+		{
+			svs.clients[i].vote_map_cursor = -1;
+			svs.clients[i].vote_map_req_hash = 0u;
+		}
+	}
+
+	free (sv_vote_maps);
+	sv_vote_maps = NULL;
+	sv_vote_map_count = 0;
+	sv_vote_map_hash = 0u;
+	sv_vote_cache_valid = false;
+	sv_vote_cache_explicit_hash = 0u;
+
+	free (sv_vote_scan_all);
+	sv_vote_scan_all = NULL;
+	sv_vote_scan_all_count = 0;
+
+	free (sv_vote_dc);
+	sv_vote_dc = NULL;
+	free (sv_vote_dc_hash);
+	sv_vote_dc_hash = NULL;
+	sv_vote_dc_count = 0;
+	sv_vote_dc_loaded = false;
+	sv_vote_dc_dirty = false;
+	sv_vote_dc_gamedir[0] = 0;
+
+	free (sv_vote_plays);
+	sv_vote_plays = NULL;
+	sv_vote_play_count = 0;
+	sv_vote_plays_loaded = false;
+	sv_vote_plays_gamedir[0] = 0;
 }
 
 #endif /* KINGPIN */

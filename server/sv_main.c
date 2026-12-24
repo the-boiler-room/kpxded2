@@ -252,46 +252,6 @@ void SV_InvalidateStatusCache (void)
 	sv_status_cache_valid = false;
 }
 
-void SV_EnsureClientBuffers (client_t *cl)
-{
-	int max_edicts = (cl->protocol == PROTOCOL_KPX) ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
-
-	if (!cl->messageListData)
-	{
-		cl->messageListData = Z_TagMalloc (sizeof(messagelist_t) * MAX_MESSAGES_PER_LIST, TAGMALLOC_CL_MESSAGES);
-		memset (cl->messageListData, 0, sizeof(messagelist_t) * MAX_MESSAGES_PER_LIST);
-		cl->msgListEnd = cl->msgListStart = cl->messageListData;
-		cl->msgListStart->data = NULL;
-	}
-
-	if (!cl->entities)
-	{
-		if (cl->protocol == PROTOCOL_KPX)
-		{
-			// Cap P33 per-client entity ring at 8192 (16 * 512, power-of-2; delta-safe with KPX 32768 ring)
-			cl->num_entities = KPX_P33_CLIENT_ENTITIES;
-			cl->entities = Z_TagMalloc (sizeof(entity_state_t) * cl->num_entities, TAGMALLOC_CL_ENTS);
-			cl->lastlines = sv.kpx_baselines;
-		}
-		else
-		{
-			if (cl->has_varfps)
-				cl->num_entities = UPDATE_BACKUP * 128; // should match client's MAX_PARSE_ENTITIES value
-			else
-				cl->num_entities = UPDATE_BACKUP * 64; // should match client's MAX_PARSE_ENTITIES value
-			cl->entities = Z_TagMalloc (sizeof(entity_state_t) * (cl->num_entities + MAX_EDICTS), TAGMALLOC_CL_ENTS);
-			cl->lastlines = cl->entities + cl->num_entities;
-		}
-	}
-
-	if (!cl->entity_state)
-	{
-		cl->entity_state_count = max_edicts;
-		cl->entity_state = Z_TagMalloc (sizeof(*cl->entity_state) * (size_t)cl->entity_state_count, TAGMALLOC_CL_ENTS);
-		memset (cl->entity_state, 0, sizeof(*cl->entity_state) * (size_t)cl->entity_state_count);
-	}
-}
-
 void SV_NotifyClientVerified (client_t *cl)
 {
 	int i;
@@ -932,6 +892,7 @@ void SV_EnterIdle (void)
 	SV_Ents_PurgeTransient ();
 	SV_Send_PurgeTransient ();
 	SV_World_PurgeTransient ();
+	SV_Vote_PurgeTransient ();
 
 #ifdef _WIN32
 	_heapmin ();
@@ -1439,6 +1400,8 @@ static void SVC_DirectConnect (void)
 	unsigned	version;
 	int			challenge;
 	int			previousclients;
+	int			offered_proto;
+	qboolean	opt_kpx_capable = false;
 	qboolean	kpx_requested = false;
 	qboolean	opt_modstack = false;
 	qboolean	opt_vote = false;
@@ -1491,7 +1454,9 @@ static void SVC_DirectConnect (void)
 	}
 
 	//r1: check version first of all
-	protocol = atoi(Cmd_Argv(1));
+	offered_proto = atoi(Cmd_Argv(1));
+	protocol = offered_proto;
+	opt_kpx_capable = (offered_proto == PROTOCOL_KPX || kpx_requested) ? true : false;
 	if (sv.kpx_active)
 	{
 		if (protocol != PROTOCOL_ORIGINAL && protocol != PROTOCOL_KPX)
@@ -2133,6 +2098,7 @@ gotnewcl:
 	newcl->has_vote_proto = opt_vote;
 	newcl->has_vote_mapcat = opt_vmapcat;
 	newcl->has_kpxopts = opt_kpxopts;
+	newcl->kpx_capable = opt_kpx_capable;
 	newcl->vote_map_cursor = -1;
 	newcl->protocol = protocol;
 	newcl->codec = SV_Codec_SelectForClient (newcl);
@@ -4788,6 +4754,7 @@ void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing)
 	if (sv.demofile)
 		fclose (sv.demofile);
 	SV_Vote_Reset ();
+	SV_Vote_PurgeTransient ();
 	SV_FreeLevelBuffers ();
 	SV_Send_PurgeTransient ();
 	SV_Ents_PurgeTransient ();

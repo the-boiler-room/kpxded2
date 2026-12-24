@@ -121,6 +121,17 @@ const sv_codec_t	*SV_Codec_Get (sv_codec_id_t id);
 const sv_codec_t	*SV_Codec_SelectForClient (const struct client_s *cl);
 const sv_codec_t	*SV_Codec_ForClient (const struct client_s *cl);
 
+/* Per-map connected-client protocol/codec/buffer transition helpers (implemented in sv_codec_kpx1.c) */
+qboolean	SV_TransitionClientProtocol (struct client_s *cl,
+										 qboolean kpx_active,
+										 const char *kpx_reason,
+										 const char *mapname,
+										 int lightmap_bytes,
+										 int num_faces,
+										 int num_verts,
+										 char *reject_msg,
+										 size_t reject_size);
+
 /* Shared helpers exposed for codec implementations and contract tests */
 void		SV_Codec_DecodeArmorStat (int raw, const char *light_tag, const char *heavy_tag, const char **out_tag, int *out_val);
 qboolean	SV_Codec_ParseKillerPlainMsg (const char *msg, char *killer_out, size_t killer_size, int *hp_out, qboolean *had_nl_out);
