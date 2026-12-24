@@ -1104,16 +1104,13 @@ char *Sys_ConsoleInput (void)
 		for ( ;; )
 		{
 			if (!GetNumberOfConsoleInputEvents (hinput, &numevents))
-				Sys_Error ("Error getting # of console events");
+				return NULL;
 
 			if (numevents <= 0)
 				break;
 
-			if (!ReadConsoleInput(hinput, recs, 1, &numread))
-				Sys_Error ("Error reading console input");
-
-			if (numread != 1)
-				Sys_Error ("Couldn't read console input");
+			if (!ReadConsoleInput(hinput, recs, 1, &numread) || numread != 1)
+				return NULL;
 
 			if (recs[0].EventType == KEY_EVENT)
 			{
@@ -2811,6 +2808,11 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 			DWORD r = has_console_input
 				? WaitForMultipleObjects(2, h, FALSE, INFINITE)
 				: (WaitForSingleObject(console_bufferevent, 250) == WAIT_OBJECT_0 ? WAIT_OBJECT_0 + 1 : WAIT_TIMEOUT);
+			if (has_console_input && r == WAIT_FAILED)
+			{
+				has_console_input = false;
+				continue;
+			}
 			if (has_console_input && r == WAIT_OBJECT_0)
 			{
 				INPUT_RECORD	recs[1024];
@@ -2820,16 +2822,19 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 				for ( ;; )
 				{
 					if (!GetNumberOfConsoleInputEvents (hinput, &numevents))
-						Sys_Error ("Error getting # of console events");
+					{
+						has_console_input = false;
+						break;
+					}
 
 					if (numevents <= 0)
 						break;
 
-					if (!ReadConsoleInput(hinput, recs, 1, &numread))
-						Sys_Error ("Error reading console input");
-
-					if (numread != 1)
-						Sys_Error ("Couldn't read console input");
+					if (!ReadConsoleInput(hinput, recs, 1, &numread) || numread != 1)
+					{
+						has_console_input = false;
+						break;
+					}
 
 					if (recs[0].EventType == KEY_EVENT)
 					{
