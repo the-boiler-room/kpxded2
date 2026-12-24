@@ -22,6 +22,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define _WINNT_VER 0x5
 
 #include "../qcommon/qcommon.h"
+#include "../server/sv_watchdog.h"
 #include "winquake.h"
 #include "resource.h"
 #include <errno.h>
@@ -198,8 +199,9 @@ NORETURN void Sys_Error (const char *error, ...)
 
 	text[sizeof(text)-1] = 0;
 
-	/* Never call MessageBox (or trigger Windows exclamation audio beep) in headless/silent/service mode */
+	/* Never call MessageBox (or trigger Windows exclamation audio beep) in headless/silent/service/worker mode */
 	if (win_headless
+		|| WD_WorkerIsActive ()
 		|| (win_silentexceptionhandler && win_silentexceptionhandler->intvalue)
 #ifdef DEDICATED_ONLY
 		|| global_Service
@@ -275,8 +277,11 @@ void Sys_Quit (void)
 #ifdef DEDICATED_ONLY
 	if (!global_Service)
 #endif
+	{
+		WD_WorkerShutdown (0);
 		//exit (0);
 		ExitProcess (0);
+	}
 }
 
 void WinError (void)
@@ -383,18 +388,26 @@ void Sys_InstallService(char *servername, char *cmdline)
 
 	char srvName[MAX_OSPATH];
 	char srvDispName[MAX_OSPATH];
+	char exePath[1024];
 	char lpszBinaryPathName[2048];
+	DWORD exeLen;
 
-	GetModuleFileName(NULL, lpszBinaryPathName, sizeof(lpszBinaryPathName));
+	exeLen = GetModuleFileNameA (NULL, exePath, sizeof(exePath) - 1);
+	if (!exeLen || exeLen >= sizeof(exePath) - 1)
+	{
+		Com_Printf ("GetModuleFileName FAILED.\n", LOG_GENERAL);
+		return;
+	}
+	exePath[exeLen] = '\0';
  
-	while (*cmdline != ' ') {
+	while (*cmdline && *cmdline != ' ') {
 		cmdline++;
 	}
+	if (*cmdline == ' ')
+		cmdline++;
 
-	cmdline++;
-
-	strcat (lpszBinaryPathName, " -service ");
-	strcat (lpszBinaryPathName, cmdline);
+	/* Quote executable path so spaces in install directories never break SCM */
+	Com_sprintf (lpszBinaryPathName, sizeof(lpszBinaryPathName), "\"%s\" -service %s", exePath, cmdline);
 
 #if KINGPIN
 	Com_sprintf (srvDispName, sizeof(srvDispName), "Kingpin - %s", servername);
@@ -435,6 +448,21 @@ void Sys_InstallService(char *servername, char *cmdline)
 	}
 	else
 	{
+		SC_ACTION actions[3];
+		SERVICE_FAILURE_ACTIONS sfa;
+
+		actions[0].Type = SC_ACTION_RESTART;
+		actions[0].Delay = 5000;
+		actions[1].Type = SC_ACTION_RESTART;
+		actions[1].Delay = 10000;
+		actions[2].Type = SC_ACTION_RESTART;
+		actions[2].Delay = 30000;
+		memset (&sfa, 0, sizeof(sfa));
+		sfa.dwResetPeriod = 120;
+		sfa.cActions = 3;
+		sfa.lpsaActions = actions;
+		ChangeServiceConfig2 (schService, SERVICE_CONFIG_FAILURE_ACTIONS, &sfa);
+
         Com_Printf ("CreateService SUCCESS.\n", LOG_GENERAL); 
 		CloseServiceHandle(schService); 
 	}
@@ -935,6 +963,9 @@ void Sys_Init (void)
 				oldStyleConsole = TRUE;
 			}
 		}
+
+		if (WD_WorkerIsActive ())
+			win_headless = true;
 
 		if (win_headless)
 		{
@@ -2706,6 +2737,13 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 
 	global_hInstance = hInstance;
 
+	{
+		int wd_rc = 0;
+		if (WD_MaybeRunSupervisor (0, NULL, &wd_rc))
+			return wd_rc;
+		WD_WorkerPreInit (0, NULL);
+	}
+
 	Sys_InitConsoleMutex();
 
 	ParseCommandLine (lpCmdLine);
@@ -2729,6 +2767,7 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 	Sys_CheckFPUStatus ();
 
 	Qcommon_Init (argc, argv);
+	WD_WorkerInit ();
 
 	// MH: there is no console when running as a service or headless so no need for a separate thread
 #ifdef DEDICATED_ONLY
@@ -2879,6 +2918,13 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 
 	global_hInstance = hInstance;
 
+	{
+		int wd_rc = 0;
+		if (WD_MaybeRunSupervisor (0, NULL, &wd_rc))
+			return wd_rc;
+		WD_WorkerPreInit (0, NULL);
+	}
+
 	ParseCommandLine (lpCmdLine);
 
 	//r1ch: always change to our directory (ugh)
@@ -2903,6 +2949,7 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 		Sys_CheckFPUStatus ();
 
 		Qcommon_Init (argc, argv);
+		WD_WorkerInit ();
 
 #ifndef _M_AMD64
 		//_controlfp( _PC_24, _MCW_PC );

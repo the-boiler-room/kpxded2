@@ -2,9 +2,16 @@
 // Zero-relink virtual antilag & timing fixes for kpded2-optimized.
 
 #include "server.h"
+#include "sv_antilag_ext.h"
 
 static qboolean				antilag_virtual_active = false;
+static int					antilag_last_rewind_ms = 0;
 static antilag_virtual_t	antilag_virtual[MAX_CLIENTS];
+
+int AntiLag_LastRewindMs(void)
+{
+	return antilag_virtual_active ? antilag_last_rewind_ms : 0;
+}
 
 qboolean AntiLag_IsActive(void)
 {
@@ -21,7 +28,9 @@ const antilag_virtual_t *AntiLag_GetVirtualClient(int clientnum)
 void AntiLag_ResetAll(void)
 {
 	antilag_virtual_active = false;
+	antilag_last_rewind_ms = 0;
 	memset(antilag_virtual, 0, sizeof(antilag_virtual));
+	AntiLagExt_ResetAll();
 }
 
 void AntiLag_Update(void)
@@ -60,6 +69,8 @@ void AntiLag_Update(void)
 		VectorCopy(client->edict->s.origin, client->antilag_history[head].origin);
 		client->antilag_history[head].time = sv.time;
 	}
+
+	AntiLagExt_Update();
 }
 
 static void TimeShiftLerp(float frac, const vec3_t start, const vec3_t end, vec3_t result)
@@ -212,11 +223,15 @@ void AntiLag_Start(edict_t *ent, qboolean useping)
 	else
 		time = attacker->antilag_time;
 
-	limit = sv_antilag->intvalue > 1 ? sv_antilag->intvalue : 500;
+	limit = AntiLagExt_EffectiveLimitMs();
 	if (time < (int)now_time - limit)
 		time = (int)now_time - limit;
 	if (time < 1)
 		time = 1;
+
+	antilag_last_rewind_ms = (int)now_time - time;
+	if (antilag_last_rewind_ms < 0)
+		antilag_last_rewind_ms = 0;
 
 	// compute virtual rewound positions for everyone else (hittable) with zero SV_LinkEdict calls
 	for (i = 0; i < maxclients->intvalue; i++)
@@ -229,6 +244,7 @@ void AntiLag_Start(edict_t *ent, qboolean useping)
 			TimeShiftClientVirtual(client, (uint32)time, live_time, &antilag_virtual[i]);
 	}
 
+	AntiLagExt_RewindBmodels((uint32)time, live_time);
 	antilag_virtual_active = true;
 }
 
@@ -243,5 +259,7 @@ void AntiLag_Finish(trace_t *tr)
 			VectorSubtract(tr->ent->s.origin, v->origin, sv.antilag_lastdelta);
 	}
 
+	AntiLagExt_ClearVirtualBmodels();
 	antilag_virtual_active = false;
+	antilag_last_rewind_ms = 0;
 }

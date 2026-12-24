@@ -19,6 +19,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 // common.c -- misc functions used in client and server
 #include "qcommon.h"
+#ifndef NO_SERVER
+#include "../server/sv_watchdog.h"
+#endif
 
 #ifdef _WIN32
 #define OPENSSLEXPORT __cdecl
@@ -282,6 +285,10 @@ void Com_Printf (const char *fmt, int level, ...)
 
 	msg[sizeof(msg)-1] = 0;
 
+#ifndef NO_SERVER
+	WD_LogRingAppend (msg);
+#endif
+
 	if (rd_target)
 	{
 		// MH: skip extra buffering when redirecting to a client
@@ -503,20 +510,71 @@ void Com_Error (int code, const char *fmt, ...)
 	}
 	else if (code == ERR_DROP || code == ERR_GAME || code == ERR_NET || code == ERR_HARD)
 	{
+		int			state = Com_ServerState() == ss_dead ? 0 : 1;
+		char		failed_map[64];
+		char		tier_a_map[64];
+		qboolean	tier_a_reload = false;
+		qboolean	tier_a_exit_sup = false;
+		const char	*resmap;
+
+		failed_map[0] = '\0';
+		tier_a_map[0] = '\0';
+		if (state)
+		{
+			const char *curmap = Cvar_VariableString ("mapname");
+			if (curmap && curmap[0])
+			{
+				strncpy (failed_map, curmap, sizeof(failed_map) - 1);
+				failed_map[sizeof(failed_map) - 1] = '\0';
+			}
+		}
+
+		resmap = Cvar_VariableString ("sv_restartmap");
+#ifndef NO_SERVER
+		if ((code == ERR_GAME || code == ERR_DROP) && !resmap[0] && WD_WorkerIsActive ())
+		{
+			/*
+			 * Run Tier A recovery even if state == 0 (ss_dead during SV_SpawnServer / CM_LoadMap):
+			 * pass "" as failed_map when state == 0 so Tier A immediately recovers onto fallback_map.
+			 */
+			tier_a_reload = WD_TierA_OnErrDrop (state ? failed_map : "", tier_a_map, sizeof(tier_a_map), &tier_a_exit_sup);
+		}
+#endif
+
 		Com_Printf ("********************\nERROR: %s\n********************\n", LOG_GENERAL, msg);
 #ifndef NO_SERVER
-		SV_Shutdown (va("Server exited: %s\n", msg), false, false);
+		SV_Shutdown (tier_a_reload ? "Server recovered from error — reloading...\n" : va("Server exited: %s\n", msg),
+			(tier_a_reload || tier_a_exit_sup) ? true : false, false);
 #endif
 #ifndef DEDICATED_ONLY
 		CL_Drop (code == ERR_NET, false);
 #endif
 
+#ifndef NO_SERVER
+		if (tier_a_exit_sup)
+		{
+			Com_Printf ("Tier A recovery exhausted (3 consecutive ERR_DROP) -> exiting to supervisor.\n", LOG_GENERAL);
+			WD_WorkerShutdown (2);
+			exit (2);
+		}
+#endif
+
 		//r1: auto-restart server code on game crash
 		if ((code == ERR_GAME || code == ERR_DROP))
 		{
-			const char *resmap;
-
-			resmap = Cvar_VariableString ("sv_restartmap");
+			if (!resmap[0] && tier_a_reload && tier_a_map[0])
+			{
+				resmap = tier_a_map;
+			}
+#ifndef NO_SERVER
+			if (!resmap[0] && WD_WorkerIsActive ())
+			{
+				/* Never let a supervised worker exit(0) (which marks stopped_cleanly) or wedge uninitialized */
+				Com_Printf ("Unrecovered ERR_DROP under watchdog -> exiting non-zero for supervisor respawn.\n", LOG_GENERAL);
+				WD_WorkerShutdown (2);
+				exit (2);
+			}
+#endif
 #if __linux__
 			if (!resmap[0])
 			{
@@ -533,11 +591,15 @@ void Com_Error (int code, const char *fmt, ...)
 				if (!strcmp(resmap, "*"))
 					Cmd_ExecuteString("quit");
 				else
+				{
+					/* Clear recursive guard BEFORE map reload so a second ERR_DROP escalates cleanly through Tier A */
+					recursive = false;
 					Cmd_ExecuteString(va("map %s", resmap));
+				}
 			}
 		}
 
-		recursive = false; // MH: don't reset recursive check until after map restart in case it fails too
+		recursive = false;
 
 		longjmp (abortframe, -1);
 	}

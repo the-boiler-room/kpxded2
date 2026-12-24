@@ -314,6 +314,9 @@ game_export_t * IMPORT GetGameApi (game_import_t *import);
 #ifndef GMF_KPX_COORD32
 #define GMF_KPX_COORD32		0x00020000u
 #endif
+#ifndef GMF_KPX_ANTILAG_SCOPE
+#define GMF_KPX_ANTILAG_SCOPE	0x1000
+#endif
 
 typedef struct
 {
@@ -352,6 +355,8 @@ typedef struct
 	game_import_t		base;
 	kpx_game_limits_t	limits;
 	void				(EXPORT *PmoveEx) (pmove_new_t *pmove, int origin32[3], int velocity32[3]);
+	qboolean			(EXPORT *BeginFireScope) (edict_t *attacker, qboolean useping);
+	void				(EXPORT *EndFireScope) (void);
 } game_import_ex_t;
 
 typedef struct

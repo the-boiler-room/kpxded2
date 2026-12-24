@@ -39,6 +39,7 @@
 #include <dlfcn.h>
 
 #include "../qcommon/qcommon.h"
+#include "../server/sv_watchdog.h"
 
 #ifndef DEDICATED_ONLY
 #include "../linux/rw_linux.h"
@@ -155,6 +156,7 @@ void Sys_Quit (void)
 	CL_Shutdown ();
 #endif
 	Qcommon_Shutdown ();
+	WD_WorkerShutdown (0);
     fcntl (0, F_SETFL, fcntl (0, F_GETFL, 0) & ~FNDELAY);
 	exit(0);
 }
@@ -358,14 +360,6 @@ void Sys_SetFPU (void)
 
 void Sys_Init(void)
 {
-#if id386
-//	Sys_SetFPCW();
-#endif
-#if !KINGPIN
-  /* Install our signal handler */
-#ifdef __i386__
-	struct sigaction sa;
-
 	if (sizeof(uint32) != 4)
 		Sys_Error ("uint32 != 32 bits");
 	else if (sizeof(uint64) != 8)
@@ -373,20 +367,13 @@ void Sys_Init(void)
 	else if (sizeof(uint16) != 2)
 		Sys_Error ("uint16 != 16 bits");
 
-//	fesetround (FE_TOWARDZERO);
-
+#ifdef __i386__
 	Sys_SetFPU ();
 	Sys_CheckFPUStatus ();
-
-	sa.sa_sigaction = (void *)Sys_Backtrace;
-	sigemptyset (&sa.sa_mask);
-	sa.sa_flags = SA_RESTART | SA_SIGINFO;
-
-	sigaction(SIGSEGV, &sa, NULL);
-#else
-	signal (SIGSEGV, Sys_Backtrace);
 #endif
-#endif
+
+	/* Install async-signal-safe sigaltstack Tier C crash handler for Kingpin */
+	WD_WorkerInit ();
 
 	{
 		struct sigaction kill_sa;
@@ -701,6 +688,13 @@ int main (int argc, char **argv)
 
 	binary_name = argv[0];
 
+	{
+		int wd_rc = 0;
+		if (WD_MaybeRunSupervisor (argc, argv, &wd_rc))
+			return wd_rc;
+		WD_WorkerPreInit (argc, argv);
+	}
+
 	Qcommon_Init(argc, argv);
 
 	fcntl(0, F_SETFL, fcntl (0, F_GETFL, 0) | FNDELAY);
@@ -719,8 +713,17 @@ int main (int argc, char **argv)
 		if (sys_kill_signal)
 		{
 			int sig = (int)sys_kill_signal;
+			wd_ctl_cmd_t ctl = WD_WorkerPollControl ();
 			signal (SIGTERM, SIG_DFL);
 			signal (SIGINT, SIG_DFL);
+			if (ctl == WD_CTL_RELOAD_EXIT)
+			{
+				Com_Printf ("Got reload signal %d, restarting worker cleanly.\n", LOG_SERVER|LOG_NOTICE, sig);
+				SV_Shutdown ("Server restarting...\n", true, false);
+				WD_WorkerShutdown (WD_EXIT_RESTART);
+				fcntl (0, F_SETFL, fcntl (0, F_GETFL, 0) & ~FNDELAY);
+				exit (WD_EXIT_RESTART);
+			}
 			Com_Printf ("Got sig %d, shutting down.\n", LOG_SERVER|LOG_NOTICE, sig);
 			Cmd_TokenizeString (va("Exiting on signal %d\n", sig), 0);
 			Com_Quit();

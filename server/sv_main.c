@@ -19,7 +19,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "server.h"
+#include "sv_antilag_ext.h"
+#include "sv_httpdl.h"
 #include "sv_plugin.h"
+#include "sv_watchdog.h"
+#include "../qcommon/pmove_rules.h"
 #include "../geoip/maxminddb.h"
 #include <malloc.h>
 #ifdef _WIN32
@@ -42,6 +46,14 @@ cvar_t	*sv_timedemo;
 cvar_t	*sv_maxpps;				// MH: renamed from sv_fpsflood
 
 cvar_t	*sv_enforcetime;
+static cvar_t	*sv_pmove_rules;
+
+static void _sv_pmove_rules_changed (cvar_t *self, char *oldvalue, char *newvalue)
+{
+	(void)self;
+	(void)oldvalue;
+	PM_SetRulesMask (newvalue ? (unsigned int)strtoul (newvalue, NULL, 0) : 0u);
+}
 
 cvar_t	*timeout;				// seconds without any message
 cvar_t	*zombietime;			// seconds to sink messages after disconnect
@@ -893,6 +905,7 @@ void SV_EnterIdle (void)
 	SV_Send_PurgeTransient ();
 	SV_World_PurgeTransient ();
 	SV_Vote_PurgeTransient ();
+	AntiLagExt_PurgeTransient ();
 
 #ifdef _WIN32
 	_heapmin ();
@@ -3471,6 +3484,8 @@ static void SV_RunGameFrame (void)
 	if (!sv_paused->intvalue || maxclients->intvalue > 1)
 	{
 		ge->RunFrame ();
+		if (AntiLagExt_InFireScope ())
+			AntiLagExt_EndFireScope ();
 
 		if (MSG_GetLength())
 		{
@@ -3616,6 +3631,60 @@ static void SV_CheckAutoIdle (void)
 	Cvar_ForceSet ("g_idle", "1");
 }
 
+static qboolean SV_WatchdogPollControlOnly (void)
+{
+	wd_ctl_cmd_t ctl;
+
+	if (!WD_WorkerIsActive ())
+		return false;
+
+	ctl = WD_WorkerPollControl ();
+	if (ctl == WD_CTL_QUIT)
+	{
+		Cbuf_AddText ("quit\n");
+		return true;
+	}
+	if (ctl == WD_CTL_RELOAD_EXIT)
+	{
+		SV_Shutdown ("Server restarting...\n", true, false);
+		WD_WorkerShutdown (WD_EXIT_RESTART);
+		exit (WD_EXIT_RESTART);
+	}
+	return false;
+}
+
+static void SV_WatchdogPollAndBeat (void)
+{
+	int	i;
+	int	humans = 0;
+	int	total = 0;
+	int	dls = 0;
+
+	if (!WD_WorkerIsActive ())
+		return;
+
+	if (SV_WatchdogPollControlOnly ())
+		return;
+
+	if (svs.initialized && svs.clients && maxclients)
+	{
+		for (i = 0; i < maxclients->intvalue; i++)
+		{
+			client_t *cl = &svs.clients[i];
+			if (cl->state < cs_connected)
+				continue;
+			total++;
+			if (cl->download)
+				dls++;
+			if (!cl->nodata && !SV_IsBotClientName (cl->name))
+				humans++;
+		}
+	}
+
+	WD_WorkerBeat (g_idle && g_idle->intvalue != 0, humans, total, dls,
+		svs.initialized ? sv.name : "", svs.initialized ? (uint32)sv.framenum : 0u);
+}
+
 /*
 ==================
 SV_Frame
@@ -3640,6 +3709,8 @@ void SV_Frame (int msec)
 	if (!svs.initialized)
 	{
 		sv_tick_spawncount = -1;
+		/* Poll supervisor QUIT/RELOAD control WITHOUT refreshing heartbeat so a permanently uninitialized worker triggers load_timeout_s */
+		SV_WatchdogPollControlOnly ();
 		//DERP DERP only do this when not running a god damn client!!
 		if (dedicated->intvalue)
 		{
@@ -3678,6 +3749,7 @@ void SV_Frame (int msec)
 #endif
 
 	// get packets from clients
+	WD_WorkerSetStage ("SV_ReadPackets");
 	SV_ReadPackets ();
 	if (!svs.initialized)
 		return;
@@ -3690,6 +3762,9 @@ void SV_Frame (int msec)
 	if (was_idle && !g_idle->intvalue)
 		prev_was_idle = 1;
 	was_idle = g_idle->intvalue;
+
+	// Update shared-memory heartbeat & honor supervisor quit/reload control
+	SV_WatchdogPollAndBeat ();
 
 	// Rational microsecond tick pacer with non-blocking PID phase staggering
 	now_us = Sys_Microseconds ();
@@ -3747,6 +3822,13 @@ void SV_Frame (int msec)
 			Master_Heartbeat ();
 			if (SV_Vote_PendingEmptyReset ())
 				SV_Vote_Frame ();
+			SV_WatchdogPollAndBeat ();
+			if (WD_WorkerPollControl () == WD_CTL_QUIT)
+			{
+				Cbuf_Execute ();
+				if (!svs.initialized)
+					return;
+			}
 		}
 
 #ifdef _WIN32
@@ -3754,12 +3836,19 @@ void SV_Frame (int msec)
 		Sys_ReleaseConsoleMutex();
 #endif
 
-		// MH: sleep until next heartbeat in idle mode, or exact sub-ms deadline when active
+		// MH: sleep until next heartbeat in idle mode (5-min max when supervised), or exact sub-ms deadline when active
 		if (g_idle->intvalue)
 		{
-			int sleep_ms = public_server->intvalue ? (int)(svs.last_heartbeat + HEARTBEAT_SECONDS*1000 - curtime) : 0x7fffffff;
+			int sleep_ms;
+			WD_WorkerSetStage ("IDLE");
+			if (public_server->intvalue)
+				sleep_ms = (int)(svs.last_heartbeat + HEARTBEAT_SECONDS * 1000 - curtime);
+			else
+				sleep_ms = WD_WorkerIsActive () ? (int)WD_DEFAULT_IDLE_WAKE_MS : 0x7fffffff;
 			if (SV_Vote_PendingEmptyReset () && sleep_ms > 1000)
 				sleep_ms = 1000;
+			if (sleep_ms < 100)
+				sleep_ms = 100;
 			NET_Sleep (sleep_ms);
 		}
 		else
@@ -3813,15 +3902,18 @@ void SV_Frame (int msec)
 	SV_GiveMsec ();
 
 	// let everything in the world think and move
+	WD_WorkerSetStage ("SV_RunGameFrame");
 	SV_RunGameFrame ();
 
 	SV_CheckKPXOptionsSync ();
 	SV_Vote_Frame ();
 
 	// check timeouts
+	WD_WorkerSetStage ("SV_CheckTimeouts");
 	SV_CheckTimeouts ();
 
 	// send messages back to the clients that had packets read this frame
+	WD_WorkerSetStage ("SV_SendClientMessages");
 	SV_SendClientMessages ();
 
 	// save the entire world state if recording a serverdemo
@@ -3835,6 +3927,9 @@ void SV_Frame (int msec)
 
 	// MH: check auto-idle mode
 	SV_CheckAutoIdle ();
+
+	WD_TierA_NoteHealthyTick ();
+	SV_WatchdogPollAndBeat ();
 
 	//have to check this here for possible listen servers loading DLLs and stuff
 	//during server execution
@@ -4521,6 +4616,7 @@ void SV_Init (void)
 	sv_rcon_whitelist->help = "Optional space/comma-separated list of IPv4/CIDR addresses permitted to issue rcon commands. Default empty (any IP).\n";
 
 	SV_Sec_Init ();
+	WD_RegisterCommands ();
 
 #if !KINGPIN
 	//r1: delta optimz (small non-r1q2 client breakage on 2)
@@ -4582,9 +4678,9 @@ void SV_Init (void)
 #endif
 
 #if KINGPIN
-	sv_features = Cvar_Get ("sv_features", va("%d", GMF_CLIENTPOV | GMF_WANT_ALL_DISCONNECTS | GMF_CLIENTTEAM | GMF_CLIENTNOENTS | GMF_WANT_COUNTRY | GMF_VARIABLE_FPS), CVAR_NOSET);
+	sv_features = Cvar_Get ("sv_features", va("%d", GMF_CLIENTPOV | GMF_WANT_ALL_DISCONNECTS | GMF_CLIENTTEAM | GMF_CLIENTNOENTS | GMF_WANT_COUNTRY | GMF_VARIABLE_FPS | GMF_KPX_ANTILAG_SCOPE), CVAR_NOSET);
 #else
-	sv_features = Cvar_Get ("sv_features", va("%d", GMF_CLIENTNUM | GMF_WANT_ALL_DISCONNECTS | GMF_PROPERINUSE | GMF_WANT_COUNTRY | GMF_VARIABLE_FPS), CVAR_NOSET);
+	sv_features = Cvar_Get ("sv_features", va("%d", GMF_CLIENTNUM | GMF_WANT_ALL_DISCONNECTS | GMF_PROPERINUSE | GMF_WANT_COUNTRY | GMF_VARIABLE_FPS | GMF_KPX_ANTILAG_SCOPE), CVAR_NOSET);
 #endif
 	sv_features->help = "Read-only bitmask of extended server features for the Game DLL. Do not modify.\n";
 
@@ -4605,6 +4701,14 @@ void SV_Init (void)
 #endif
 	sv_antilagspec = Cvar_Get("sv_antilagspec", "0", 0);
 	sv_antilagspec->help = "Enable anti-lag processing for eyecam spectators. Default 0.\n";
+
+	AntiLagExt_Init ();
+	SV_HttpDL_Init ();
+
+	sv_pmove_rules = Cvar_Get ("sv_pmove_rules", "15", 0);
+	sv_pmove_rules->changed = _sv_pmove_rules_changed;
+	sv_pmove_rules->help = "Bitmask of deterministic pmove physics fixes (PMR_WATERLEVEL_FIX|PMR_DEADHEIGHT_FIX|PMR_SNAP_ORDER_FIX|PMR_FLYVIEW_36 = 15, +16=PMR_ROUND_VELOCITY). Default 15.\n";
+	PM_SetRulesMask ((unsigned int)strtoul (sv_pmove_rules->string, NULL, 0));
 
 	// MH: idle mode that suspends the game when a server is empty for minimal CPU usage
 	g_idle = Cvar_Get ("g_idle", "0", CVAR_NOSET);
@@ -4739,6 +4843,8 @@ before Sys_Quit or Sys_Error
 */
 void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing)
 {
+	if (AntiLagExt_InFireScope ())
+		AntiLagExt_EndFireScope ();
 	sv_thinking_client = NULL;
 	SV_InvalidateStatusCache ();
 
@@ -4759,6 +4865,7 @@ void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing)
 	SV_Send_PurgeTransient ();
 	SV_Ents_PurgeTransient ();
 	SV_World_PurgeTransient ();
+	AntiLagExt_PurgeTransient ();
 	memset (&sv, 0, sizeof(sv));
 	Com_SetServerState (sv.state);
 

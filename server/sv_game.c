@@ -20,6 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // sv_game.c -- interface to the game dll
 
 #include "server.h"
+#include "sv_antilag_ext.h"
 #include "sv_plugin.h"
 #include <stddef.h>
 
@@ -1150,6 +1151,16 @@ void EXPORT SV_PmoveEx (pmove_t *pm, int origin32[3], int velocity32[3])
 	PmoveEx (pm, origin32, velocity32);
 }
 
+static qboolean EXPORT SV_BeginFireScope (edict_t *attacker, qboolean useping)
+{
+	return AntiLagExt_BeginFireScope (attacker, useping);
+}
+
+static void EXPORT SV_EndFireScope (void)
+{
+	AntiLagExt_EndFireScope ();
+}
+
 /*
 r1: pmove server wrapper.
 any game DLL can supply a standard pmove_t which is then converted into an r1q2 enhanced
@@ -1373,6 +1384,8 @@ void SV_InitGameProgs (void)
 		import_ex.base = wrapped_import;
 		import_ex.limits = svs.kpx_ext_limits;
 		import_ex.PmoveEx = SV_PmoveEx;
+		import_ex.BeginFireScope = SV_BeginFireScope;
+		import_ex.EndFireScope = SV_EndFireScope;
 
 		ge_ex = (game_export_ex_t *)Sys_GetGameAPIEx (&import_ex, sv.attractloop, &found_ex);
 		if (!found_ex)
@@ -1445,7 +1458,7 @@ void SV_InitGameProgs (void)
 	if (g_features->intvalue)
 	{
 		svs.game_features = g_features->intvalue;
-		Com_Printf ("Extended game features enabled:%s%s%s%s%s%s\n", LOG_SERVER,
+		Com_Printf ("Extended game features enabled:%s%s%s%s%s%s%s\n", LOG_SERVER,
 #if KINGPIN
 			svs.game_features & GMF_CLIENTPOV ? " GMF_CLIENTPOV" : "", 
 #else
@@ -1460,7 +1473,8 @@ void SV_InitGameProgs (void)
 			svs.game_features & GMF_MVDSPEC ? " GMF_MVDSPEC" : "",
 #endif
 			svs.game_features & GMF_WANT_COUNTRY ? " GMF_WANT_COUNTRY" : "",
-			svs.game_features & GMF_VARIABLE_FPS ? " GMF_VARIABLE_FPS" : "");
+			svs.game_features & GMF_VARIABLE_FPS ? " GMF_VARIABLE_FPS" : "",
+			svs.game_features & GMF_KPX_ANTILAG_SCOPE ? " GMF_KPX_ANTILAG_SCOPE" : "");
 	}
 	else
 		svs.game_features = 0;

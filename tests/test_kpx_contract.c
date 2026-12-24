@@ -22,11 +22,13 @@ of the License, or (at your option) any later version.
  *      auto-balance PRINT_HIGH notice, sv_autorecord float semantics, and SV_Codec_SelectForClient matrix
  */
 #include "../server/server.h"
+#include "../server/sv_watchdog.h"
 
 #include <ctype.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -205,6 +207,15 @@ void SV_ClientPrintf (client_t *cl, int level, const char *fmt, ...)
 }
 
 void NET_Init (void) {}
+void WD_LogRingAppend (const char *msg) { (void)msg; }
+qboolean WD_WorkerIsActive (void) { return false; }
+qboolean WD_TierA_OnErrDrop (const char *failed_map, char *out_reload_map, size_t out_size, qboolean *out_exit_to_supervisor)
+{
+	(void)failed_map; (void)out_reload_map; (void)out_size;
+	if (out_exit_to_supervisor) *out_exit_to_supervisor = false;
+	return false;
+}
+void WD_WorkerShutdown (int exit_code) { (void)exit_code; }
 int NET_SendPacket (netsrc_t sock, int length, const void *data, netadr_t *to)
 {
 	(void)sock; (void)data; (void)to;
@@ -258,13 +269,25 @@ static void test_kpx_sync_opts_lockstep (void)
 		}
 	}
 
-	/* Required Phase B additions */
+	/* Required Phase B & Phase C additions */
 	CHECK (has_sync_opt ("sv_kpx_vr_cmds"), "kpx_sync_opts includes sv_kpx_vr_cmds");
 	CHECK (has_sync_opt ("sv_xmas"), "kpx_sync_opts includes sv_xmas");
 	CHECK (has_sync_opt ("jb_bot_mode"), "kpx_sync_opts includes jb_bot_mode");
 	CHECK (has_sync_opt ("g_rat_no_damage"), "kpx_sync_opts includes g_rat_no_damage");
 	CHECK (has_sync_opt ("sv_pull_doors"), "kpx_sync_opts includes sv_pull_doors");
 	CHECK (has_sync_opt ("sv_auto_balance"), "kpx_sync_opts includes sv_auto_balance");
+	CHECK (has_sync_opt ("sv_pmove_rules"), "kpx_sync_opts includes sv_pmove_rules");
+
+	/* Carbon #55 ABI alignment invariants on game_import_ex_t / game_export_ex_t */
+	CHECK (GMF_KPX_ANTILAG_SCOPE == 0x1000, "GMF_KPX_ANTILAG_SCOPE == 0x1000");
+	CHECK (offsetof (game_import_ex_t, apiversion) == 0, "game_import_ex_t.apiversion at offset 0");
+	CHECK (offsetof (game_import_ex_t, struct_size) == sizeof(int), "game_import_ex_t.struct_size at offset 4");
+	CHECK (offsetof (game_import_ex_t, BeginFireScope) > offsetof (game_import_ex_t, PmoveEx),
+		"game_import_ex_t.BeginFireScope strictly appended after PmoveEx");
+	CHECK (offsetof (game_import_ex_t, EndFireScope) > offsetof (game_import_ex_t, BeginFireScope),
+		"game_import_ex_t.EndFireScope strictly appended after BeginFireScope");
+	CHECK (offsetof (game_export_ex_t, SetLevelMode) > offsetof (game_export_ex_t, client_pmove_ex_offset),
+		"game_export_ex_t.SetLevelMode strictly appended after client_pmove_ex_offset");
 
 	for (i = 0; paths[i]; i++)
 	{

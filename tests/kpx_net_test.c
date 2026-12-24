@@ -9,6 +9,7 @@
 #endif
 #include "qcommon/qcommon.h"
 #include "server/server.h"
+#include "server/sv_watchdog.h"
 #include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
@@ -50,6 +51,7 @@ cvar_t *maxclients = &s_maxcl_cvar;
 cvar_t *sv_fps = &s_svfps_cvar;
 cvar_t *sv_gamedebug = &s_zero_cvar;
 cvar_t *nostdin = &s_zero_cvar;
+client_t *sv_thinking_client = NULL;
 server_static_t svs;
 
 extern sizebuf_t msgbuff;
@@ -57,6 +59,15 @@ extern byte message_buff[0x10000];
 extern jmp_buf abortframe;
 
 void Sys_DebugBreak (void) {}
+void WD_LogRingAppend (const char *msg) { (void)msg; }
+qboolean WD_WorkerIsActive (void) { return false; }
+qboolean WD_TierA_OnErrDrop (const char *failed_map, char *out_reload_map, size_t out_size, qboolean *out_exit_to_supervisor)
+{
+	(void)failed_map; (void)out_reload_map; (void)out_size;
+	if (out_exit_to_supervisor) *out_exit_to_supervisor = false;
+	return false;
+}
+void WD_WorkerShutdown (int exit_code) { (void)exit_code; }
 void Sys_Error (const char *error, ...)
 {
 	va_list ap;

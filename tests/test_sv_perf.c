@@ -33,6 +33,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "../server/server.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +47,7 @@ MINIMAL ENGINE STUBS FOR STANDALONE LINKING (sv_antilag.c + cmodel.c)
 
 server_static_t	svs;
 server_t		sv;
+game_export_t	*ge = NULL;
 client_t		*sv_thinking_client = NULL;
 unsigned int	curtime = 1000u;
 vec3_t			vec3_origin = { 0.0f, 0.0f, 0.0f };
@@ -192,6 +194,11 @@ uint32 Com_BlockChecksum (void *buffer, int length)
 	(void)buffer;
 	(void)length;
 	return 0;
+}
+
+vec_t VectorLength (vec3_t v)
+{
+	return (vec_t)sqrt ((double)v[0] * v[0] + (double)v[1] * v[1] + (double)v[2] * v[2]);
 }
 
 void AngleVectors (vec3_t angles, vec3_t forward, vec3_t right, vec3_t up)

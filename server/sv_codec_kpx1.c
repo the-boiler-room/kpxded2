@@ -477,6 +477,7 @@ static const kpx_sync_opt_t kpx_sync_opts[] = {
 	{ "crash_kick",             "0"  },
 	{ "sv_kpx_vr_cmds",         "0"  },
 	{ "sv_xmas",                "0"  },
+	{ "sv_pmove_rules",         "15" },
 	/* Live vote-menu & bot state cvars (NULL stock_default = only emit when registered on server) */
 	{ "timelimit",              NULL },
 	{ "map_timelimit",          NULL },

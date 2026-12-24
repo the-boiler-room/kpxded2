@@ -19,12 +19,13 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "qcommon.h"
+#include "pmove_rules.h"
 
 #if KINGPIN
 #include "../server/server.h"
-
-#define WATERLEVEL_FIX // MH: allow shooting in slightly deeper water
-#define DEADHEIGHT_FIX // MH: fix the bounding box height of dead players
+uint32 pm_rules_mask = PM_RULES_KPDED2_DEFAULT;
+#else
+uint32 pm_rules_mask = PMR_SNAP_ORDER_FIX;
 #endif
 
 #define	STEPSIZE	18
@@ -431,9 +432,9 @@ static void PM_Friction (void)
 #if KINGPIN
 		if (pm->s.pm_type == PM_HOVERCAR || pm->s.pm_type == PM_HOVERCAR_GROUND || pm->s.pm_type == PM_BIKE)
 		{
-			friction *= 0.1;
+			friction *= 0.1f;
 			if (pm->s.pm_type != PM_BIKE && VectorLength(pml.velocity) > 1000)
-				friction *= 0.3;
+				friction *= 0.3f;
 		}
 #endif
 		control = speed < pm_stopspeed ? pm_stopspeed : speed;
@@ -825,7 +826,7 @@ static void PM_AirMove (void)
 	if (pm->s.pm_type == PM_BIKE)
 	{
 		if (fmove < 0)
-			fmove *= 0.1;
+			fmove *= 0.1f;
 		smove = 0;
 	}
 	if (pm->s.pm_type == PM_HOVERCAR)
@@ -884,7 +885,7 @@ static void PM_AirMove (void)
 	}
 	if (pm->s.pm_type == PM_NORMAL_WITH_JETPACK && !pm->groundentity)
 	{
-		PM_Accelerate (wishdir, wishspeed, 10/6.0);
+		PM_Accelerate (wishdir, wishspeed, 10.0f/6.0f);
 		if (FLOAT_NE_ZERO(wishvel[0]) || FLOAT_NE_ZERO(wishvel[1]) || FLOAT_EQ_ZERO(wishvel[2]))
 			PM_StepSlideMove ();
 		return;
@@ -1075,11 +1076,10 @@ static void PM_CatagorizePosition (void)
 	pm->watertype = 0;
 
 	sample2 = pm->viewheight - pm->mins[2];
-#ifdef WATERLEVEL_FIX
-	sample1 = sample2 * 0.6f; // MH: weapon is higher than half way up
-#else
-	sample1 = sample2 / 2;
-#endif
+	if (pm_rules_mask & PMR_WATERLEVEL_FIX)
+		sample1 = sample2 * 0.6f; // MH: weapon is higher than half way up
+	else
+		sample1 = sample2 * 0.5f;
 
 	point[2] = pml.origin[2] + pm->mins[2] + 1;	
 	cont = pm->pointcontents (point);
@@ -1303,20 +1303,12 @@ static void PM_CheckSpecialMovement (void)
 		return;
 
 	VectorMA (pml.origin, 30, flatforward, spot);
-#ifdef WATERLEVEL_FIX
-	spot[2] += 10; // MH: for higher waterlevel 2 in PM_CatagorizePosition
-#else
-	spot[2] += 4;
-#endif
+	spot[2] += (pm_rules_mask & PMR_WATERLEVEL_FIX) ? 10 : 4;
 	cont = pm->pointcontents (spot);
 	if (!(cont & CONTENTS_SOLID))
 		return;
 
-#ifdef WATERLEVEL_FIX
-	spot[2] += 22; // MH: for higher waterlevel 2 in PM_CatagorizePosition
-#else
-	spot[2] += 16;
-#endif
+	spot[2] += (pm_rules_mask & PMR_WATERLEVEL_FIX) ? 22 : 16;
 	cont = pm->pointcontents (spot);
 	if (cont)
 		return;
@@ -1349,7 +1341,7 @@ static void PM_FlyMove (void)
 #if KINGPIN
 	float maxspeed = pm_maxspeed;
 
-	pm->viewheight = 36; // MH: originally 40
+	pm->viewheight = (pm_rules_mask & PMR_FLYVIEW_36) ? 36.0f : 40.0f;
 #else
 	pm->viewheight = 22;
 #endif
@@ -1478,13 +1470,16 @@ static void PM_CheckDuck (void)
 #endif
 		if (pm->s.pm_type == PM_DEAD)
 		{
-#ifdef DEADHEIGHT_FIX
-			pm->maxs[2] = -4;
-			pm->viewheight = -8;
-			return;
-#else
-			pm->s.pm_flags |= PMF_DUCKED;
-#endif
+			if (pm_rules_mask & PMR_DEADHEIGHT_FIX)
+			{
+				pm->maxs[2] = -4;
+				pm->viewheight = -8;
+				return;
+			}
+			else
+			{
+				pm->s.pm_flags |= PMF_DUCKED;
+			}
 		}
 		else if (pm->cmd.upmove < 0 && (pm->s.pm_flags & PMF_ON_GROUND) )
 		{	// duck
@@ -1645,26 +1640,45 @@ static void PM_SnapPosition (void)
 	int		i, j, bits;
 	int		base[3];
 	// try all single bits first
-	const static int jitterbits[8] = {0,4,1,2,3,5,6,7};
+	static const int jitterbits[8] = {0,4,1,2,3,5,6,7};
 
 	qboolean fix = false;
-	client_t *cl;
-	for (i = 0, cl = svs.clients; cl && i < maxclients->intvalue; i++, cl++)
+	if (sv_thinking_client && sv_thinking_client->edict && sv_thinking_client->edict->inuse
+		&& (pm_has_ex ? pm_origin32[0] : pm->s.origin[0]) * 0.125f == sv_thinking_client->edict->s.origin[0]
+		&& (pm_has_ex ? pm_origin32[1] : pm->s.origin[1]) * 0.125f == sv_thinking_client->edict->s.origin[1]
+		&& (pm_has_ex ? pm_origin32[2] : pm->s.origin[2]) * 0.125f == sv_thinking_client->edict->s.origin[2])
 	{
-		if (cl->edict && cl->edict->inuse
-			&& (pm_has_ex ? pm_origin32[0] : pm->s.origin[0]) * 0.125f == cl->edict->s.origin[0]
-			&& (pm_has_ex ? pm_origin32[1] : pm->s.origin[1]) * 0.125f == cl->edict->s.origin[1]
-			&& (pm_has_ex ? pm_origin32[2] : pm->s.origin[2]) * 0.125f == cl->edict->s.origin[2])
+		fix = sv_thinking_client->has_snapfix;
+	}
+	else if (svs.clients && maxclients)
+	{
+		client_t *cl;
+		for (i = 0, cl = svs.clients; i < maxclients->intvalue; i++, cl++)
 		{
-			fix = cl->has_snapfix;
-			break;
+			if (cl->edict && cl->edict->inuse
+				&& (pm_has_ex ? pm_origin32[0] : pm->s.origin[0]) * 0.125f == cl->edict->s.origin[0]
+				&& (pm_has_ex ? pm_origin32[1] : pm->s.origin[1]) * 0.125f == cl->edict->s.origin[1]
+				&& (pm_has_ex ? pm_origin32[2] : pm->s.origin[2]) * 0.125f == cl->edict->s.origin[2])
+			{
+				fix = cl->has_snapfix;
+				break;
+			}
 		}
 	}
 
 	// snap velocity to eigths
-	pm_velocity32[0] = (int)(pml.velocity[0]*8);
-	pm_velocity32[1] = (int)(pml.velocity[1]*8);
-	pm_velocity32[2] = (int)(pml.velocity[2]*8);
+	if (pm_rules_mask & PMR_ROUND_VELOCITY)
+	{
+		pm_velocity32[0] = (int)(pml.velocity[0] * 8.0f + (pml.velocity[0] < 0.0f ? -0.5f : 0.5f));
+		pm_velocity32[1] = (int)(pml.velocity[1] * 8.0f + (pml.velocity[1] < 0.0f ? -0.5f : 0.5f));
+		pm_velocity32[2] = (int)(pml.velocity[2] * 8.0f + (pml.velocity[2] < 0.0f ? -0.5f : 0.5f));
+	}
+	else
+	{
+		pm_velocity32[0] = (int)(pml.velocity[0]*8);
+		pm_velocity32[1] = (int)(pml.velocity[1]*8);
+		pm_velocity32[2] = (int)(pml.velocity[2]*8);
+	}
 	pm->s.velocity[0] = PM_ClampShort32 (pm_velocity32[0]);
 	pm->s.velocity[1] = PM_ClampShort32 (pm_velocity32[1]);
 	pm->s.velocity[2] = PM_ClampShort32 (pm_velocity32[2]);
@@ -1762,7 +1776,9 @@ static void PM_InitialSnapPosition(void)
 {
 	int        x, y, z;
 	int        base[3];
-	const static int offset[3] = { 0, -1, 1 };
+	static const int offset_fix[3] = { 0, -1, 1 };
+	static const int offset_stock[3] = { 1, 0, -1 };
+	const int *offset = (pm_rules_mask & PMR_SNAP_ORDER_FIX) ? offset_fix : offset_stock;
 
 	VectorCopy (pm_origin32, base);
 

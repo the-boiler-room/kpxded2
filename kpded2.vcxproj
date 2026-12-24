@@ -80,12 +80,14 @@
     <ClCompile Include="qcommon\pmove.c" />
     <ClCompile Include="qcommon\redblack.c" />
     <ClCompile Include="server\sv_antilag.c" />
+    <ClCompile Include="server\sv_antilag_ext.c" />
     <ClCompile Include="server\sv_ccmds.c" />
     <ClCompile Include="server\sv_codec_kpx1.c" />
     <ClCompile Include="server\sv_codec_legacy.c" />
     <ClCompile Include="server\sv_dlpolicy.c" />
     <ClCompile Include="server\sv_ents.c" />
     <ClCompile Include="server\sv_game.c" />
+    <ClCompile Include="server\sv_httpdl.c" />
     <ClCompile Include="server\sv_init.c" />
     <ClCompile Include="server\sv_main.c" />
     <ClCompile Include="server\sv_plugin.c" />
@@ -93,6 +95,8 @@
     <ClCompile Include="server\sv_send.c" />
     <ClCompile Include="server\sv_user.c" />
     <ClCompile Include="server\sv_vote.c" />
+    <ClCompile Include="server\sv_watchdog.c" />
+    <ClCompile Include="server\sv_watchdog_win.c" />
     <ClCompile Include="server\sv_world.c" />
     <ClCompile Include="win32\net_wins.c" />
     <ClCompile Include="win32\q_shwin.c" />
@@ -106,19 +110,23 @@
     <ClInclude Include="qcommon\cl_votecore.h" />
     <ClInclude Include="qcommon\kp_vote_baseline.h" />
     <ClInclude Include="qcommon\kpx_proto.h" />
+    <ClInclude Include="qcommon\pmove_rules.h" />
     <ClInclude Include="qcommon\qcommon.h" />
     <ClInclude Include="qcommon\qfiles.h" />
     <ClInclude Include="server\server.h" />
+    <ClInclude Include="server\sv_antilag_ext.h" />
     <ClInclude Include="server\sv_codec.h" />
     <ClInclude Include="server\sv_dlpolicy.h" />
+    <ClInclude Include="server\sv_httpdl.h" />
     <ClInclude Include="server\sv_perf.h" />
     <ClInclude Include="server\sv_plugin.h" />
     <ClInclude Include="server\sv_security.h" />
     <ClInclude Include="server\sv_vote.h" />
+    <ClInclude Include="server\sv_watchdog.h" />
     <ClInclude Include="zlib\zlib.h" />
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="win32\kpded2.rc" />
+    <ResourceCompile Include="win32\kpxded2.rc" />
   </ItemGroup>
   <ItemGroup>
     <None Include="kpded2.txt" />

@@ -19,6 +19,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 // world.c -- world query functions
 #include "server.h"
+#include "sv_antilag_ext.h"
+
+extern int AntiLag_LastRewindMs (void);
 
 /*
 ===============================================================================
@@ -60,6 +63,8 @@ static edict_t		**sv_pc_touch = NULL;
 static int			sv_pc_touch_cap = 0;
 static edict_t		**sv_clip_touch = NULL;
 static int			sv_clip_touch_cap = 0;
+static edict_t		**sv_cover_touch = NULL;
+static int			sv_cover_touch_cap = 0;
 
 void SV_World_PurgeTransient (void)
 {
@@ -69,6 +74,9 @@ void SV_World_PurgeTransient (void)
 	free (sv_clip_touch);
 	sv_clip_touch = NULL;
 	sv_clip_touch_cap = 0;
+	free (sv_cover_touch);
+	sv_cover_touch = NULL;
+	sv_cover_touch_cap = 0;
 }
 
 static const float		*area_mins, *area_maxs;
@@ -658,6 +666,7 @@ typedef struct
 	float		*start, *end;
 	trace_t		trace;
 	edict_t		*passedict;
+	edict_t		*ignore_ent;
 	int			contentmask;
 } moveclip_t;
 
@@ -709,7 +718,8 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 	trace_t		trace;
 	int			headnode;
 	float		*angles;
-	qboolean	antilag_active = AntiLag_IsActive ();
+	qboolean	in_scope = AntiLagExt_InFireScope ();
+	qboolean	antilag_active = AntiLag_IsActive () || in_scope;
 
 	max_edicts = sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
 	if (max_edicts > sv_clip_touch_cap)
@@ -731,16 +741,20 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 		touch = sv_clip_touch[i];
 		if (touch->solid == SOLID_NOT)
 			continue;
-		if (touch == clip->passedict)
+		if (touch == clip->passedict || touch == clip->ignore_ent)
 			continue;
 		if (clip->trace.allsolid)
 			return;
 		if (antilag_active && touch->s.number > 0 && touch->s.number <= maxclients->intvalue)
 		{
-			const antilag_virtual_t *v = AntiLag_GetVirtualClient (touch->s.number - 1);
+			const antilag_virtual_t *v = in_scope
+				? AntiLagExt_GetScopeClient (touch->s.number - 1)
+				: AntiLag_GetVirtualClient (touch->s.number - 1);
 			if (v && v->active)
 				continue;	// tested below against virtual rewound bounds
 		}
+		if (antilag_active && touch->solid == SOLID_BSP && AntiLagExt_FindVirtualBmodel (touch->s.number))
+			continue;		// tested below against virtual rewound bmodel pose
 		if (clip->passedict)
 		{
 		 	if (touch->owner == clip->passedict)
@@ -787,16 +801,20 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 	// test virtually rewound clients without SV_LinkEdict thrashing
 	if (antilag_active)
 	{
+		int nbmodels;
+
 		for (i = 0; i < maxclients->intvalue; i++)
 		{
-			const antilag_virtual_t *v = AntiLag_GetVirtualClient (i);
+			const antilag_virtual_t *v = in_scope
+				? AntiLagExt_GetScopeClient (i)
+				: AntiLag_GetVirtualClient (i);
 			if (!v || !v->active || v->hidden)
 				continue;
 
 			touch = svs.clients[i].edict;
 			if (!touch || touch->solid == SOLID_NOT)
 				continue;
-			if (touch == clip->passedict)
+			if (touch == clip->passedict || touch == clip->ignore_ent)
 				continue;
 			if (clip->trace.allsolid)
 				return;
@@ -841,6 +859,51 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 				trace = CM_TransformedBoxTrace (clip->start, clip->end,
 					clip->mins, clip->maxs, headnode, clip->contentmask,
 					(vec_t *)v->origin, angles);
+
+			if (trace.allsolid || trace.startsolid ||
+			trace.fraction < clip->trace.fraction)
+			{
+				trace.ent = touch;
+				if (clip->trace.startsolid)
+				{
+					clip->trace = trace;
+					clip->trace.startsolid = true;
+				}
+				else
+					clip->trace = trace;
+			}
+			else if (trace.startsolid)
+				clip->trace.startsolid = true;
+		}
+
+		// test virtually rewound moving SOLID_BSP bmodels (doors/lifts/trains)
+		nbmodels = AntiLagExt_GetVirtualBmodelCount ();
+		for (i = 0; i < nbmodels; i++)
+		{
+			const antilag_bmodel_virtual_t *bv = AntiLagExt_GetVirtualBmodelAt (i);
+			if (!bv || !bv->active || bv->hidden || !bv->edict)
+				continue;
+
+			touch = bv->edict;
+			if (touch->solid != SOLID_BSP)
+				continue;
+			if (touch == clip->passedict)
+				continue;
+			if (clip->trace.allsolid)
+				return;
+
+			if (bv->absmin[0] > clip->boxmaxs[0]
+			|| bv->absmin[1] > clip->boxmaxs[1]
+			|| bv->absmin[2] > clip->boxmaxs[2]
+			|| bv->absmax[0] < clip->boxmins[0]
+			|| bv->absmax[1] < clip->boxmins[1]
+			|| bv->absmax[2] < clip->boxmins[2])
+				continue;
+
+			headnode = SV_HullForEntity (touch);
+			trace = CM_TransformedBoxTrace (clip->start, clip->end,
+				clip->mins, clip->maxs, headnode, clip->contentmask,
+				(vec_t *)bv->origin, (vec_t *)bv->angles);
 
 			if (trace.allsolid || trace.startsolid ||
 			trace.fraction < clip->trace.fraction)
@@ -912,14 +975,76 @@ Passedict and edicts owned by passedict are explicitly not checked.
 
 ==================
 */
+/*
+==================
+SV_TraceCoverLine
+
+MASK_SHOT world + non-player live SOLID_BSP trace for opt-in cover-grace checks.
+Uses dynamically grown sv_cover_touch for full P32/P33 edict parity and zero idle RSS.
+==================
+*/
+static trace_t SV_TraceCoverLine (vec3_t start, vec3_t end, edict_t *pass)
+{
+	trace_t	best, tr;
+	vec3_t	bmin, bmax;
+	int		i, num, max_edicts;
+
+	best = CM_BoxTrace (start, end, vec3_origin, vec3_origin, 0, MASK_SHOT);
+	best.ent = ge->edicts;
+	if (FLOAT_EQ_ZERO (best.fraction))
+		return best;
+
+	max_edicts = sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
+	if (max_edicts > sv_cover_touch_cap)
+	{
+		edict_t **grown = (edict_t **)realloc (sv_cover_touch, (size_t)max_edicts * sizeof(edict_t *));
+		if (!grown)
+			Com_Error (ERR_FATAL, "SV_TraceCoverLine: out of memory (%i)", max_edicts);
+		sv_cover_touch = grown;
+		sv_cover_touch_cap = max_edicts;
+	}
+
+	for (i = 0; i < 3; i++)
+	{
+		if (end[i] > start[i])
+		{
+			bmin[i] = start[i] - 1.0f;
+			bmax[i] = end[i] + 1.0f;
+		}
+		else
+		{
+			bmin[i] = end[i] - 1.0f;
+			bmax[i] = start[i] + 1.0f;
+		}
+	}
+
+	num = SV_AreaEdicts (bmin, bmax, sv_cover_touch, max_edicts, AREA_SOLID);
+	for (i = 0; i < num; i++)
+	{
+		edict_t *touch = sv_cover_touch[i];
+		if (touch->solid != SOLID_BSP || touch == pass)
+			continue;
+		tr = CM_TransformedBoxTrace (start, end, vec3_origin, vec3_origin,
+			SV_HullForEntity (touch), MASK_SHOT, touch->s.origin, touch->s.angles);
+		if (tr.allsolid || tr.startsolid || tr.fraction < best.fraction)
+		{
+			tr.ent = touch;
+			best = tr;
+		}
+	}
+	return best;
+}
+
 trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edict_t *passedict, int contentmask)
 {
 	int			i;
 	moveclip_t	clip;
 	qboolean	antilag;
+	qboolean	in_scope = AntiLagExt_InFireScope ();
 
-	// MH: reset antilag trace info
-	sv.antilag_lastclient = 0;
+	// MH: reset antilag trace info (preserve inside GMF_KPX_ANTILAG_SCOPE across MDX_HitCheck)
+	if (!in_scope)
+		sv.antilag_lastclient = 0;
 
 	if (!mins)
 		mins = vec3_origin;
@@ -982,7 +1107,8 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	}
 
 	// MH: move other clients to where they were when a shot was fired with antilag enabled
-	antilag = sv_antilag->intvalue // antilag enabled
+	antilag = !in_scope
+		&& sv_antilag->intvalue // antilag enabled
 		&& (contentmask & MASK_SHOT) == MASK_SHOT // probably tracing a shot
 		&& passedict && passedict->s.number > 0 && passedict->s.number <= maxclients->intvalue // for a client
 		&& (!sv_thinking_client || passedict == sv_thinking_client->edict) // prevent victim-ping rewind in MDX_HitCheck
@@ -997,9 +1123,27 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	// clip to other solid entities
 	SV_ClipMoveToEntities ( &clip );
 
-	// MH: move clients back to current positions
+	// Opt-in cover-grace filter (sv_antilag_cover_grace_ms, default 0 = disabled)
+	if ((antilag || in_scope)
+		&& sv_antilag_cover_grace_ms && sv_antilag_cover_grace_ms->intvalue > 0
+		&& clip.trace.ent && clip.trace.ent->s.number > 0 && clip.trace.ent->s.number <= maxclients->intvalue)
+	{
+		int r_ms = in_scope ? AntiLagExt_ScopeRewindMs () : AntiLag_LastRewindMs ();
+		if (!AntiLagExt_CheckCoverGrace (start, clip.trace.ent, r_ms, SV_TraceCoverLine))
+		{
+			edict_t *covered_victim = clip.trace.ent;
+			clip.trace = CM_BoxTrace (start, end, mins, maxs, 0, contentmask);
+			clip.trace.ent = ge->edicts;
+			clip.ignore_ent = covered_victim;
+			SV_ClipMoveToEntities (&clip);
+		}
+	}
+
+	// MH: move clients back to current positions (or record TE_BLOOD live-minus-virtual delta in fire scope)
 	if (antilag)
 		AntiLag_Finish(&clip.trace);
+	else if (in_scope)
+		AntiLagExt_RecordScopeHit(&clip.trace, passedict);
 
 	return clip.trace;
 }

@@ -20,7 +20,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // sv_user.c -- server code for moving users
 
 #include "server.h"
+#include "sv_antilag_ext.h"
 #include "sv_dlpolicy.h"
+#include "sv_httpdl.h"
 #include <limits.h>
 
 edict_t	*sv_player;
@@ -1267,6 +1269,18 @@ static void SV_New_f (void)
 		{
 			MSG_BeginWriting (svc_stufftext);
 			MSG_WriteString (va("\177p rgt %s\n", rgt));
+			SV_AddMessage (sv_client, true);
+		}
+	}
+
+	if ((sv_client->has_kpxopts || sv_client->kpx_capable) && sv_downloadurl && sv_downloadurl->string[0])
+	{
+		char httpdl_cmd[640];
+		qboolean allow_priv = (sv_downloadurl_allow_private && sv_downloadurl_allow_private->intvalue != 0) ? true : false;
+		if (SV_HttpDL_FormatBaseDirective (sv_downloadurl->string, allow_priv, httpdl_cmd, sizeof(httpdl_cmd)))
+		{
+			MSG_BeginWriting (svc_stufftext);
+			MSG_WriteString (httpdl_cmd);
 			SV_AddMessage (sv_client, true);
 		}
 	}
@@ -2746,6 +2760,21 @@ fail:
 	}
 
 	//download should be ok by here
+	if (offset == 0 && !ismodpath
+		&& (sv_client->has_kpxopts || sv_client->kpx_capable)
+		&& sv_downloadurl && sv_downloadurl->string[0])
+	{
+		char httpdl_cmd[768];
+		qboolean allow_priv = (sv_downloadurl_allow_private && sv_downloadurl_allow_private->intvalue != 0) ? true : false;
+		if (SV_HttpDL_FormatFileDirective (sv_downloadurl->string, relpath, NULL,
+			(uint64)sv_client->downloadsize, allow_priv, httpdl_cmd, sizeof(httpdl_cmd)))
+		{
+			MSG_BeginWriting (svc_stufftext);
+			MSG_WriteString (httpdl_cmd);
+			SV_AddMessage (sv_client, true);
+		}
+	}
+
 	{ // MH: streaming the file from disk/cache instead of preloading it all to memory
 		qboolean closeHandle;
 		int openret = ismodpath
@@ -3946,6 +3975,8 @@ static void SV_ClientThink (client_t *cl, usercmd_t *cmd)
 
 	sv_thinking_client = cl;
 	ge->ClientThink (cl->edict, cmd);
+	if (AntiLagExt_InFireScope ())
+		AntiLagExt_EndFireScope ();
 	sv_thinking_client = NULL;
 
 	if (interpolate)
