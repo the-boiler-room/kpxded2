@@ -184,14 +184,22 @@ void SV_Sec_RandomBytes (byte *out, size_t len)
 		{
 			HMODULE hBcrypt = LoadLibraryA ("bcrypt.dll");
 			if (hBcrypt)
-				pBCryptGenRandom = (bcrypt_gen_fn)GetProcAddress (hBcrypt, "BCryptGenRandom");
+			{
+				FARPROC fp = GetProcAddress (hBcrypt, "BCryptGenRandom");
+				if (fp)
+					memcpy (&pBCryptGenRandom, &fp, sizeof(pBCryptGenRandom));
+			}
 			if (!pBCryptGenRandom)
 			{
 				HMODULE hAdvapi = GetModuleHandleA ("advapi32.dll");
 				if (!hAdvapi)
 					hAdvapi = LoadLibraryA ("advapi32.dll");
 				if (hAdvapi)
-					pRtlGenRandom = (rtl_gen_fn)GetProcAddress (hAdvapi, "SystemFunction036");
+				{
+					FARPROC fp = GetProcAddress (hAdvapi, "SystemFunction036");
+					if (fp)
+						memcpy (&pRtlGenRandom, &fp, sizeof(pRtlGenRandom));
+				}
 			}
 			rng_init = 1;
 		}
@@ -816,4 +824,192 @@ sv_rcon_fail_action_t SV_Sec_RconNoteFailure (const netadr_t *adr, qboolean *jus
 		return SV_RCON_FAIL_QUIET;
 
 	return SV_RCON_FAIL_REPLY;
+}
+
+/*
+==============================================================================
+NAT-SAFE EXPIRING AUTO-BLACKHOLES
+==============================================================================
+*/
+
+#define SV_MAX_AUTO_BLACKHOLES 512
+
+int SV_Sec_ExpireAutoBlackholes (blackhole_t *head)
+{
+	blackhole_t *prev = head;
+	blackhole_t *bh;
+	int expired = 0;
+
+	if (!head)
+		return 0;
+
+	while ((bh = prev->next) != NULL)
+	{
+		if (bh->is_auto && bh->expire_time && (int)(curtime - bh->expire_time) >= 0)
+		{
+			prev->next = bh->next;
+			Z_Free (bh);
+			expired++;
+			continue;
+		}
+		prev = bh;
+	}
+
+	return expired;
+}
+
+blackhole_t *SV_Sec_BlackholeAdd (blackhole_t *head, const netadr_t *from, qboolean isAutomatic, int mask, int method, const char *reason, qboolean *skipped_nat, qboolean *updated_existing)
+{
+	blackhole_t	*prev, *bh, *temp;
+	blackhole_t	*lru_prev = NULL;
+	uint32		lru_age = 0;
+	uint32		net_ip, net_mask;
+	int			auto_count = 0;
+	int			ttl_sec;
+
+	if (skipped_nat)
+		*skipped_nat = false;
+	if (updated_existing)
+		*updated_existing = false;
+
+	if (!head || !from)
+		return NULL;
+
+	if (isAutomatic)
+	{
+		if (NET_IsLocalHost ((netadr_t *)from) || SV_Sec_IsWhiteholed (from))
+			return NULL;
+		/* NAT-safe guard: NEVER auto-blackhole an IP that has another cs_spawned player */
+		if (SV_Sec_HasSpawnedOnIP (from, from))
+		{
+			if (skipped_nat)
+				*skipped_nat = true;
+			return NULL;
+		}
+	}
+
+	net_mask = NET_htonl (CalcMask (mask));
+	net_ip = SV_AdrToIPv4 (from) & net_mask;
+
+	ttl_sec = (isAutomatic && sv_blackhole_ttl) ? sv_blackhole_ttl->intvalue : 0;
+
+	/* Expire stale entries, deduplicate matching entry, and find LRU auto entry */
+	prev = head;
+	while ((bh = prev->next) != NULL)
+	{
+		if (bh->is_auto && bh->expire_time && (int)(curtime - bh->expire_time) >= 0)
+		{
+			prev->next = bh->next;
+			Z_Free (bh);
+			continue;
+		}
+
+		if (bh->ip == net_ip && bh->mask == net_mask)
+		{
+			if (!isAutomatic)
+			{
+				/* Manual addhole overrides/upgrades auto entry to permanent */
+				bh->is_auto = false;
+				bh->expire_time = 0;
+				bh->method = method;
+				if (reason)
+				{
+					strncpy (bh->reason, reason, sizeof(bh->reason) - 1);
+					bh->reason[sizeof(bh->reason) - 1] = '\0';
+				}
+				else
+					bh->reason[0] = '\0';
+			}
+			else if (bh->is_auto)
+			{
+				bh->last_hit = curtime;
+				bh->expire_time = ttl_sec > 0 ? (curtime + (uint32)ttl_sec * 1000u) : 0;
+			}
+			if (updated_existing)
+				*updated_existing = true;
+			return bh;
+		}
+
+		if (bh->is_auto)
+		{
+			uint32 age = curtime - bh->last_hit;
+			auto_count++;
+			if (!lru_prev || age >= lru_age)
+			{
+				lru_age = age;
+				lru_prev = prev;
+			}
+		}
+
+		prev = bh;
+	}
+
+	if (isAutomatic && auto_count >= SV_MAX_AUTO_BLACKHOLES && lru_prev && lru_prev->next)
+	{
+		blackhole_t *evict = lru_prev->next;
+		lru_prev->next = evict->next;
+		Z_Free (evict);
+	}
+
+	temp = head;
+	while (temp->next)
+		temp = temp->next;
+
+	temp->next = Z_TagMalloc (sizeof(blackhole_t), TAGMALLOC_BLACKHOLE);
+	if (!temp->next)
+		return NULL;
+
+	temp = temp->next;
+	memset (temp, 0, sizeof(*temp));
+
+	temp->ip = net_ip;
+	temp->mask = net_mask;
+	temp->method = method;
+	temp->ratelimit.period = 1000;
+	temp->is_auto = isAutomatic;
+	temp->last_hit = curtime;
+	temp->expire_time = ttl_sec > 0 ? (curtime + (uint32)ttl_sec * 1000u) : 0;
+
+	if (reason)
+	{
+		strncpy (temp->reason, reason, sizeof(temp->reason) - 1);
+		temp->reason[sizeof(temp->reason) - 1] = '\0';
+	}
+
+	return temp;
+}
+
+blackhole_t *SV_Sec_BlackholeMatch (blackhole_t *head, const netadr_t *from)
+{
+	blackhole_t	*prev = head;
+	blackhole_t	*bh;
+	uint32		network_ip;
+
+	if (!head || !from)
+		return NULL;
+
+	if (SV_Sec_IsWhiteholed (from))
+		return NULL;
+
+	network_ip = SV_AdrToIPv4 (from);
+
+	while ((bh = prev->next) != NULL)
+	{
+		if (bh->is_auto && bh->expire_time && (int)(curtime - bh->expire_time) >= 0)
+		{
+			prev->next = bh->next;
+			Z_Free (bh);
+			continue;
+		}
+
+		if ((network_ip & bh->mask) == (bh->ip & bh->mask))
+		{
+			bh->last_hit = curtime;
+			return bh;
+		}
+
+		prev = bh;
+	}
+
+	return NULL;
 }

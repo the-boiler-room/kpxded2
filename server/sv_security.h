@@ -73,6 +73,11 @@ qboolean SV_Sec_RconIsWhitelisted (const netadr_t *adr);
 void SV_Sec_RconNoteSuccess (const netadr_t *adr);
 sv_rcon_fail_action_t SV_Sec_RconNoteFailure (const netadr_t *adr, qboolean *just_blocked);
 
+/* NAT-safe expiring auto-blackhole helpers */
+blackhole_t *SV_Sec_BlackholeAdd (blackhole_t *head, const netadr_t *from, qboolean isAutomatic, int mask, int method, const char *reason, qboolean *skipped_nat, qboolean *updated_existing);
+blackhole_t *SV_Sec_BlackholeMatch (blackhole_t *head, const netadr_t *from);
+int SV_Sec_ExpireAutoBlackholes (blackhole_t *head);
+
 /* Generic millitoken bucket helper (1 token = 1000 millitokens) */
 qboolean SV_Sec_TokenConsume (uint32 *tokens, uint32 *last_ms, uint32 max_tokens, uint32 refill_per_sec_milli, uint32 cost);
 

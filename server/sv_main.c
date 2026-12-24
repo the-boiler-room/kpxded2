@@ -2103,133 +2103,34 @@ uint32 CalcMask (int32 bits)
 	return bits ? 0xFFFFFFFF << (32 - bits) : 0; // MH: can't shift 32 bits
 }
 
-#define MAX_AUTO_BLACKHOLES 512
-
-static void SV_ExpireAutoBlackholes (void)
-{
-	blackhole_t *prev = &blackholes;
-	blackhole_t *bh;
-
-	while ((bh = prev->next) != NULL)
-	{
-		if (bh->is_auto && bh->expire_time && (int)(curtime - bh->expire_time) >= 0)
-		{
-			prev->next = bh->next;
-			Z_Free (bh);
-			continue;
-		}
-		prev = bh;
-	}
-}
-
 void Blackhole (netadr_t *from, qboolean isAutomatic, int mask, int method, const char *fmt, ...)
 {
-	blackhole_t	*prev, *bh, *temp;
-	blackhole_t	*lru_prev = NULL;
-	uint32		lru_age = 0;
-	uint32		net_ip, net_mask;
-	int			auto_count = 0;
-	int			ttl_sec;
+	blackhole_t	*entry;
+	qboolean	skipped_nat = false;
+	qboolean	updated_existing = false;
+	char		reason[128];
 	va_list		argptr;
 
-	if (isAutomatic)
-	{
-		if (!sv_blackholes->intvalue)
-			return;
-		if (NET_IsLocalHost (from) || SV_Sec_IsWhiteholed (from))
-			return;
-		/* NAT-safe guard: NEVER auto-blackhole an IP that has another cs_spawned player */
-		if (SV_Sec_HasSpawnedOnIP (from, from))
-		{
-			Com_Printf ("Skipped auto-blackhole for %s (another spawned player shares this IP).\n",
-				LOG_SERVER|LOG_WARNING, NET_AdrToString (from));
-			return;
-		}
-	}
-
-	net_mask = NET_htonl (CalcMask (mask));
-	memcpy (&net_ip, from->ip, 4);
-	net_ip &= net_mask;
-
-	ttl_sec = (isAutomatic && sv_blackhole_ttl) ? sv_blackhole_ttl->intvalue : 0;
-
-	/* Expire stale entries, deduplicate existing matching entry, and track LRU auto entry */
-	prev = &blackholes;
-	while ((bh = prev->next) != NULL)
-	{
-		if (bh->is_auto && bh->expire_time && (int)(curtime - bh->expire_time) >= 0)
-		{
-			prev->next = bh->next;
-			Z_Free (bh);
-			continue;
-		}
-
-		if (bh->ip == net_ip && bh->mask == net_mask)
-		{
-			if (!isAutomatic)
-			{
-				/* Manual addhole overrides/upgrades auto entry to permanent */
-				bh->is_auto = false;
-				bh->expire_time = 0;
-				bh->method = method;
-				va_start (argptr, fmt);
-				vsnprintf (bh->reason, sizeof(bh->reason) - 1, fmt, argptr);
-				va_end (argptr);
-				bh->reason[sizeof(bh->reason) - 1] = 0;
-			}
-			else if (bh->is_auto)
-			{
-				bh->last_hit = curtime;
-				bh->expire_time = ttl_sec > 0 ? (curtime + (uint32)ttl_sec * 1000u) : 0;
-			}
-			return;
-		}
-
-		if (bh->is_auto)
-		{
-			uint32 age = curtime - bh->last_hit;
-			auto_count++;
-			if (!lru_prev || age >= lru_age)
-			{
-				lru_age = age;
-				lru_prev = prev;
-			}
-		}
-
-		prev = bh;
-	}
-
-	if (isAutomatic && auto_count >= MAX_AUTO_BLACKHOLES && lru_prev && lru_prev->next)
-	{
-		blackhole_t *evict = lru_prev->next;
-		lru_prev->next = evict->next;
-		Z_Free (evict);
-	}
-
-	temp = &blackholes;
-	while (temp->next)
-		temp = temp->next;
-
-	temp->next = Z_TagMalloc (sizeof(blackhole_t), TAGMALLOC_BLACKHOLE);
-	temp = temp->next;
-	memset (temp, 0, sizeof(*temp));
-
-	temp->ip = net_ip;
-	temp->mask = net_mask;
-	temp->method = method;
-	temp->ratelimit.period = 1000;
-	temp->is_auto = isAutomatic;
-	temp->last_hit = curtime;
-	temp->expire_time = ttl_sec > 0 ? (curtime + (uint32)ttl_sec * 1000u) : 0;
+	if (isAutomatic && !sv_blackholes->intvalue)
+		return;
 
 	va_start (argptr, fmt);
-	vsnprintf (temp->reason, sizeof(temp->reason) - 1, fmt, argptr);
+	vsnprintf (reason, sizeof(reason) - 1, fmt, argptr);
 	va_end (argptr);
-	temp->reason[sizeof(temp->reason) - 1] = 0;
+	reason[sizeof(reason) - 1] = 0;
 
-	if (sv.state)
-		Com_Printf (method == BLACKHOLE_SILENT && temp->reason[0] ? "%s added to blackholes for %s.\n" : "%s added to blackholes.\n", // MH: reason is now optional
-			LOG_SERVER|LOG_EXPLOIT, IPMaskToString (temp->ip, temp->mask), temp->reason);
+	entry = SV_Sec_BlackholeAdd (&blackholes, from, isAutomatic, mask, method, reason, &skipped_nat, &updated_existing);
+
+	if (skipped_nat)
+	{
+		Com_Printf ("Skipped auto-blackhole for %s (another spawned player shares this IP).\n",
+			LOG_SERVER|LOG_WARNING, NET_AdrToString (from));
+		return;
+	}
+
+	if (entry && !updated_existing && sv.state)
+		Com_Printf (method == BLACKHOLE_SILENT && entry->reason[0] ? "%s added to blackholes for %s.\n" : "%s added to blackholes.\n", // MH: reason is now optional
+			LOG_SERVER|LOG_EXPLOIT, IPMaskToString (entry->ip, entry->mask), entry->reason);
 }
 
 static const char *FindPlayer (netadr_t *from)
@@ -2453,42 +2354,20 @@ connectionless packets.
 // MH: separated from SV_ConnectionlessPacket so that it can be used on Gamespy packets too
 static qboolean CheckBlackholes (qboolean reply)
 {
-	blackhole_t	*prev = &blackholes;
-	blackhole_t	*blackhole;
-	uint32		network_ip;
+	blackhole_t *blackhole = SV_Sec_BlackholeMatch (&blackholes, &net_from);
 
-	if (SV_Sec_IsWhiteholed (&net_from))
+	if (!blackhole)
 		return false;
 
-	memcpy (&network_ip, net_from.ip, 4);
-
-	//r1: ignore packets if IP is blackholed for abuse (auto-expire stale TTL entries)
-	while ((blackhole = prev->next) != NULL)
+	//do rate limiting in case there is some long-ish reason (MH: don't send any in reply to GS packets)
+	if (blackhole->method == BLACKHOLE_MESSAGE && reply)
 	{
-		if (blackhole->is_auto && blackhole->expire_time && (int)(curtime - blackhole->expire_time) >= 0)
-		{
-			prev->next = blackhole->next;
-			Z_Free (blackhole);
-			continue;
-		}
-
-		if ((network_ip & blackhole->mask) == (blackhole->ip & blackhole->mask))
-		{
-			blackhole->last_hit = curtime;
-			//do rate limiting in case there is some long-ish reason (MH: don't send any in reply to GS packets)
-			if (blackhole->method == BLACKHOLE_MESSAGE && reply)
-			{
-				RateSample (&blackhole->ratelimit);
-				if (!RateLimited (&blackhole->ratelimit, 2))
-					Netchan_OutOfBandPrint (NS_SERVER, &net_from, "print\n%s\n", blackhole->reason);
-			}
-			return true;
-		}
-
-		prev = blackhole;
+		RateSample (&blackhole->ratelimit);
+		if (!RateLimited (&blackhole->ratelimit, 2))
+			Netchan_OutOfBandPrint (NS_SERVER, &net_from, "print\n%s\n", blackhole->reason);
 	}
 
-	return false;
+	return true;
 }
 
 static qboolean SV_OOBMatchesCmd (const char *raw, int rawlen, const char *cmd, int cmdlen)
@@ -3349,7 +3228,7 @@ requestfps:
 		static uint32 last_bh_sweep;
 		if ((curtime - last_bh_sweep) >= 1000u)
 		{
-			SV_ExpireAutoBlackholes ();
+			SV_Sec_ExpireAutoBlackholes (&blackholes);
 			last_bh_sweep = curtime;
 		}
 	}
