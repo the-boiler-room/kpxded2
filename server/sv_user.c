@@ -3936,6 +3936,8 @@ static void SV_ClientThink (client_t *cl, usercmd_t *cmd)
 
 	sv_thinking_client = cl;
 	ge->ClientThink (cl->edict, cmd);
+	sv.antilag_lastclient = 0;
+	VectorClear (sv.antilag_lastdelta);
 	sv_thinking_client = NULL;
 
 	if (interpolate)

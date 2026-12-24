@@ -161,15 +161,13 @@ static void TimeShiftClientVirtual(client_t *client, uint32 time, uint32 live_ti
 		VectorCopy(client->antilag_history[k].maxs, v->maxs);
 	}
 
-	// compute virtual absmin/absmax matching SV_LinkEdict's +/-1 padding
-	VectorAdd(v->origin, v->mins, v->absmin);
-	VectorAdd(v->origin, v->maxs, v->absmax);
-	v->absmin[0] -= 1.0f;
-	v->absmin[1] -= 1.0f;
-	v->absmin[2] -= 1.0f;
-	v->absmax[0] += 1.0f;
-	v->absmax[1] += 1.0f;
-	v->absmax[2] += 1.0f;
+	// compute virtual absmin/absmax matching SV_LinkEdict's +/-1 padding (single-assignment to avoid MSVC SLP hazard)
+	v->absmin[0] = v->origin[0] + v->mins[0] - 1.0f;
+	v->absmin[1] = v->origin[1] + v->mins[1] - 1.0f;
+	v->absmin[2] = v->origin[2] + v->mins[2] - 1.0f;
+	v->absmax[0] = v->origin[0] + v->maxs[0] + 1.0f;
+	v->absmax[1] = v->origin[1] + v->maxs[1] + 1.0f;
+	v->absmax[2] = v->origin[2] + v->maxs[2] + 1.0f;
 }
 
 void AntiLag_Start(edict_t *ent, qboolean useping)

@@ -882,8 +882,15 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	moveclip_t	clip;
 	qboolean	antilag;
 
-	// MH: reset antilag trace info
-	sv.antilag_lastclient = 0;
+	// MH: reset antilag trace info on new shot traces only (preserve across non-MASK_SHOT
+	// helper traces such as victim AI cover probes inside T_Damage before TE_BLOOD is multicast,
+	// and across victim MDX_HitCheck traces).
+	if ((contentmask & MASK_SHOT) == MASK_SHOT
+		&& (!sv_thinking_client || !passedict || passedict == sv_thinking_client->edict))
+	{
+		sv.antilag_lastclient = 0;
+		VectorClear (sv.antilag_lastdelta);
+	}
 
 	if (!mins)
 		mins = vec3_origin;

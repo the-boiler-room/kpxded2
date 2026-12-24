@@ -522,8 +522,14 @@ static void Test_VirtualAntilag (void)
 		CHECK (v0 != NULL && !v0->active); /* attacker itself is never shifted */
 		CHECK (v1 != NULL && v1->active && !v1->hidden);
 		CHECK (NearFloat (v1->origin[0], 1560.0f, 0.1f));
+		CHECK (NearFloat (v1->origin[1], 100.0f, 0.1f));
+		CHECK (NearFloat (v1->origin[2], 0.0f, 0.1f));
 		CHECK (NearFloat (v1->absmin[0], 1560.0f - 17.0f, 0.1f));
+		CHECK (NearFloat (v1->absmin[1],  100.0f - 17.0f, 0.1f));
+		CHECK (NearFloat (v1->absmin[2],    0.0f - 25.0f, 0.1f));
 		CHECK (NearFloat (v1->absmax[0], 1560.0f + 17.0f, 0.1f));
+		CHECK (NearFloat (v1->absmax[1],  100.0f + 17.0f, 0.1f));
+		CHECK (NearFloat (v1->absmax[2],    0.0f + 49.0f, 0.1f));
 		/* Live edict origin was NOT mutated (zero-relink guarantee!) */
 		CHECK (NearFloat (edicts[2].s.origin[0], 1600.0f, 0.01f));
 

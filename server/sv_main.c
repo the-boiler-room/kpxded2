@@ -3288,6 +3288,8 @@ static void SV_RunGameFrame (void)
 	if (!sv_paused->intvalue || maxclients->intvalue > 1)
 	{
 		ge->RunFrame ();
+		sv.antilag_lastclient = 0;
+		VectorClear (sv.antilag_lastdelta);
 
 		if (MSG_GetLength())
 		{
