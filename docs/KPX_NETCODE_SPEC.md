@@ -1,6 +1,6 @@
 # KPX Netcode & Game-DLL Handoff Specification (Step 5a + Phase D Roadmap)
 
-This specification defines the exact client-side (`C:\Repos\kpx`, session `5f218962-4524-4163-8fed-55ab9182f98a`), game-DLL (`monkey-mod`, `kingpin-joybots`, `crash`), and Phase D (`libkpnp`) wire contracts matching `kpxded2` Step 5a.
+This specification defines the exact client-side (the KPX client repository), game-DLL (`monkey-mod`, `kingpin-joybots`, `crash`), and Phase D (`libkpnp`) wire contracts matching `kpxded2` Step 5a.
 
 **Design discipline (enforced across server and client):**
 - Zero server-side input delay jitter buffer (no artificial 8–60 ms input lag).
@@ -10,7 +10,7 @@ This specification defines the exact client-side (`C:\Repos\kpx`, session `5f218
 
 ---
 
-## 1. Step 5a — KPX Client Changes (`C:\Repos\kpx\deps\kingpin\src\engine\`)
+## 1. Step 5a — KPX Client Changes (`src/engine/`)
 
 ### 1.1 Fix `CL_FpsPhysicsActive()` Instant-Shot Fast-Path (`client/cl_main.c:4956-5008`)
 

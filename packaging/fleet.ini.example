@@ -1,0 +1,84 @@
+# fleet.ini.example -- 12-server VPS fleet supervisor configuration for kpxded2
+# Launch:
+#   ./kpxded2 --fleet /srv/kingpin/fleet.ini
+# Hot-reload changed sections (defers busy servers until human players leave):
+#   ./kpxded2 --ctl reload --pipe kpxded2_fleet
+#   (or: kill -HUP <supervisor_pid>, or edit this file — polled every 1s)
+# Graceful stop (0 orphans):
+#   ./kpxded2 --ctl stop --pipe kpxded2_fleet
+
+[supervisor]
+ctl_pipe = kpxded2_fleet
+
+[defaults]
+basedir = /srv/kingpin
+crash_dir = /var/log/kpxded2/crashes
+geoipdb = /srv/kingpin/GeoLite2-Country.mmdb
+fallback_map = kpdm1
+hang_timeout_s = 15
+load_timeout_s = 45
+udp_probe_s = 60
+max_rss_mb = 512
+soft_rss_mb = 384
+max_crash_dumps = 20
+hot_reload_policy = when_empty
+ip = 0.0.0.0
+
+# --- Bagman Rotation Servers (40 Hz + near-free autoidle) -------------------
+
+[server:bm1]
+port = 31510
+gamedir = bagman
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec bm1.cfg +map team_rival
+
+[server:bm2]
+port = 31511
+gamedir = bagman
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec bm2.cfg +map team_rc
+
+[server:bm3]
+port = 31512
+gamedir = bagman
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec bm3.cfg +map team_pv
+
+[server:bm4]
+port = 31513
+gamedir = bagman
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec bm4.cfg +map team_downtown
+
+# --- Deathmatch Servers -----------------------------------------------------
+
+[server:dm1]
+port = 31514
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec dm1.cfg +map kpdm1
+
+[server:dm2]
+port = 31515
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec dm2.cfg +map kpdm2
+
+[server:dm3]
+port = 31516
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec dm3.cfg +map kpdm3
+
+[server:dm4]
+port = 31517
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec dm4.cfg +map kpdm4
+
+# --- KPX Showcase, Custom Maps, Duel & Practice -----------------------------
+
+[server:kpx1]
+port = 31518
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec kpx1.cfg +map kpdm5
+
+[server:kpx2]
+port = 31519
+args = +set public 1 +set sv_fps 40 +set sv_autoidle 1 +exec kpx2.cfg +map kpdm1
+
+[server:duel1]
+port = 31520
+args = +set public 1 +set maxclients 4 +set sv_fps 40 +set sv_autoidle 1 +exec duel1.cfg +map kpdm2
+
+[server:practice1]
+port = 31521
+hot_reload_policy = immediate
+args = +set public 0 +set sv_fps 40 +set sv_autoidle 1 +exec practice1.cfg +map kpdm1

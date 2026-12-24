@@ -1,8 +1,8 @@
 # KPX Client Error-Resilience Specification (Step 6 Companion)
 
-**Target Consumer:** KPX Client session (`5f218962-4524-4163-8fed-55ab9182f98a`, `C:\Repos\kpx\deps\kingpin\src\engine\`)  
-**Companion Server Change:** `kpxded2` Phase C Step 6 (`server/sv_watchdog.{h,c}`, `server/sv_watchdog_{win,linux}.c`)  
-**Status:** Ready for KPX client implementation
+**Target Consumer:** KPX client repository (`src/engine/`)  
+**Companion Server Change:** `kpxded2` Step 6 (`server/sv_watchdog.{h,c}`, `server/sv_watchdog_{win,linux}.c`)  
+**Status:** Implemented in `kpxded2` and KPX client
 
 ---
 

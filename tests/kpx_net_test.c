@@ -502,8 +502,8 @@ static void test_pmove_ex (void)
 #ifdef _WIN32
 static void test_monkeymod_dual_abi (void)
 {
-	const char *dll_path = "c:\\repos\\kingpin-monkeymod\\build-kpx\\gamex86.dll";
-	HMODULE hm = LoadLibraryA(dll_path);
+	const char *dll_path = getenv ("KPX_MONKEYMOD_DLL");
+	HMODULE hm;
 	typedef game_export_t *(*get_api_fn)(game_import_t *);
 	typedef game_export_ex_t *(*get_api_ex_fn)(game_import_ex_t *);
 	get_api_fn pGetGameAPI;
@@ -513,6 +513,10 @@ static void test_monkeymod_dual_abi (void)
 	game_import_ex_t imp_ex;
 	game_export_ex_t *ge_ex;
 	kpx_caps_t caps;
+
+	if (!dll_path || !dll_path[0])
+		dll_path = "..\\kingpin-monkeymod\\build-kpx\\gamex86.dll";
+	hm = LoadLibraryA(dll_path);
 
 	if (!hm)
 	{

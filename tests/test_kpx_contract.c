@@ -12,7 +12,7 @@ of the License, or (at your option) any later version.
  *   2. Step 7 vanilla killer health+armor strictly in PRINT_MEDIUM (0 svc_centerprint!) + KPX token translation
  *   3. Step 7 TE_SPLASH(8) -> SPLASH_SPARKS(1) fallback for legacy codecs
  *   4. Step 7 RF2 high-bit (16..31) stripping, keep_team_outline gating, and U_SCALE clamp
- *   5. Carbon #19 ABI rule: version prefix starts with "kpded "
+ *   5. ABI rule: version prefix starts with "kpded "
  *   6. Per-map P32 (2048 edicts) vs P33 (16384 edicts), KPX_P33_CLIENT_ENTITIES=8192 (pow2),
  *      visible entity caps (512 vs 192 vs 128), and IBSP >2MB lightmap compat (stock vs MH/SilentDuck)
  *   7. 12-server near-free idle: SV_ShouldEnterAutoIdle 10s boot / 65s post-human-disconnect grace
@@ -243,12 +243,13 @@ static qboolean has_sync_opt (const char *name)
 
 static void test_kpx_sync_opts_lockstep (void)
 {
-	static const char *const paths[] = {
-		"C:\\Repos\\kpx\\deps\\kingpin\\src\\engine\\qcommon\\kp_features.c",
-		"/mnt/c/Repos/kpx/deps/kingpin/src/engine/qcommon/kp_features.c",
+	static const char *const rel_paths[] = {
 		"../kpx/deps/kingpin/src/engine/qcommon/kp_features.c",
+		"../kingpin/src/engine/qcommon/kp_features.c",
 		NULL
 	};
+	char env_path[512];
+	const char *env_root = getenv ("KPX_CLIENT_ROOT");
 	FILE *f = NULL;
 	int i, j, n = SV_KPXSyncOptCount ();
 	int found_in_kp_features = 0;
@@ -278,7 +279,7 @@ static void test_kpx_sync_opts_lockstep (void)
 	CHECK (has_sync_opt ("sv_auto_balance"), "kpx_sync_opts includes sv_auto_balance");
 	CHECK (has_sync_opt ("sv_pmove_rules"), "kpx_sync_opts includes sv_pmove_rules");
 
-	/* Carbon #55 ABI alignment invariants on game_import_ex_t / game_export_ex_t */
+	/* ABI alignment invariants on game_import_ex_t / game_export_ex_t */
 	CHECK (GMF_KPX_ANTILAG_SCOPE == 0x1000, "GMF_KPX_ANTILAG_SCOPE == 0x1000");
 	CHECK (offsetof (game_import_ex_t, apiversion) == 0, "game_import_ex_t.apiversion at offset 0");
 	CHECK (offsetof (game_import_ex_t, struct_size) == sizeof(int), "game_import_ex_t.struct_size at offset 4");
@@ -289,13 +290,24 @@ static void test_kpx_sync_opts_lockstep (void)
 	CHECK (offsetof (game_export_ex_t, SetLevelMode) > offsetof (game_export_ex_t, client_pmove_ex_offset),
 		"game_export_ex_t.SetLevelMode strictly appended after client_pmove_ex_offset");
 
-	for (i = 0; paths[i]; i++)
+	if (env_root && env_root[0])
 	{
-		f = fopen (paths[i], "rb");
-		if (f)
-			break;
+		snprintf (env_path, sizeof(env_path), "%s/deps/kingpin/src/engine/qcommon/kp_features.c", env_root);
+		f = fopen (env_path, "rb");
+		if (!f)
+		{
+			snprintf (env_path, sizeof(env_path), "%s/src/engine/qcommon/kp_features.c", env_root);
+			f = fopen (env_path, "rb");
+		}
 	}
-	CHECK (f != NULL, "opened reference KPX kp_features.c for lockstep audit");
+	for (i = 0; !f && rel_paths[i]; i++)
+	{
+		f = fopen (rel_paths[i], "rb");
+	}
+	if (!f)
+	{
+		printf ("test_kpx_contract: skipping optional sibling kp_features.c lockstep audit (set KPX_CLIENT_ROOT to enable)\n");
+	}
 	if (f)
 	{
 		long sz;
@@ -512,7 +524,7 @@ static void test_step7_rf2_and_scale (void)
 
 /*
 ==============================================================================
-5. CARBON #19 ABI VERSION PREFIX ("kpded ")
+5. ABI VERSION PREFIX ("kpded ")
 ==============================================================================
 */
 static void test_version_prefix_abi (void)

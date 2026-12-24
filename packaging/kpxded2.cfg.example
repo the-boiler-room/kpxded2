@@ -1,0 +1,87 @@
+// kpxded2.cfg.example -- Annotated single-server configuration for kpxded2
+// Copy to main/kpxded2.cfg (or your mod directory) and launch with:
+//   kpxded2 --watchdog +set ip 0.0.0.0 +set port 31510 +exec kpxded2.cfg +map kpdm1
+
+// --- Identity & Visibility --------------------------------------------------
+set hostname "Boiler Room KPX Server"
+set public 1
+set maxclients 16
+set deathmatch 1
+set dmflags 784
+set fraglimit 30
+set timelimit 20
+
+// --- Administration (ALWAYS set strong passwords before going public) -------
+set rcon_password "CHANGE_ME_STRONG_ADMIN_PW"
+// Optional limited RCON password & allowlist:
+// set lrcon_password "CHANGE_ME_MOD_PW"
+// addlrconcmd status
+// addlrconcmd kick
+// addlrconcmd gamemap
+// Optional IPv4/CIDR RCON allowlist (empty = any IP):
+// set sv_rcon_whitelist ""
+
+// --- Tick Rate, Idle & Networking -------------------------------------------
+set sv_fps 40                   // Smooth 40 Hz default tick rate
+set sv_autoidle 1               // Enter near-zero CPU idle when empty
+set sv_spin_us 0                // 0 = pure OS sleep (best for shared VPS)
+set net_rcvbuf 512              // 512 KB UDP receive buffer
+set net_sndbuf 512              // 512 KB UDP send buffer
+set sv_bandwidth 0              // Set to ~80% of upstream KB/s if link-limited
+set sv_maxpps 90
+
+// --- KPX Protocol, Maps & Fallbacks -----------------------------------------
+set sv_kpx_advertise 1          // Advertise KPX capability to KPX clients
+set sv_kpnp 1                   // Enable libkpnp (RFC 0003 v1) coexistence (0 idle bytes)
+set sv_require_kpx 0            // 0 = allow stock 1.21 clients on standard maps
+set sv_easy_ladders 1
+set sv_auto_balance 0
+set sv_autorecord 1             // Auto-record server demos
+set sv_autorecord_max 50
+
+// --- Voting -----------------------------------------------------------------
+set sv_allow_vote 1
+set sv_allow_vote_server 1
+set sv_vote_duration 30
+// set sv_vote_maplist "kpdm1 kpdm2 kpdm3 kpdm4 kpdm5"
+
+// --- Antilag & Anti-Wallhack ------------------------------------------------
+set sv_antilag 1
+set sv_antilag_maxms 250        // Fair rewind cap in ms
+set sv_antilag_cover_grace_ms 0 // 0 = off (strictly opt-in)
+set sv_antiwallhack 1
+
+// --- Downloads & Optional HTTP FastDL ---------------------------------------
+set allow_download 1
+set allow_download_maps 1
+set allow_download_models 1
+set allow_download_sounds 1
+set allow_download_players 1
+set allow_download_paks 1
+set allow_download_pics 1
+set sv_compress_downloads 1
+set sv_download_cache_maxmb 24
+set sv_download_maxrate 4000
+// Uncomment to serve assets to KPX clients over HTTPS (UDP fallback stays active):
+// set sv_downloadurl "https://fastdl.example.com/kingpin/"
+
+// --- Security & NAT-Safe Anti-DoS -------------------------------------------
+set sv_iplimit 16               // Supports LAN parties / shared NAT households
+set sv_max_pending_per_ip 8     // Automatically raised to 16 for 30s post-boot
+set sv_ghost_name_timeout 0     // 0 = same-IP ghost replacement only
+set sv_connect_timeout 10
+set sv_handshake_timeout 15
+set sv_spawn_timeout 90
+set sv_download_stall_timeout 45
+set sv_oob_max_kbps 256
+set sv_blackhole_ttl 300        // Auto-blackholes expire; active IPs are exempt
+
+// --- Plugins & GeoIP --------------------------------------------------------
+set sv_plugins_autoload 1       // Auto-loads plugins/*/sv_plugin.{dll,so}
+// set sv_geoipdb "GeoLite2-Country.mmdb"
+
+// --- Logging ----------------------------------------------------------------
+set logfile 4                   // Appended & buffered
+set logfile_timestamp 1
+set sv_show_connections 1
+set sv_show_name_changes 1

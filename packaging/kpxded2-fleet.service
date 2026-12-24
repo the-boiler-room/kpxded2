@@ -1,0 +1,31 @@
+[Unit]
+Description=kpxded2 Multi-Server Kingpin Fleet Supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=kingpin
+Group=kingpin
+WorkingDirectory=/srv/kingpin
+ExecStart=/srv/kingpin/kpxded2 --fleet /srv/kingpin/fleet.ini
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStartSec=60
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=3
+
+# Raise open-file limit for 12+ servers, downloads, and PAK handles
+LimitNOFILE=8192
+
+# Hardening (compatible with /srv/kingpin and /var/log/kpxded2/crashes)
+NoNewPrivileges=true
+PrivateTmp=false
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/kingpin /var/log/kpxded2 /tmp
+
+[Install]
+WantedBy=multi-user.target
