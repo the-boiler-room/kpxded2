@@ -326,8 +326,11 @@ sv_kpnp_ctx_t *SV_CodecKPNP_Create (const sv_kpnp_config_t *cfg);
 void           SV_CodecKPNP_Destroy (sv_kpnp_ctx_t *ctx);
 
 /* Level lifecycle (caches level metadata, tables up to declared length, and static baselines
- * up to SV_KPNP_MAX_CACHED_BASELINES for transparent idle teardown/re-init replay). */
+ * up to SV_KPNP_MAX_CACHED_BASELINES for transparent idle teardown/re-init replay).
+ * Call SV_CodecKPNP_BeginLevel, populate tables/baselines, then call SV_CodecKPNP_CommitLevel
+ * so already-connected KPNP clients receive all tables & baselines BEFORE READY! */
 bool SV_CodecKPNP_BeginLevel (sv_kpnp_ctx_t *ctx, const sv_kpnp_level_cfg_t *lvl);
+bool SV_CodecKPNP_CommitLevel (sv_kpnp_ctx_t *ctx);
 bool SV_CodecKPNP_SetTableEntry (sv_kpnp_ctx_t *ctx, uint32_t table_id, uint32_t index, const char *value);
 bool SV_CodecKPNP_SetStaticBaseline (sv_kpnp_ctx_t *ctx, uint32_t entnum, const sv_kpnp_entity_t *ent);
 
@@ -367,13 +370,21 @@ bool SV_CodecKPNP_SendSnapshot (sv_kpnp_ctx_t *ctx, int slot, uint64_t now_us,
 bool SV_CodecKPNP_TranslatePatch (sv_kpnp_ctx_t *ctx, int slot, uint64_t tick_num,
                                   const char *patch_str);
 
-/* Explicit typed event senders. */
+/* Explicit typed event & RFC Sec 9.2 legacy game-bytes senders. */
 bool SV_CodecKPNP_SendSound (sv_kpnp_ctx_t *ctx, int slot, uint64_t tick_num,
                              const sv_kpnp_sound_t *snd, bool reliable);
 bool SV_CodecKPNP_SendRagdoll (sv_kpnp_ctx_t *ctx, int slot, uint64_t tick_num,
                                const sv_kpnp_ragdoll_t *rgt);
 bool SV_CodecKPNP_SendVoteState (sv_kpnp_ctx_t *ctx, int slot, uint64_t tick_num,
                                  const sv_kpnp_vote_state_t *vst);
+bool SV_CodecKPNP_SendLegacyBytes (sv_kpnp_ctx_t *ctx, int slot,
+                                   const uint8_t *data, size_t len, bool reliable);
+
+/* RFC Sec 9.4 stufftext filter (suppresses P32 sign-on/level-change/patch stufftext). */
+bool SV_CodecKPNP_ShouldSuppressStufftext (const char *text);
+
+/* Formats a validated KPX_vote_cmd into kpxded2's "\x7fp vmaps|vcall <kind>|vcast" syntax. */
+bool SV_CodecKPNP_FormatVoteCmd (const sv_kpnp_vote_cmd_t *vcmd, char *out, size_t out_size);
 
 /* Polling, event draining, closing & telemetry. */
 void        SV_CodecKPNP_DrainEvents (sv_kpnp_ctx_t *ctx);
@@ -383,6 +394,7 @@ uint64_t    SV_CodecKPNP_NextWakeUs (const sv_kpnp_ctx_t *ctx);
 bool        SV_CodecKPNP_CloseClient (sv_kpnp_ctx_t *ctx, int slot, kpnp_close_reason reason, const char *text);
 
 const sv_kpnp_client_info_t *SV_CodecKPNP_GetClient (const sv_kpnp_ctx_t *ctx, int slot);
+bool     SV_CodecKPNP_GetConnStats (const sv_kpnp_ctx_t *ctx, int slot, kpnp_conn_stats *out);
 void     SV_CodecKPNP_GetAllocStats (const sv_kpnp_ctx_t *ctx, sv_kpnp_alloc_stats_t *out);
 uint64_t SV_CodecKPNP_TicksPushedCount (const sv_kpnp_ctx_t *ctx);
 

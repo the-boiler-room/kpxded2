@@ -3260,8 +3260,12 @@ static void SV_CheckTimeouts (void)
 
 		if (cl->state >= cs_connected)
 		{
-			// MH: don't start counting FPS until they are in the game
-			if (!cl->lastfpscheck || cl->state != cs_spawned)
+			// MH: don't start counting FPS until they are in the game (skip P32 PPS/cl_maxfps checks on KPNP)
+			if (cl->protocol == PROTOCOL_KPNP)
+			{
+				cl->lastfpscheck = curtime;
+			}
+			else if (!cl->lastfpscheck || cl->state != cs_spawned)
 			{
 				cl->minpacket = cl->instantpackets = cl->packetCount = 0;
 				cl->lastfpscheck = curtime;

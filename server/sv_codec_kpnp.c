@@ -770,8 +770,6 @@ void SV_CodecKPNP_Destroy (sv_kpnp_ctx_t *ctx)
 
 bool SV_CodecKPNP_BeginLevel (sv_kpnp_ctx_t *ctx, const sv_kpnp_level_cfg_t *lvl)
 {
-	size_t i;
-
 	if (ctx == NULL || lvl == NULL)
 		return false;
 
@@ -786,14 +784,27 @@ bool SV_CodecKPNP_BeginLevel (sv_kpnp_ctx_t *ctx, const sv_kpnp_level_cfg_t *lvl
 	{
 		if (!apply_level_to_server (ctx))
 			return false;
-		for (i = 0u; i < SV_KPNP_MAX_CLIENTS; i++)
+	}
+	return true;
+}
+
+bool SV_CodecKPNP_CommitLevel (sv_kpnp_ctx_t *ctx)
+{
+	size_t i;
+
+	if (ctx == NULL || !ctx->has_level)
+		return false;
+
+	if (ctx->srv == NULL)
+		return true;
+
+	for (i = 0u; i < SV_KPNP_MAX_CLIENTS; i++)
+	{
+		if (ctx->clients[i].inuse && ctx->clients[i].connected)
 		{
-			if (ctx->clients[i].inuse && ctx->clients[i].connected)
-			{
-				ctx->clients[i].entered = false;
-				(void)kpnp_server_level (ctx->srv, ctx->clients[i].conn,
-				                         kpnp_entity_of (ctx->clients[i].player_ent));
-			}
+			ctx->clients[i].entered = false;
+			(void)kpnp_server_level (ctx->srv, ctx->clients[i].conn,
+			                         kpnp_entity_of (ctx->clients[i].player_ent));
 		}
 	}
 	return true;
@@ -1438,6 +1449,117 @@ bool SV_CodecKPNP_SendVoteState (sv_kpnp_ctx_t *ctx, int slot, uint64_t tick_num
 	return send_event_to_targets (ctx, slot, tick_num, SV_KPNP_CLS_VOTE_STATE, vst, true, true);
 }
 
+bool SV_CodecKPNP_SendLegacyBytes (sv_kpnp_ctx_t *ctx, int slot,
+                                   const uint8_t *data, size_t len, bool reliable)
+{
+	kpnp_game_bytes gb;
+
+	if (ctx == NULL || ctx->srv == NULL || data == NULL || len == 0u)
+		return false;
+	if (slot < 0 || (uint32_t)slot >= SV_KPNP_MAX_CLIENTS)
+		return false;
+	if (!ctx->clients[slot].inuse || !ctx->clients[slot].connected)
+		return false;
+
+	memset (&gb, 0, sizeof gb);
+	gb.size = (uint32_t)sizeof gb;
+	gb.kind = KPNP_GB_LEGACY;
+	gb.unit = kpnp_span_of (data, len);
+	gb.reliable = reliable ? 1u : 0u;
+	return kpnp_server_game_bytes (ctx->srv, ctx->clients[slot].conn, &gb) == KPNP_OK;
+}
+
+bool SV_CodecKPNP_ShouldSuppressStufftext (const char *text)
+{
+	const char *p;
+
+	if (text == NULL)
+		return true;
+
+	p = text;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p == '\0')
+		return true;
+
+	/* Never send \x7fp / \x7fP sideband directives as legacy stuffed text (RFC Sec 9.4) */
+	if ((unsigned char)p[0] == 0x7Fu && (p[1] == 'p' || p[1] == 'P'))
+		return true;
+
+	if (strncmp (p, "changing", 8u) == 0
+		&& (p[8] == '\0' || p[8] == '\n' || p[8] == '\r' || p[8] == ' '))
+		return true;
+	if (strncmp (p, "reconnect", 9u) == 0
+		&& (p[9] == '\0' || p[9] == '\n' || p[9] == '\r' || p[9] == ' '))
+		return true;
+	if (strncmp (p, "disconnect", 10u) == 0
+		&& (p[10] == '\0' || p[10] == '\n' || p[10] == '\r' || p[10] == ' '))
+		return true;
+	if (strncmp (p, "cmd \177", 5u) == 0)
+		return true;
+	if (strncmp (p, "precache", 8u) == 0
+		&& (p[8] == '\0' || p[8] == '\n' || p[8] == '\r' || p[8] == ' '))
+		return true;
+	if (strncmp (p, "echo \"Your 'rate'", 17u) == 0)
+		return true;
+	if (strncmp (p, "set rate ", 9u) == 0)
+		return true;
+
+	return false;
+}
+
+bool SV_CodecKPNP_FormatVoteCmd (const sv_kpnp_vote_cmd_t *vcmd, char *out, size_t out_size)
+{
+	const char *arg;
+	int n = -1;
+
+	if (vcmd == NULL || out == NULL || out_size < 16u)
+		return false;
+
+	arg = (vcmd->arg.len > 0u && vcmd->arg.len < SV_KPNP_TEXT_CAP)
+		? (const char *)vcmd->arg.data : "";
+
+	if (vcmd->op == 1u)
+	{
+		n = (arg[0] != '\0')
+			? snprintf (out, out_size, "\x7fp vmaps %s", arg)
+			: snprintf (out, out_size, "\x7fp vmaps");
+	}
+	else if (vcmd->op == 2u)
+	{
+		const char *kind_str = NULL;
+		switch (vcmd->kind)
+		{
+		case 1u: kind_str = "map"; break;
+		case 2u: kind_str = "server"; break;
+		case 3u: kind_str = "kick"; break;
+		case 4u: kind_str = "restart"; break;
+		case 5u: kind_str = "cvar"; break;
+		default: return false;
+		}
+		if (vcmd->kind == 4u)
+			n = snprintf (out, out_size, "\x7fp vcall %s", kind_str);
+		else
+		{
+			if (arg[0] == '\0')
+				return false;
+			n = snprintf (out, out_size, "\x7fp vcall %s %s", kind_str, arg);
+		}
+	}
+	else if (vcmd->op == 3u)
+	{
+		if (arg[0] == '\0')
+			return false;
+		n = snprintf (out, out_size, "\x7fp vcast %s", arg);
+	}
+	else
+	{
+		return false;
+	}
+
+	return (n > 0 && (size_t)n < out_size);
+}
+
 static uint32_t find_or_add_opt_index (sv_kpnp_ctx_t *ctx, const char *key, size_t klen)
 {
 	uint32_t i;
@@ -1798,6 +1920,18 @@ const sv_kpnp_client_info_t *SV_CodecKPNP_GetClient (const sv_kpnp_ctx_t *ctx, i
 	if (ctx == NULL || slot < 0 || (uint32_t)slot >= SV_KPNP_MAX_CLIENTS || !ctx->clients[slot].inuse)
 		return NULL;
 	return &ctx->clients[slot];
+}
+
+bool SV_CodecKPNP_GetConnStats (const sv_kpnp_ctx_t *ctx, int slot, kpnp_conn_stats *out)
+{
+	if (ctx == NULL || ctx->srv == NULL || out == NULL)
+		return false;
+	if (slot < 0 || (uint32_t)slot >= SV_KPNP_MAX_CLIENTS || !ctx->clients[slot].inuse)
+		return false;
+
+	memset (out, 0, sizeof *out);
+	out->size = (uint32_t)sizeof *out;
+	return kpnp_server_conn_stats (ctx->srv, ctx->clients[slot].conn, out) == KPNP_OK;
 }
 
 void SV_CodecKPNP_GetAllocStats (const sv_kpnp_ctx_t *ctx, sv_kpnp_alloc_stats_t *out)

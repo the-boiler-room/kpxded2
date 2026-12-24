@@ -202,6 +202,7 @@ typedef struct test_peer_s {
 	bool         saw_pm_rules_opt;
 	int          baselines_got;
 	int          legacy_game_bytes;
+	size_t       legacy_game_bytes_len;
 } test_peer_t;
 
 static void peer_init_ex (test_peer_t *p, bool is_kpx, bool wildcard_bind, uint8_t ip_last, uint16_t port, uint64_t seed)
@@ -447,7 +448,11 @@ static void peer_drain_events (test_peer_t *p)
 			break;
 
 		case KPNP_CEV_GAME_BYTES:
-			p->legacy_game_bytes++;
+			if (ev.u.game_bytes.kind == KPNP_GB_LEGACY)
+			{
+				p->legacy_game_bytes++;
+				p->legacy_game_bytes_len += ev.u.game_bytes.unit.n;
+			}
 			break;
 
 		default:
@@ -772,6 +777,105 @@ int main (void)
 	CHECK (cblog.vote_cmd_count == 1 && cblog.last_vcmd.op == 2u && cblog.last_vcmd.kind == 1u
 	       && strcmp ((const char *)cblog.last_vcmd.arg.data, "kpdm2") == 0);
 
+	/* 6b. Carbon #79 regressions:
+	 *     - Dynamic G_Spawn() entity growth inside fixed world_cap (no KPNP_E_INVALID!)
+	 *     - RFC 9.2 SendLegacyBytes (svc_print & svc_layout delivered via KPNP_GB_LEGACY) + RFC 9.4 stufftext filter
+	 *     - kpnp_server_conn_stats RTT & datagrams_received extraction
+	 *     - SV_CodecKPNP_FormatVoteCmd vcall kind mapping (map/server/kick/restart/cvar + reject invalid)
+	 *     - Live gamemap rotation: BeginLevel -> tables/baselines -> CommitLevel delivers new level BEFORE READY! */
+	{
+		static sv_kpnp_entity_t big_ents[2048];
+		static kpnp_class_id big_cls[2048];
+		kpnp_conn_stats cstats;
+		char vfmt[128];
+		sv_kpnp_vote_cmd_t vc;
+		static const uint8_t legacy_print[] = { 12u, 2u, 'H', 'i', '!', '\n', 0u };
+		static const uint8_t legacy_layout[] = { 5u, 'x', 'v', ' ', '0', 0u };
+		sv_kpnp_level_cfg_t lvl2;
+		sv_kpnp_entity_t rot_base;
+		char rot_status[721];
+		uint32_t bi;
+
+		memset (rot_status, 'S', 720);
+		rot_status[720] = '\0';
+
+		/* RTT & datagrams_received stats */
+		CHECK (SV_CodecKPNP_GetConnStats (srv, kpx_peer.slot, &cstats));
+		CHECK (cstats.datagrams_received > 0u && cstats.rtt_samples > 0u);
+
+		/* RFC 9.4 stufftext filter */
+		CHECK (SV_CodecKPNP_ShouldSuppressStufftext ("changing\n"));
+		CHECK (SV_CodecKPNP_ShouldSuppressStufftext ("reconnect\n"));
+		CHECK (SV_CodecKPNP_ShouldSuppressStufftext ("\n"));
+		CHECK (SV_CodecKPNP_ShouldSuppressStufftext ("cmd \177c version $version\n"));
+		CHECK (SV_CodecKPNP_ShouldSuppressStufftext ("precache 1\n"));
+		CHECK (SV_CodecKPNP_ShouldSuppressStufftext ("echo \"Your 'rate' is too low\"\n"));
+		CHECK (SV_CodecKPNP_ShouldSuppressStufftext ("set rate 25000\n"));
+		CHECK (SV_CodecKPNP_ShouldSuppressStufftext ("\x7fp opts sv_pmove_rules=15;\n"));
+		CHECK (!SV_CodecKPNP_ShouldSuppressStufftext ("play misc/secret.wav\n"));
+
+		/* RFC 9.2 legacy game bytes (svc_print & svc_layout — coalesced by libkpnp until flush) */
+		CHECK (SV_CodecKPNP_SendLegacyBytes (srv, kpx_peer.slot, legacy_print, sizeof legacy_print, true));
+		CHECK (SV_CodecKPNP_SendLegacyBytes (srv, kpx_peer.slot, legacy_layout, sizeof legacy_layout, true));
+		pump_pair (srv, pair, 2u, &now_us, 30);
+		CHECK (kpx_peer.legacy_game_bytes >= 1
+		       && kpx_peer.legacy_game_bytes_len == sizeof legacy_print + sizeof legacy_layout);
+
+		/* vcall kind formatting */
+		memset (&vc, 0, sizeof vc);
+		vc.op = 2u; vc.kind = 1u; memcpy (vc.arg.data, "kpdm2", 6u); vc.arg.len = 5u;
+		CHECK (SV_CodecKPNP_FormatVoteCmd (&vc, vfmt, sizeof vfmt) && strcmp (vfmt, "\x7fp vcall map kpdm2") == 0);
+		vc.kind = 2u; memcpy (vc.arg.data, "bm", 3u); vc.arg.len = 2u;
+		CHECK (SV_CodecKPNP_FormatVoteCmd (&vc, vfmt, sizeof vfmt) && strcmp (vfmt, "\x7fp vcall server bm") == 0);
+		vc.kind = 3u; memcpy (vc.arg.data, "5", 2u); vc.arg.len = 1u;
+		CHECK (SV_CodecKPNP_FormatVoteCmd (&vc, vfmt, sizeof vfmt) && strcmp (vfmt, "\x7fp vcall kick 5") == 0);
+		vc.kind = 4u; vc.arg.data[0] = '\0'; vc.arg.len = 0u;
+		CHECK (SV_CodecKPNP_FormatVoteCmd (&vc, vfmt, sizeof vfmt) && strcmp (vfmt, "\x7fp vcall restart") == 0);
+		vc.kind = 5u; memcpy (vc.arg.data, "timelimit 20", 13u); vc.arg.len = 12u;
+		CHECK (SV_CodecKPNP_FormatVoteCmd (&vc, vfmt, sizeof vfmt) && strcmp (vfmt, "\x7fp vcall cvar timelimit 20") == 0);
+		vc.kind = 99u;
+		CHECK (!SV_CodecKPNP_FormatVoteCmd (&vc, vfmt, sizeof vfmt));
+
+		/* Live gamemap rotation: BeginLevel -> populate tables & baselines -> CommitLevel */
+		memset (&lvl2, 0, sizeof lvl2);
+		lvl2.tick_len_us = 25000u;
+		lvl2.open_level = true;
+		snprintf (lvl2.game, sizeof lvl2.game, "main");
+		snprintf (lvl2.map, sizeof lvl2.map, "kpdm2");
+		snprintf (lvl2.title, sizeof lvl2.title, "Kingpin DM 2");
+		snprintf (lvl2.movement, sizeof lvl2.movement, "kp.pmove");
+		CHECK (SV_CodecKPNP_BeginLevel (srv, &lvl2));
+		CHECK (SV_CodecKPNP_SetTableEntry (srv, SV_KPNP_TBL_LEVEL, 0u, "Kingpin DM 2"));
+		CHECK (SV_CodecKPNP_SetTableEntry (srv, SV_KPNP_TBL_LEVEL, 20u, rot_status));
+		memset (&rot_base, 0, sizeof rot_base);
+		rot_base.modelindex = 3;
+		for (bi = 1u; bi <= 300u; bi++)
+			CHECK (SV_CodecKPNP_SetStaticBaseline (srv, bi, &rot_base));
+		kpx_peer.entered = false;
+		kpx_peer.baselines_got = 0;
+		kpx_peer.level_table_max_len = 0u;
+		replaced_peer.entered = false;
+		CHECK (SV_CodecKPNP_CommitLevel (srv));
+		pump_pair (srv, pair, 2u, &now_us, 80);
+		CHECK (kpx_peer.entered && replaced_peer.entered);
+		CHECK (kpx_peer.baselines_got == 300 && kpx_peer.level_table_max_len == 720u);
+
+		/* Dynamic G_Spawn() entity growth inside fixed world_cap=2048 across ticks */
+		memset (big_ents, 0, sizeof big_ents);
+		memset (big_cls, 0, sizeof big_cls);
+		big_ents[1].origin[0] = 10.0f;
+		big_cls[1] = kpnp_class_id_of (SV_KPNP_CLS_ENTITY);
+		CHECK (SV_CodecKPNP_PushTick (srv, 1u, big_ents, big_cls, 2048u));
+		/* Spawn new entity at index 500 (well beyond initial tick's max present index 1!) */
+		big_ents[500].origin[0] = 500.0f;
+		big_ents[500].modelindex = 7;
+		big_cls[500] = kpnp_class_id_of (SV_KPNP_CLS_ENTITY);
+		CHECK (SV_CodecKPNP_PushTick (srv, 2u, big_ents, big_cls, 2048u));
+		/* Restore KPX_opts into level 2 cache for step 8 reconnect replay check */
+		CHECK (SV_CodecKPNP_TranslatePatch (srv, -1, 2u, "\x7fp opts pm_rules_mask=31;"));
+		CHECK (SV_CodecKPNP_TranslatePatch (srv, -1, 2u, "\x7fp rgt ragdoll.rgt\n"));
+	}
+
 	/* 7. Close both clients -> SV_CodecKPNP_OnIdle() frees 100% of libkpnp arenas (live_bytes == 0!) */
 	CHECK (!SV_CodecKPNP_OnIdle (srv));
 	CHECK (SV_CodecKPNP_CloseClient (srv, replaced_peer.slot, kpnp_close_reason_of (KPNP_CLOSE_FINISHED), "bye"));
@@ -784,7 +888,7 @@ int main (void)
 	SV_CodecKPNP_GetAllocStats (srv, &astats);
 	CHECK (astats.live_bytes == 0u && astats.live_blocks == 0u);
 	CHECK (SV_CodecKPNP_PushTick (srv, 11u, ents, ecls, 320u));
-	CHECK (SV_CodecKPNP_TicksPushedCount (srv) == 1u);
+	CHECK (SV_CodecKPNP_TicksPushedCount (srv) == 3u);
 
 	/* 8. Lazy re-init on fresh KPX + wildcard-binding stock client after idle:
 	 *    replays 720B kp.level + 300 baselines + KPX_opts with 0 CANNOT_HOLD errors & 0 leaks! */

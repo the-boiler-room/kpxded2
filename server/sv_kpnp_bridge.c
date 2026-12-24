@@ -26,6 +26,38 @@ cvar_t *sv_kpnp = NULL;
 
 static sv_kpnp_ctx_t	*sv_kpnp_ctx = NULL;
 static client_t			*kpnp_slot_to_cl[SV_KPNP_MAX_CLIENTS];
+static uint64_t			kpnp_slot_last_rx_dgrams[SV_KPNP_MAX_CLIENTS];
+
+static void SV_KPNP_SyncSlotStats (int slot)
+{
+	client_t		*cl;
+	kpnp_conn_stats	st;
+
+	if (!sv_kpnp_ctx || slot < 0 || slot >= (int)SV_KPNP_MAX_CLIENTS)
+		return;
+	cl = kpnp_slot_to_cl[slot];
+	if (!cl || cl->protocol != PROTOCOL_KPNP || cl->kpnp_slot != slot)
+		return;
+
+	if (!SV_CodecKPNP_GetConnStats (sv_kpnp_ctx, slot, &st))
+		return;
+
+	if (st.rtt_samples > 0u)
+	{
+		int ping_ms = (int)(st.rtt_smoothed.v / 1000u);
+		if (ping_ms < 0)
+			ping_ms = 0;
+		else if (ping_ms > 999)
+			ping_ms = 999;
+		cl->ping = ping_ms;
+	}
+
+	if (st.datagrams_received > kpnp_slot_last_rx_dgrams[slot])
+	{
+		kpnp_slot_last_rx_dgrams[slot] = st.datagrams_received;
+		cl->lastmessage = svs.realtime;
+	}
+}
 
 /* Lazy per-tick scratch buffers (freed on SV_KPNP_OnIdle & SV_KPNP_Shutdown -> 0 static BSS) */
 static sv_kpnp_entity_t	*kpnp_tick_ents = NULL;
@@ -298,6 +330,7 @@ static void kpnp_cb_on_closed (void *user, int slot, uint32_t cause, kpnp_close_
 		return;
 	cl = kpnp_slot_to_cl[slot];
 	kpnp_slot_to_cl[slot] = NULL;
+	kpnp_slot_last_rx_dgrams[slot] = 0u;
 	if (!cl || cl->protocol != PROTOCOL_KPNP || cl->kpnp_slot != slot)
 		return;
 
@@ -371,7 +404,6 @@ static void kpnp_cb_on_vote_cmd (void *user, int slot, const sv_kpnp_vote_cmd_t 
 {
 	client_t	*cl;
 	char		cmdline[256];
-	const char	*arg;
 	(void)user;
 
 	if (slot < 0 || slot >= (int)SV_KPNP_MAX_CLIENTS || !vcmd)
@@ -380,14 +412,7 @@ static void kpnp_cb_on_vote_cmd (void *user, int slot, const sv_kpnp_vote_cmd_t 
 	if (!cl || cl->protocol != PROTOCOL_KPNP || cl->kpnp_slot != slot || cl->state != cs_spawned)
 		return;
 
-	arg = (vcmd->arg.len > 0) ? (const char *)vcmd->arg.data : "";
-	if (vcmd->op == 1u)
-		Com_sprintf (cmdline, sizeof(cmdline), "\x7fp vmaps %s", arg);
-	else if (vcmd->op == 2u)
-		Com_sprintf (cmdline, sizeof(cmdline), "\x7fp vcall %s", arg);
-	else if (vcmd->op == 3u)
-		Com_sprintf (cmdline, sizeof(cmdline), "\x7fp vcast %s", arg);
-	else
+	if (!SV_CodecKPNP_FormatVoteCmd (vcmd, cmdline, sizeof(cmdline)))
 		return;
 
 	Cmd_TokenizeString (cmdline, false);
@@ -496,6 +521,7 @@ void SV_KPNP_Init (void)
 		return;
 
 	memset (kpnp_slot_to_cl, 0, sizeof(kpnp_slot_to_cl));
+	memset (kpnp_slot_last_rx_dgrams, 0, sizeof(kpnp_slot_last_rx_dgrams));
 	memset (&cfg, 0, sizeof(cfg));
 	cfg.max_connections = SV_KPNP_MAX_CLIENTS;
 	cfg.mtu = 1392u;
@@ -531,6 +557,7 @@ void SV_KPNP_Shutdown (void)
 			kpnp_slot_to_cl[i]->kpnp_slot = -1;
 			kpnp_slot_to_cl[i] = NULL;
 		}
+		kpnp_slot_last_rx_dgrams[i] = 0u;
 	}
 	SV_KPNP_FreeScratch ();
 }
@@ -595,7 +622,7 @@ void SV_KPNP_OnLevelStart (void)
 		Com_sprintf (lvl.title, sizeof(lvl.title), "%s", sv.configstrings[CS_NAME]);
 	else
 		Com_sprintf (lvl.title, sizeof(lvl.title), "%s", sv.name);
-	Com_sprintf (lvl.movement, sizeof(lvl.movement), "kp_121");
+	Com_sprintf (lvl.movement, sizeof(lvl.movement), "kp.pmove");
 
 	SV_CodecKPNP_BeginLevel (sv_kpnp_ctx, &lvl);
 
@@ -650,6 +677,26 @@ void SV_KPNP_OnLevelStart (void)
 				SV_CodecKPNP_SetStaticBaseline (sv_kpnp_ctx, (uint32_t)i, &ke);
 			}
 		}
+	}
+
+	/* Commit level to already-connected KPNP peers ONLY AFTER all tables, KPX_opts,
+	 * and static baselines have been populated (so READY follows declarations). */
+	SV_CodecKPNP_CommitLevel (sv_kpnp_ctx);
+	if (SV_KPNP_HasLivePeers ())
+	{
+		for (i = 0; i < (int)SV_KPNP_MAX_CLIENTS; i++)
+		{
+			client_t *cl = kpnp_slot_to_cl[i];
+			if (cl && cl->protocol == PROTOCOL_KPNP && cl->kpnp_slot == i
+				&& (cl->state == cs_connected || cl->state == cs_spawning))
+			{
+				cl->state = cs_spawning;
+				cl->tracked_state = cs_spawning;
+				cl->tracked_spawncount = svs.spawncount;
+				cl->state_time = curtime;
+			}
+		}
+		SV_KPNP_PollTx ();
 	}
 }
 
@@ -785,6 +832,7 @@ sv_kpnp_connect_res_t SV_KPNP_TryAcceptConnect (client_t *cl, const netadr_t *ad
 	cl->entities = cl->lastlines = NULL;
 	cl->entity_state = NULL;
 	kpnp_slot_to_cl[slot] = cl;
+	kpnp_slot_last_rx_dgrams[slot] = 0u;
 
 	{
 		netadr_t send_adr = *adr;
@@ -822,7 +870,10 @@ void SV_KPNP_CloseClient (client_t *cl, kpnp_close_reason reason, const char *te
 	slot = cl->kpnp_slot;
 	cl->kpnp_slot = -1;
 	if (slot < (int)SV_KPNP_MAX_CLIENTS && kpnp_slot_to_cl[slot] == cl)
+	{
 		kpnp_slot_to_cl[slot] = NULL;
+		kpnp_slot_last_rx_dgrams[slot] = 0u;
+	}
 
 	if (sv_kpnp_ctx)
 	{
@@ -837,7 +888,7 @@ void SV_KPNP_BeginTick (void)
 {
 	const sv_tick_ent_t	*tick_ents;
 	int					tick_count = 0;
-	int					num_edicts, e;
+	int					num_edicts, world_cap, e;
 
 	kpnp_tick_pushed = false;
 
@@ -846,10 +897,15 @@ void SV_KPNP_BeginTick (void)
 	if (sv.state != ss_game || !ge || !ge->edicts || ge->edict_size <= 0)
 		return;
 
+	/* RFC 0003 / kpnp.h:1220: first stored tick fixes the level's world array count.
+	 * Use fixed max_edicts (2048 P32 / 16384 P33) so later G_Spawn() never hits KPNP_E_INVALID! */
 	num_edicts = ge->num_edicts;
-	if (num_edicts <= 1)
+	world_cap = sv.kpx_active ? (int)sv.kpx_caps.max_edicts : MAX_EDICTS;
+	if (num_edicts > world_cap)
+		world_cap = num_edicts;
+	if (world_cap <= 1)
 		return;
-	if (!SV_KPNP_EnsureScratch (num_edicts))
+	if (!SV_KPNP_EnsureScratch (world_cap))
 		return;
 
 	tick_ents = SV_GetTickEntities (&tick_count);
@@ -873,8 +929,10 @@ void SV_KPNP_BeginTick (void)
 		SV_KPNP_PackEntityState (&ent->s, rf2, &kpnp_tick_ents[e]);
 		kpnp_tick_classes[e] = kpnp_class_id_of (SV_KPNP_CLS_ENTITY);
 	}
+	for (e = num_edicts; e < world_cap; e++)
+		kpnp_tick_classes[e] = kpnp_class_id_of (0u);
 
-	if (SV_CodecKPNP_PushTick (sv_kpnp_ctx, (uint64_t)sv.framenum, kpnp_tick_ents, kpnp_tick_classes, (size_t)num_edicts))
+	if (SV_CodecKPNP_PushTick (sv_kpnp_ctx, (uint64_t)sv.framenum, kpnp_tick_ents, kpnp_tick_classes, (size_t)world_cap))
 		kpnp_tick_pushed = true;
 }
 
@@ -1017,6 +1075,8 @@ void SV_KPNP_PollTx (void)
 		if (!ci || !ci->inuse)
 			continue;
 
+		SV_KPNP_SyncSlotStats (s);
+
 		while (guard++ < 32)
 		{
 			kpnp_result rc;
@@ -1061,24 +1121,40 @@ void SV_KPNP_SendSoundForClient (client_t *cl, int soundindex, int entnum,
 
 void SV_KPNP_InterceptEngineMessage (client_t *cl, const byte *data, int len, qboolean reliable)
 {
-	(void)reliable;
+	byte op;
 
 	if (!sv_kpnp_ctx || !cl || cl->protocol != PROTOCOL_KPNP || cl->kpnp_slot < 0 || !data || len <= 0)
 		return;
 
-	if (data[0] == svc_stufftext && len >= 4 && data[1] == 0x7f && data[2] == 'p' && data[3] == ' ')
+	op = data[0];
+	if (op == svc_stufftext)
 	{
-		char patch_buf[320];
-		int copy_len = len - 1;
-		if (copy_len >= (int)sizeof(patch_buf))
-			copy_len = (int)sizeof(patch_buf) - 1;
-		memcpy (patch_buf, data + 1, (size_t)copy_len);
-		patch_buf[copy_len] = '\0';
-		SV_CodecKPNP_TranslatePatch (sv_kpnp_ctx, cl->kpnp_slot, (uint64_t)sv.framenum, patch_buf);
+		if (len >= 4 && data[1] == 0x7f && (data[2] == 'p' || data[2] == 'P') && data[3] == ' ')
+		{
+			char patch_buf[320];
+			int copy_len = len - 1;
+			if (copy_len >= (int)sizeof(patch_buf))
+				copy_len = (int)sizeof(patch_buf) - 1;
+			memcpy (patch_buf, data + 1, (size_t)copy_len);
+			patch_buf[copy_len] = '\0';
+			SV_CodecKPNP_TranslatePatch (sv_kpnp_ctx, cl->kpnp_slot, (uint64_t)sv.framenum, patch_buf);
+			return;
+		}
+		if (len >= 2)
+		{
+			char text_buf[512];
+			int copy_len = len - 1;
+			if (copy_len >= (int)sizeof(text_buf))
+				copy_len = (int)sizeof(text_buf) - 1;
+			memcpy (text_buf, data + 1, (size_t)copy_len);
+			text_buf[copy_len] = '\0';
+			if (!SV_CodecKPNP_ShouldSuppressStufftext (text_buf))
+				SV_CodecKPNP_SendLegacyBytes (sv_kpnp_ctx, cl->kpnp_slot, data, (size_t)len, reliable ? true : false);
+		}
 		return;
 	}
 
-	if (data[0] == svc_configstring && len >= 4)
+	if (op == svc_configstring && len >= 4)
 	{
 		uint16 cs_idx = 0;
 		char cs_val[1024];
@@ -1089,6 +1165,28 @@ void SV_KPNP_InterceptEngineMessage (client_t *cl, const byte *data, int len, qb
 		memcpy (cs_val, data + 3, (size_t)vlen);
 		cs_val[vlen] = '\0';
 		SV_KPNP_OnConfigstring ((int)cs_idx, cs_val);
+		return;
+	}
+
+	/* RFC 0003 Sec 9.2: forward legacy opcodes via KPNP_GB_LEGACY (muzzleflash1..3,
+	 * temp_entity when P32-formatted, layout, inventory, statusbar, print, centerprint). */
+	switch (op)
+	{
+	case svc_muzzleflash:
+	case svc_muzzleflash2:
+	case svc_muzzleflash3:
+	case svc_layout:
+	case svc_inventory:
+	case svc_hud:
+	case svc_print:
+	case svc_centerprint:
+		SV_CodecKPNP_SendLegacyBytes (sv_kpnp_ctx, cl->kpnp_slot, data, (size_t)len, reliable ? true : false);
+		return;
+	case svc_temp_entity:
+		if (!sv.kpx_active)
+			SV_CodecKPNP_SendLegacyBytes (sv_kpnp_ctx, cl->kpnp_slot, data, (size_t)len, reliable ? true : false);
+		return;
+	default:
 		return;
 	}
 }
