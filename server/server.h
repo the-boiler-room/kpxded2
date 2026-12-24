@@ -394,6 +394,16 @@ typedef struct client_s
 	int				antilag_head;
 	antilag_state_t antilag_history[NUM_ANTILAG_HISTORY];
 	antilag_state_t antilag_saved;
+
+	/* security fields */
+#if KINGPIN
+	char			last_checked_skin[MAX_QPATH];
+	char			last_checked_skin_result[MAX_QPATH];
+#endif
+	char			pending_userinfo[MAX_INFO_STRING];
+	qboolean		has_pending_userinfo;
+	uint32			userinfo_tokens;
+	uint32			userinfo_last_ms;
 } client_t;
 
 // a client can leave the server in one of four ways:
@@ -541,6 +551,7 @@ extern	cvar_t		*sv_badcvarcheck;
 extern	cvar_t		*sv_rcon_showoutput;
 
 extern	client_t	*sv_client;
+extern	client_t	*sv_thinking_client;
 extern	edict_t		*sv_player;
 
 extern	cvar_t		*sv_enhanced_setplayer;
@@ -960,3 +971,5 @@ extern cvar_t	*g_features;
 
 // MH: game supports variable server FPS (sv_fps) and wants framerate gclient_s field
 #define GMF_VARIABLE_FPS	0x800
+
+#include "sv_security.h"

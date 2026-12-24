@@ -817,7 +817,7 @@ static void SV_DumpEnts_f(void)
 		return;
 	}
 
-	if (strstr(Cmd_Argv(1), ".."))
+	if (!SV_IsSafeRelPath(Cmd_Argv(1), false))
 	{
 		Com_Printf ("Illegal filename.\n", LOG_GENERAL);
 		return;
@@ -2474,10 +2474,8 @@ static void SV_Broadcast_f(void)
 	if (Cmd_Argc () < 2)
 		return;
 
-	strcpy (text, "server: ");
 	p = StripQuotes(Cmd_Args());
-
-	strcat(text, p);
+	Com_sprintf (text, sizeof(text), "server: %s", p);
 
 	for (j = 0, client = svs.clients; j < maxclients->intvalue; j++, client++)
 	{
@@ -2596,7 +2594,7 @@ static void SV_ServerRecord_f (void)
 		return;
 	}
 
-	if (strstr (Cmd_Argv(1), "..") || strchr (Cmd_Argv(1), '/') || strchr (Cmd_Argv(1), '\\') )
+	if (!SV_IsSafeRelPath (Cmd_Argv(1), false))
 	{
 		Com_Printf ("Illegal filename.\n", LOG_GENERAL);
 		return;
@@ -2651,6 +2649,7 @@ static void SV_ServerRecord_f (void)
 			if (buf.cursize + 67 >= buf.maxsize) {
 				Com_Printf ("not enough buffer space available.\n", LOG_GENERAL);
 				fclose (svs.demofile);
+				svs.demofile = NULL;
 				return;
 			}
 		}
@@ -2991,7 +2990,7 @@ void SV_ClientRecord_f (void)
 	}
 	else
 	{
-		if (strstr(Cmd_Argv(2), ".."))
+		if (!SV_IsSafeRelPath(Cmd_Argv(2), false))
 		{
 			Com_Printf ("Illegal filename.\n", LOG_GENERAL);
 			return;

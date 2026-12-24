@@ -215,6 +215,9 @@ cvar_t	*sv_unique_names;
 // MH: broadcast connecting players?
 cvar_t	*sv_show_connections;
 
+/* security cvars */
+cvar_t	*sv_ghost_name_timeout;
+
 // MH: disable fov zooming
 cvar_t	*sv_no_zoom;
 
@@ -366,6 +369,9 @@ void SV_DropClient (client_t *drop, qboolean notify)
 
 	//r1: fix for mods that don't clean score
 	drop->edict->client->ps.stats[STAT_FRAGS] = 0;
+
+	if (sv_thinking_client == drop)
+		sv_thinking_client = NULL;
 
 	drop->state = cs_zombie;
 	drop->name[0] = 0;
@@ -954,6 +960,21 @@ static void SV_NameClash (client_t *cl, char *userinfo)
 	}
 }
 
+#if KINGPIN
+static qboolean SV_IsValidSkinPart (const char *p)
+{
+	int k;
+
+	for (k = 0; k < 3; k++)
+	{
+		unsigned char c = (unsigned char)p[k];
+		if (!(isalnum(c) || c == '_' || c == '-'))
+			return false;
+	}
+	return true;
+}
+#endif
+
 static void SV_UpdateUserinfo (client_t *cl, qboolean notifyGame)
 {
 	char	*val;
@@ -964,55 +985,116 @@ static void SV_UpdateUserinfo (client_t *cl, qboolean notifyGame)
 	cl->badmodel[0] = 0;
 	if (!sv_allow_any_model->intvalue && !Cvar_IntValue("teamplay"))
 	{
+		char rawskin[MAX_QPATH];
+		char skinbuf[MAX_QPATH];
 		char *s;
+
 		val = Info_ValueForKey(cl->userinfo, "skin");
-		s = strrchr(val, '/');
-		if (s)
+		Q_strncpy(rawskin, val, sizeof(rawskin) - 1);
+		rawskin[sizeof(rawskin) - 1] = 0;
+
+		if (rawskin[0] && cl->last_checked_skin[0] && !strcmp(rawskin, cl->last_checked_skin))
 		{
-			*s = 0;
-			Q_strlwr(val);
-			if (strcmp(val, "female_chick") && strcmp(val, "male_thug") && strcmp(val, "male_runt"))
+			if (cl->last_checked_skin_result[0] && strcmp(rawskin, cl->last_checked_skin_result))
+				Info_SetValueForKey(cl->userinfo, "skin", cl->last_checked_skin_result);
+		}
+		else
+		{
+			Q_strncpy(skinbuf, rawskin, sizeof(skinbuf) - 1);
+			skinbuf[sizeof(skinbuf) - 1] = 0;
+			s = strchr(skinbuf, '/');
+			if (s)
 			{
-				if (FS_LoadFile(va("players/%s/head.mdx", val), NULL) <= 0)
+				*s = 0;
+				Q_strlwr(skinbuf);
+				if (strcmp(skinbuf, "female_chick") && strcmp(skinbuf, "male_thug") && strcmp(skinbuf, "male_runt"))
 				{
-					strcpy(cl->badmodel, val);
-					if (cl->skin[0])
-						Info_SetValueForKey(cl->userinfo, "skin", cl->skin);
-					else if (strstr(val, "female"))
-						Info_SetValueForKey(cl->userinfo, "skin", va("female_chick/%03d %03d %03d", 1 + (rand() % 22), 12 + (rand() % 10), 1 + (rand() % 6)));
+					if (!SV_IsSafeRelPath(skinbuf, false) || FS_LoadFile(va("players/%s/head.mdx", skinbuf), NULL) <= 0)
+					{
+						Q_strncpy(cl->badmodel, skinbuf, sizeof(cl->badmodel) - 1);
+						cl->badmodel[sizeof(cl->badmodel) - 1] = 0;
+						if (cl->skin[0])
+							Info_SetValueForKey(cl->userinfo, "skin", cl->skin);
+						else if (strstr(skinbuf, "female"))
+							Info_SetValueForKey(cl->userinfo, "skin", va("female_chick/%03d %03d %03d", 1 + (rand() % 22), 12 + (rand() % 10), 1 + (rand() % 6)));
+						else
+							Info_SetValueForKey(cl->userinfo, "skin", va("male_thug/%03d %03d %03d", 8 + (rand() % 24), 1 + (rand() % 36), 1 + (rand() % 17)));
+					}
 					else
-						Info_SetValueForKey(cl->userinfo, "skin", va("male_thug/%03d %03d %03d", 8 + (rand() % 24), 1 + (rand() % 36), 1 + (rand() % 17)));
-				}
-				else
-				{
-					// check the skins too
-					qboolean replaced = false;
-					if (FS_LoadFile(va("players/%s/head_%.3s.tga", val, s + 1), NULL) <= 0
-						&& FS_LoadFile(va("players/%s/head_001.tga", val), NULL) > 0)
 					{
-						memcpy(s + 1, "001", 3);
-						replaced = true;
-					}
-					if (FS_LoadFile(va("players/%s/body_%.3s.tga", val, s + 5), NULL) <= 0
-						&& FS_LoadFile(va("players/%s/body_001.tga", val), NULL) > 0)
-					{
-						memcpy(s + 5, "001", 3);
-						replaced = true;
-					}
-					if (FS_LoadFile(va("players/%s/legs_%.3s.tga", val, s + 9), NULL) <= 0
-						&& FS_LoadFile(va("players/%s/legs_001.tga", val), NULL) > 0)
-					{
-						memcpy(s + 9, "001", 3);
-						replaced = true;
-					}
-					if (replaced)
-					{
-						s[0] = '/';
-						strcpy(cl->badmodel, Info_ValueForKey(cl->userinfo, "skin"));
-						Info_SetValueForKey(cl->userinfo, "skin", val);
+						// check the skins safely (require valid 3-char parts and never write past NUL)
+						const char *parts = s + 1;
+						size_t plen = strlen(parts);
+						char head[4], body[4], legs[4];
+						qboolean replaced = false;
+
+						if (plen >= 3 && SV_IsValidSkinPart(parts))
+						{
+							memcpy(head, parts, 3);
+							head[3] = 0;
+						}
+						else
+						{
+							strcpy(head, "001");
+							replaced = true;
+						}
+
+						if (plen >= 7 && parts[3] == ' ' && SV_IsValidSkinPart(parts + 4))
+						{
+							memcpy(body, parts + 4, 3);
+							body[3] = 0;
+						}
+						else
+						{
+							strcpy(body, "001");
+							replaced = true;
+						}
+
+						if (plen >= 11 && parts[7] == ' ' && SV_IsValidSkinPart(parts + 8))
+						{
+							memcpy(legs, parts + 8, 3);
+							legs[3] = 0;
+						}
+						else
+						{
+							strcpy(legs, "001");
+							replaced = true;
+						}
+
+						if (FS_LoadFile(va("players/%s/head_%s.tga", skinbuf, head), NULL) <= 0
+							&& FS_LoadFile(va("players/%s/head_001.tga", skinbuf), NULL) > 0)
+						{
+							strcpy(head, "001");
+							replaced = true;
+						}
+						if (FS_LoadFile(va("players/%s/body_%s.tga", skinbuf, body), NULL) <= 0
+							&& FS_LoadFile(va("players/%s/body_001.tga", skinbuf), NULL) > 0)
+						{
+							strcpy(body, "001");
+							replaced = true;
+						}
+						if (FS_LoadFile(va("players/%s/legs_%s.tga", skinbuf, legs), NULL) <= 0
+							&& FS_LoadFile(va("players/%s/legs_001.tga", skinbuf), NULL) > 0)
+						{
+							strcpy(legs, "001");
+							replaced = true;
+						}
+						if (replaced)
+						{
+							char fixed[MAX_QPATH];
+							Com_sprintf(fixed, sizeof(fixed), "%s/%s %s %s", skinbuf, head, body, legs);
+							Q_strncpy(cl->badmodel, rawskin, sizeof(cl->badmodel) - 1);
+							cl->badmodel[sizeof(cl->badmodel) - 1] = 0;
+							Info_SetValueForKey(cl->userinfo, "skin", fixed);
+						}
 					}
 				}
 			}
+
+			Q_strncpy(cl->last_checked_skin, rawskin, sizeof(cl->last_checked_skin) - 1);
+			cl->last_checked_skin[sizeof(cl->last_checked_skin) - 1] = 0;
+			Q_strncpy(cl->last_checked_skin_result, Info_ValueForKey(cl->userinfo, "skin"), sizeof(cl->last_checked_skin_result) - 1);
+			cl->last_checked_skin_result[sizeof(cl->last_checked_skin_result) - 1] = 0;
 		}
 	}
 #endif
@@ -1490,30 +1572,59 @@ static void SVC_DirectConnect (void)
 		}
 	}
 
-	// MH: if there is a client with the same name and no contact for 5+ seconds, reuse their slot (they could have dynamic IP)
+	// Ghost name-match reconnect:
+	// Same IP: allow replacing an inactive ghost on a different port (>2s silent, not downloading)
+	//          so active NAT roommates sharing a default name are never kicked.
+	// Cross-IP: disabled by default (sv_ghost_name_timeout 0); when explicitly enabled,
+	//           requires >=25s silence, cs_spawned, and not downloading.
 	pass = Info_ValueForKey (userinfo, "name");
 	for (i=0,cl=svs.clients ; i < maxclients->intvalue; i++,cl++)
 	{
+		qboolean same_ip;
+		uint32 silent_ms;
+
 		if (cl->state <= cs_zombie)
 			continue;
 
-		if (!strcmp(pass, cl->name) && (curtime - cl->netchan.last_received) > 5000)
+		if (strcmp(pass, cl->name))
+			continue;
+
+		if (cl->download)
+			continue;
+
+		same_ip = NET_CompareBaseAdr (adr, &cl->netchan.remote_address);
+		silent_ms = curtime - cl->netchan.last_received;
+
+		if (same_ip)
 		{
-			Com_DPrintf ("    client already found with same name\n");
-			Com_Printf ("Dropping %s, ghost reconnect (name match)\n", LOG_SERVER|LOG_DROP, cl->name);
-#if KINGPIN
-			// MH: indicate to the game that the player is reconnecting
-			cl->edict->client->ping = -1;
-#endif
-			SV_DropClient (cl, false);
-
-			Com_DPrintf ("%s:reconnect\n", pass);
-
-			SV_CleanClient (cl);
-
-			newcl = cl;
-			goto gotnewcl;
+			if (silent_ms < 2000)
+				continue;
 		}
+		else
+		{
+			int cross_timeout = sv_ghost_name_timeout->intvalue;
+			if (cross_timeout <= 0 || cl->state != cs_spawned)
+				continue;
+			if (cross_timeout < 25)
+				cross_timeout = 25;
+			if (silent_ms <= (uint32)(cross_timeout * 1000))
+				continue;
+		}
+
+		Com_DPrintf ("    client already found with same name\n");
+		Com_Printf ("Dropping %s, ghost reconnect (name match%s)\n", LOG_SERVER|LOG_DROP, cl->name, same_ip ? "" : ", cross-IP");
+#if KINGPIN
+		// MH: indicate to the game that the player is reconnecting
+		cl->edict->client->ping = -1;
+#endif
+		SV_DropClient (cl, false);
+
+		Com_DPrintf ("%s:reconnect\n", pass);
+
+		SV_CleanClient (cl);
+
+		newcl = cl;
+		goto gotnewcl;
 	}
 
 	// find a client slot
@@ -1835,9 +1946,9 @@ gotnewcl:
 
 static int Rcon_Validate (void)
 {
-	if (rcon_password->string[0] && !strcmp (Cmd_Argv(1), rcon_password->string) )
+	if (rcon_password->string[0] && SV_ConstTimeStrEqual (Cmd_Argv(1), rcon_password->string))
 		return 1;
-	else if (lrcon_password->string[0] && !strcmp (Cmd_Argv(1), lrcon_password->string))
+	else if (lrcon_password->string[0] && SV_ConstTimeStrEqual (Cmd_Argv(1), lrcon_password->string))
 		return 2;
 
 	return 0;
@@ -1921,23 +2032,21 @@ Redirect all printfs
 static void SVC_RemoteCommand (void)
 {
 	//static int last_rcon_time = 0;
-	int		i, j;
+	int		auth, j, k;
 	char	remaining[2048];
 
-	if (sv_rcon_ratelimit->intvalue)
+	// Validate auth BEFORE failure rate limiting so bad-RCON floods can never lock out a real admin.
+	auth = Rcon_Validate ();
+
+	if (!auth)
 	{
-		//only bad passwords get rate limited
-		if (RateLimited (&svs.ratelimit_badrcon, sv_rcon_ratelimit->intvalue))
+		if (sv_rcon_ratelimit->intvalue && RateLimited (&svs.ratelimit_badrcon, sv_rcon_ratelimit->intvalue))
 		{
 			Com_DPrintf ("SVC_RemoteCommand: Dropped rcon request from %s\n", NET_AdrToString (&net_from));
 			return;
 		}
-	}
-
-	i = Rcon_Validate ();
-
-	if (!i)
 		RateSample (&svs.ratelimit_badrcon);
+	}
 
 	// MH: if they're a connected client then send the reply via their reliable channel
 	for (j = 0; j < maxclients->intvalue; j++)
@@ -1945,7 +2054,7 @@ static void SVC_RemoteCommand (void)
 			break;
 	Com_BeginRedirect(j < maxclients->intvalue ? RD_CLIENTNUM | j : RD_PACKET, sv_outputbuf, sv_rcon_buffsize->intvalue, SV_FlushRedirect);
 
-	if (!i)
+	if (!auth)
 	{
 		Com_Printf ("Bad rcon_password.\n", LOG_GENERAL);
 		Com_EndRedirect (true);
@@ -1954,10 +2063,10 @@ static void SVC_RemoteCommand (void)
 	}
 	else
 	{
-		qboolean	endRedir;
+		qboolean	allowed;
+		qboolean	truncated = false;
 
 		remaining[0] = 0;
-		endRedir = true;
 
 		//hack to allow clients to send rcon set commands properly
 		if (!Q_stricmp (Cmd_Argv(2), "set"))
@@ -1965,76 +2074,73 @@ static void SVC_RemoteCommand (void)
 			char		setvar[2048];
 			qboolean	serverinfo = false;
 			int			params;
-			int			j;
+			int			pos = 0;
 
 			setvar[0] = 0;
 			params = Cmd_Argc();
 
-			if (!Q_stricmp (Cmd_Argv(params-1), "s"))
+			if (params > 4 && !Q_stricmp (Cmd_Argv(params-1), "s"))
 			{
 				serverinfo = true;
 				params--;
 			}
 
-			for (j=4 ; j<params ; j++)
+			for (k = 4; k < params; k++)
 			{
-				strcat (setvar, Cmd_Argv(j) );
-				if (j+1 != params)
-					strcat (setvar, " ");
+				pos += Com_sprintf (setvar + pos, sizeof(setvar) - pos, "%s%s", Cmd_Argv(k), (k + 1 != params) ? " " : "");
+				if (pos >= (int)sizeof(setvar) - 1)
+				{
+					truncated = true;
+					break;
+				}
 			}
 
-			Com_sprintf (remaining, sizeof(remaining), "set %s \"%s\"%s", Cmd_Argv(3), setvar, serverinfo ? " s" : "");
+			if (!truncated)
+			{
+				if (Com_sprintf (remaining, sizeof(remaining), "set %s \"%s\"%s", Cmd_Argv(3), setvar, serverinfo ? " s" : "") >= (int)sizeof(remaining) - 1)
+					truncated = true;
+			}
 		}
-		//FIXME: This is a nice idea, but currently redirected output blocks until full buffer occurs, making it useless.
-		/*else if (!Q_stricmp (Cmd_Argv(2), "monitor"))
-		{
-			Sys_ConsoleOutput ("Console monitor request from ");
-			Sys_ConsoleOutput (NET_AdrToString (&net_from));
-			Sys_ConsoleOutput ("\n");
-			if (!Q_stricmp (Cmd_Argv(3), "on"))
-			{
-				Com_Printf ("Console monitor enabled.\n", LOG_SERVER);
-				return;
-			}
-			else
-			{
-				Com_Printf ("Console monitor disabled.\n", LOG_SERVER);
-				Com_EndRedirect (true);
-				return;
-			}
-		}*/
 		else
 		{
-			// MH: preserve quotes in command
+			// MH: preserve quotes in command (separate loop index k from auth!)
 			int p = 0;
-			for (i = 2; i < Cmd_Argc(); i++)
+			for (k = 2; k < Cmd_Argc(); k++)
 			{
-				if (strchr(Cmd_Argv(i), ' '))
-					p += Com_sprintf(remaining + p, sizeof(remaining) - p, "\"%s\" ", Cmd_Argv(i));
+				if (strchr(Cmd_Argv(k), ' '))
+					p += Com_sprintf(remaining + p, sizeof(remaining) - p, "\"%s\" ", Cmd_Argv(k));
 				else
-					p += Com_sprintf(remaining + p, sizeof(remaining) - p, "%s ", Cmd_Argv(i));
-				if (p == sizeof(remaining) - 1)
+					p += Com_sprintf(remaining + p, sizeof(remaining) - p, "%s ", Cmd_Argv(k));
+				if (p >= (int)sizeof(remaining) - 1)
+				{
+					truncated = true;
 					break;
+				}
 			}
+			// strip trailing space for clean boundary matching
+			if (p > 0 && remaining[p - 1] == ' ')
+				remaining[p - 1] = 0;
 		}
 
-		if (strlen(remaining) == sizeof(remaining)-1)
+		if (truncated || strlen(remaining) >= sizeof(remaining) - 1)
 		{
 			Com_Printf ("Rcon string length exceeded, discarded.\n", LOG_SERVER|LOG_WARNING);
 			remaining[0] = 0;
 		}
 
+		allowed = (auth == 1) ? true : false;
+
 		//r1: limited rcon support
-		if (i == 2)
+		if (auth == 2)
 		{
 			linkednamelist_t	*lrcon;
 			size_t				clen;
 
-			i = 0;
-
-			//len = strlen(remaining);
-
-			if (strchr (remaining, ';'))
+			if (!remaining[0])
+			{
+				allowed = false;
+			}
+			else if (strchr (remaining, ';') || strchr (remaining, '\n') || strchr (remaining, '\r'))
 			{
 				Com_Printf ("You may not use multiple commands in a single rcon command.\n", LOG_SERVER);
 			}
@@ -2043,24 +2149,25 @@ static void SVC_RemoteCommand (void)
 				Com_Printf ("Variable expansion is not allowed via lrcon.\n", LOG_SERVER);
 			}
 			else
-			{			
+			{
 				for (lrcon = lrconcmds.next; lrcon; lrcon = lrcon->next)
 				{
 					clen = strlen (lrcon->name);
 
-					if (!strncmp (remaining, lrcon->name, clen))
+					if (clen > 0 && !Q_strncasecmp (remaining, lrcon->name, clen) &&
+						(remaining[clen] == '\0' || remaining[clen] == ' ' || remaining[clen] == '\t'))
 					{
-						i = 1;
+						allowed = true;
 						break;
 					}
 				}
 
-				if (!i)
+				if (!allowed)
 					Com_Printf ("Rcon command '%s' is not allowed.\n", LOG_SERVER, remaining);
 			}
 		}
 
-		if (i)
+		if (allowed)
 		{
 			Cmd_ExecuteString (remaining);
 			Com_EndRedirect (true);
@@ -2497,13 +2604,16 @@ static void SV_ReadPackets (void)
 		
 		//MSG_ReadShort (&net_message);
 
+		// MH: make sure it's big enough before reading header/qport
 #if KINGPIN
-		// MH: make sure it's big enough
 		if (net_message.cursize < 10)
+			continue;
+#else
+		if (net_message.cursize < 8)
 			continue;
 #endif
 
-		qport = *(uint16 *)(net_message_buffer + 8);
+		qport = (net_message.cursize >= 10) ? *(uint16 *)(net_message_buffer + 8) : (net_message.cursize >= 9 ? net_message_buffer[8] : 0);
 
 		// check for packets from connected clients
 		for (i=0, cl=svs.clients ; i<maxclients->intvalue ; i++,cl++)
@@ -2582,6 +2692,20 @@ static void SV_ReadPackets (void)
 			//any further commands.
 			if (cl->notes & NOTE_OVERFLOWED)
 				continue;
+
+			// Reject massive sequence jumps (> 100000) safely before Netchan_Process
+			// to prevent signed overflow / COM_BlockSequenceCheckByte wrap.
+			if (cl->state != cs_zombie)
+			{
+				uint32 raw_seq = (uint32)LittleLong(*(int32 *)net_message_buffer) & 0x7FFFFFFFu;
+				uint32 cur_seq = (uint32)cl->netchan.incoming_sequence;
+				if (raw_seq > cur_seq && (raw_seq - cur_seq) > 100000u)
+				{
+					Com_DPrintf ("SV_ReadPackets: Rejected excessive sequence jump (%u -> %u) from %s\n",
+						cur_seq, raw_seq, NET_AdrToString (&net_from));
+					break;
+				}
+			}
 
 			if (Netchan_Process(&cl->netchan, &net_message))
 			{	// this is a valid, sequenced packet, so process it
@@ -2722,6 +2846,32 @@ requestfps:
 			{
 				SV_DropClient (cl, true);
 				return;
+			}
+
+			// Flush coalesced clc_userinfo once token bucket refills (~500ms)
+			if (cl->has_pending_userinfo)
+			{
+				uint32 elapsed = curtime - cl->userinfo_last_ms;
+				uint32 add = (elapsed * 2u);
+				if (add > 0)
+				{
+					cl->userinfo_tokens += add;
+					if (cl->userinfo_tokens > 8000u)
+						cl->userinfo_tokens = 8000u;
+					cl->userinfo_last_ms = curtime;
+				}
+				if (cl->userinfo_tokens >= 1000u)
+				{
+					cl->userinfo_tokens -= 1000u;
+					cl->has_pending_userinfo = false;
+					Q_strncpy (cl->userinfo, cl->pending_userinfo, sizeof(cl->userinfo) - 1);
+					cl->userinfo[sizeof(cl->userinfo) - 1] = 0;
+					sv_client = cl;
+					sv_player = cl->edict;
+					SV_UserinfoChanged (cl);
+					if (cl->state <= cs_zombie)
+						continue;
+				}
 			}
 
 			if (cl->state == cs_spawned)
@@ -3290,7 +3440,11 @@ void SV_UserinfoChanged (client_t *cl)
 		}
 	}
 
-	if (sv_format_string_hack->intvalue)
+	if (sv_format_string_hack->intvalue == 3)
+	{
+		SV_SanitizeFormatString (cl->userinfo);
+	}
+	else if (sv_format_string_hack->intvalue)
 	{
 		char	*p = cl->userinfo;
 		while ((p = strchr (p, '%')))
@@ -3792,6 +3946,10 @@ void SV_Init (void)
 	sv_show_connections = Cvar_Get ("sv_show_connections", "0", 0);
 	sv_show_connections->help = "Broadcast connecting players to all players on the server. Default 0.\n";
 
+	/* security cvars */
+	sv_ghost_name_timeout = Cvar_Get ("sv_ghost_name_timeout", "0", 0);
+	sv_ghost_name_timeout->help = "Seconds of inactivity before a connecting player from a different IP with the same name can replace an active player's slot. 0 = same-IP only. Minimum 25 when enabled. Default 0.\n";
+
 #if !KINGPIN
 	//r1: delta optimz (small non-r1q2 client breakage on 2)
 	sv_optimize_deltas = Cvar_Get ("sv_optimize_deltas", "1", 0);
@@ -3973,6 +4131,8 @@ before Sys_Quit or Sys_Error
 */
 void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing)
 {
+	sv_thinking_client = NULL;
+
 	if (svs.clients)
 		SV_FinalMessage (finalmsg, reconnect);
 

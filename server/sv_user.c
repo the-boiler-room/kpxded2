@@ -20,8 +20,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // sv_user.c -- server code for moving users
 
 #include "server.h"
+#include <limits.h>
 
 edict_t	*sv_player;
+client_t *sv_thinking_client = NULL;
 
 cvar_t	*sv_max_download_size;
 
@@ -1796,7 +1798,13 @@ static void SV_BeginDownload_f(void)
 	*pe = 0;
 	sv_client->downloadid = atoi(pe + 1);
 	if ((p = strchr(pe + 1, ' ')))
-		offset = atoi(p + 1) << 10; // downloaded offset
+	{
+		long raw_off = strtol(p + 1, NULL, 10);
+		if (raw_off < 0 || raw_off > (LONG_MAX >> 10) || raw_off > (INT_MAX >> 10))
+			offset = -1;
+		else
+			offset = (int)(raw_off << 10); // downloaded offset
+	}
 #else
 	name = Cmd_Argv(1);
 
@@ -2059,18 +2067,23 @@ fail:
 
 #if KINGPIN
 	// MH: client may request files (models) before the PAK containing them is downloaded - refuse them
-	if (lastpakfile && IsDownloadable(strrchr(lastpakfile, '/') + 1))
+	if (lastpakfile)
 	{
-		Com_DPrintf ("Refusing to download %s to %s\n", name, sv_client->name);
-		SV_ClientPrintf (sv_client, PRINT_HIGH, "Download refused: file is in %s\n", strrchr(lastpakfile, '/') + 1);
-		MSG_BeginWriting (svc_download);
-		if (sv_client->patched || sv_client->has_xdownload)
-			MSG_WriteShort (-2);
-		else
-			MSG_WriteShort (-1);
-		MSG_WriteByte (0);
-		SV_AddMessage (sv_client, true);
-		return;
+		const char *pakbase = strrchr(lastpakfile, '/');
+		pakbase = pakbase ? (pakbase + 1) : lastpakfile;
+		if (IsDownloadable(pakbase))
+		{
+			Com_DPrintf ("Refusing to download %s to %s\n", name, sv_client->name);
+			SV_ClientPrintf (sv_client, PRINT_HIGH, "Download refused: file is in %s\n", pakbase);
+			MSG_BeginWriting (svc_download);
+			if (sv_client->patched || sv_client->has_xdownload)
+				MSG_WriteShort (-2);
+			else
+				MSG_WriteShort (-1);
+			MSG_WriteByte (0);
+			SV_AddMessage (sv_client, true);
+			return;
+		}
 	}
 #endif
 
@@ -2349,6 +2362,11 @@ static void SV_ClientServerinfo_f (void)
 	const char	*strafejump_msg;
 	const char	*optimize_msg;
 	int			maxLen;
+	int			sfps;
+	unsigned long cfps;
+
+	sfps = sv_fps->intvalue > 0 ? sv_fps->intvalue : 10;
+	cfps = sv_client->settings[CLSET_FPS] > 0 ? sv_client->settings[CLSET_FPS] : 10;
 
 #if !KINGPIN
 	strafejump_msg = sv_strafejump_hack->intvalue == 2 ? "Forced" : sv_strafejump_hack->intvalue ? "Enabled (requires protocol 35 client)" : "Disabled";
@@ -2374,8 +2392,8 @@ static void SV_ClientServerinfo_f (void)
 		"Strafejump hack: %s\n"
 		"Optimize deltas: %s\n",
 #endif
-		sv_fps->intvalue, 1000 / sv_fps->intvalue,
-		sv_client->settings[CLSET_FPS], 1000 / sv_client->settings[CLSET_FPS],
+		sfps, 1000 / sfps,
+		cfps, 1000UL / cfps,
 #if KINGPIN
 		0);
 #else
@@ -3026,7 +3044,11 @@ static void SV_ExecuteUserCommand (char *s)
 		return;
 	}
 
-	if (sv_format_string_hack->intvalue)
+	if (sv_format_string_hack->intvalue == 3)
+	{
+		SV_SanitizeFormatString (s);
+	}
+	else if (sv_format_string_hack->intvalue)
 	{
 		char	*p = s;
 		while ((p = strchr (p, '%')))
@@ -3285,7 +3307,9 @@ static void SV_ClientThink (client_t *cl, usercmd_t *cmd)
 	}
 #endif
 
+	sv_thinking_client = cl;
 	ge->ClientThink (cl->edict, cmd);
+	sv_thinking_client = NULL;
 
 	if (interpolate)
 	{
@@ -3363,7 +3387,7 @@ void SV_RunMultiMoves (client_t *cl)
 	//[xxx]    [xxxxx]
 	//nummoves offset
 
-	nummoves = bits & 0xE0;
+	nummoves = (bits & 0xE0) >> 5;
 	offset = bits & 0x1F;
 
 	//special value 31 indicates lastframe is beyond representation of 5 bits, suck up long
@@ -3504,6 +3528,7 @@ static void SV_CalcPing (client_t *cl)
 }
 
 #define	MAX_STRINGCMDS			8
+#define	MAX_CTRL_STRINGCMDS		16
 #define	MAX_USERINFO_UPDATES	8
 /*
 ===================
@@ -3518,9 +3543,11 @@ void SV_ExecuteClientMessage (client_t *cl)
 	char		*s;
 	usercmd_t	oldest, oldcmd, newcmd;
 	int			net_drop;
-	int			userinfoCount;
 	int			stringCmdCount;
+	int			ctrlCmdCount;
 	qboolean	move_issued, interpolating;
+	qboolean	packet_has_userinfo;
+	char		packet_userinfo[MAX_INFO_STRING];
 	int			lastframe;
 	int			cmd_msec;
 #if !KINGPIN
@@ -3537,8 +3564,10 @@ void SV_ExecuteClientMessage (client_t *cl)
 	// only allow one move command
 	move_issued = false;
 
-	userinfoCount = 0;
 	stringCmdCount = 0;
+	ctrlCmdCount = 0;
+	packet_has_userinfo = false;
+	packet_userinfo[0] = 0;
 
 	for (;;)
 	{
@@ -3748,8 +3777,9 @@ void SV_ExecuteClientMessage (client_t *cl)
 					// MH: check if lastframe is too old for ping measurement
 					if (framenum - cl->lastframe >= UPDATE_BACKUP)
 					{
-//						ping = (framenum - cl->lastframe) * (1000 / cl->settings[CLSET_FPS]);
-						ping = UPDATE_BACKUP * (1000 / cl->settings[CLSET_FPS]);
+						int cfps = cl->settings[CLSET_FPS] > 0 ? (int)cl->settings[CLSET_FPS] : 10;
+//						ping = (framenum - cl->lastframe) * (1000 / cfps);
+						ping = UPDATE_BACKUP * (1000 / cfps);
 						// MH: reduce client's update rate if it's preventing delta compression
 						if (++cl->oldframes >= 20 && cl->settings[CLSET_FPS] > 10)
 						{
@@ -3860,17 +3890,16 @@ void SV_ExecuteClientMessage (client_t *cl)
 			c = net_message.readcount;
 			s = MSG_ReadString (&net_message);
 
-			//r1: another security check, client caps at 256+1, but a hacked client could
-			//    send huge strings, if they are then used in a mod which sends a %s cprintf
-			//    to the exe, this could result in a buffer overflow for example.
-
-			// XXX: where is this capped?
+			// Enforce hard max stringcmd length (512B for chat, 256B other) and discard oversized commands.
 			c = net_message.readcount - c;
-			if (c > 256)
 			{
-				//Com_Printf ("%s: excessive stringcmd discarded.\n", cl->name);
-				//break;
-				Com_Printf ("WARNING: %d byte stringcmd from %s: '%.32s...'\n", LOG_SERVER|LOG_WARNING, c, cl->name, s);
+				int maxlen = (!Q_strncasecmp(s, "say ", 4) || !Q_strncasecmp(s, "say_team ", 9) ||
+					!Q_stricmp(s, "say") || !Q_stricmp(s, "say_team")) ? 512 : 256;
+				if (c > maxlen)
+				{
+					Com_Printf ("WARNING: Discarded %d byte stringcmd from %s: '%.32s...'\n", LOG_SERVER|LOG_WARNING, c, cl->name, s);
+					break;
+				}
 			}
 
 			if (move_issued)
@@ -3887,9 +3916,9 @@ void SV_ExecuteClientMessage (client_t *cl)
 			}
 #endif
 
-			// malicious users may try using too many string commands
-			// MH: don't count any cvar checks towards limit
-			if (s[0] == '\177' || ++stringCmdCount < MAX_STRINGCMDS)
+			// Bound both normal commands (MAX_STRINGCMDS) and \177 control commands (MAX_CTRL_STRINGCMDS)
+			if ((s[0] == '\177' && ++ctrlCmdCount <= MAX_CTRL_STRINGCMDS) ||
+				(s[0] != '\177' && ++stringCmdCount <= MAX_STRINGCMDS))
 				SV_ExecuteUserCommand (s);
 
 #if !KINGPIN
@@ -3914,23 +3943,13 @@ void SV_ExecuteClientMessage (client_t *cl)
 			break;
 
 		case clc_userinfo:
-			//r1: limit amount of userinfo per packet
-			if (++userinfoCount < MAX_USERINFO_UPDATES)
-			{
-				strncpy (cl->userinfo, MSG_ReadString (&net_message), sizeof(cl->userinfo)-1);
-				SV_UserinfoChanged (cl);
-			}
-			else
-			{
-				Com_Printf ("WARNING: Too many userinfo updates (%d) in single packet from %s\n", LOG_SERVER|LOG_WARNING, userinfoCount, cl->name);
-				MSG_ReadString (&net_message);
-			}
+			// Coalesce multiple userinfo updates within the same packet; apply latest below (never kick).
+			Q_strncpy (packet_userinfo, MSG_ReadString (&net_message), sizeof(packet_userinfo) - 1);
+			packet_userinfo[sizeof(packet_userinfo) - 1] = 0;
+			packet_has_userinfo = true;
 
 			if (move_issued)
 				Com_Printf ("WARNING: Out-of-order userinfo from %s\n", LOG_SERVER|LOG_WARNING, cl->name);
-
-			if (cl->state == cs_zombie)
-				return;	//kicked
 
 			break;
 
@@ -3956,6 +3975,43 @@ void SV_ExecuteClientMessage (client_t *cl)
 			Com_Printf ("SV_ExecuteClientMessage: unknown command byte %d from %s\n", LOG_SERVER|LOG_WARNING, c, cl->name);
 			SV_KickClient (cl, "unknown command byte", va("unknown command byte %d\n", c));
 			return;
+		}
+	}
+
+	// Apply coalesced clc_userinfo using per-client burst-8 / refill-2/s bucket (defer excess, never kick).
+	if (packet_has_userinfo && cl->state > cs_zombie)
+	{
+		if (!cl->userinfo_last_ms)
+		{
+			cl->userinfo_tokens = 8000u;
+			cl->userinfo_last_ms = curtime;
+		}
+		else
+		{
+			uint32 elapsed = curtime - cl->userinfo_last_ms;
+			uint32 add = elapsed * 2u;
+			if (add > 0)
+			{
+				cl->userinfo_tokens += add;
+				if (cl->userinfo_tokens > 8000u)
+					cl->userinfo_tokens = 8000u;
+				cl->userinfo_last_ms = curtime;
+			}
+		}
+
+		if (cl->userinfo_tokens >= 1000u)
+		{
+			cl->userinfo_tokens -= 1000u;
+			cl->has_pending_userinfo = false;
+			Q_strncpy (cl->userinfo, packet_userinfo, sizeof(cl->userinfo) - 1);
+			cl->userinfo[sizeof(cl->userinfo) - 1] = 0;
+			SV_UserinfoChanged (cl);
+		}
+		else
+		{
+			Q_strncpy (cl->pending_userinfo, packet_userinfo, sizeof(cl->pending_userinfo) - 1);
+			cl->pending_userinfo[sizeof(cl->pending_userinfo) - 1] = 0;
+			cl->has_pending_userinfo = true;
 		}
 	}
 }
