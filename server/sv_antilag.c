@@ -1,8 +1,30 @@
 // Based on Unlagged by Neil Toronto. Adapted and modified for Kingpin/Q2 by Monkey Harris.
+// Zero-relink virtual antilag & timing fixes for kpded2-optimized.
 
 #include "server.h"
 
-void AntiLag_Update()
+static qboolean				antilag_virtual_active = false;
+static antilag_virtual_t	antilag_virtual[MAX_CLIENTS];
+
+qboolean AntiLag_IsActive(void)
+{
+	return antilag_virtual_active;
+}
+
+const antilag_virtual_t *AntiLag_GetVirtualClient(int clientnum)
+{
+	if (!antilag_virtual_active || clientnum < 0 || clientnum >= MAX_CLIENTS)
+		return NULL;
+	return &antilag_virtual[clientnum];
+}
+
+void AntiLag_ResetAll(void)
+{
+	antilag_virtual_active = false;
+	memset(antilag_virtual, 0, sizeof(antilag_virtual));
+}
+
+void AntiLag_Update(void)
 {
 	int i, head;
 	client_t *client;
@@ -10,6 +32,8 @@ void AntiLag_Update()
 	for (i = 0; i < maxclients->intvalue; i++)
 	{
 		client = &svs.clients[i];
+		if (!client->edict)
+			continue;
 
 		// clear history if they can't be hit (unlinked)
 		if (!client->edict->area.prev)
@@ -19,9 +43,11 @@ void AntiLag_Update()
 		}
 
 		// don't go back past this time if they teleported/respawned
-		if (client->edict->s.event == EV_PLAYER_TELEPORT || client->edict->s.event == EV_OTHER_TELEPORT || (client->edict->client->ps.pmove.pm_flags & PMF_TIME_TELEPORT))
+		if (client->edict->s.event == EV_PLAYER_TELEPORT
+			|| client->edict->s.event == EV_OTHER_TELEPORT
+			|| (client->edict->client && (client->edict->client->ps.pmove.pm_flags & PMF_TIME_TELEPORT)))
 			client->antilag_history[client->antilag_head].time = 0;
-		
+
 		client->antilag_head++;
 		if (client->antilag_head >= NUM_ANTILAG_HISTORY)
 			client->antilag_head = 0;
@@ -36,21 +62,25 @@ void AntiLag_Update()
 	}
 }
 
-static void TimeShiftLerp(float frac, vec3_t start, vec3_t end, vec3_t result)
+static void TimeShiftLerp(float frac, const vec3_t start, const vec3_t end, vec3_t result)
 {
 	result[0] = start[0] + frac * (end[0] - start[0]);
 	result[1] = start[1] + frac * (end[1] - start[1]);
 	result[2] = start[2] + frac * (end[2] - start[2]);
 }
 
-static void TimeShiftClient(client_t *client, int time)
+static void TimeShiftClientVirtual(client_t *client, uint32 time, uint32 live_time, antilag_virtual_t *v)
 {
 	int j, k;
+	const antilag_state_t *head_rec;
+
+	v->active = true;
+	v->hidden = false;
 
 	// find two entries in the history whose times sandwich "time"
-	// assumes no two adjacent records have the same timestamp
 	j = k = client->antilag_head;
-	do {
+	do
+	{
 		if (client->antilag_history[j].time <= time)
 			break;
 
@@ -61,102 +91,157 @@ static void TimeShiftClient(client_t *client, int time)
 	}
 	while (j != client->antilag_head);
 
-	// save the current origin and bounding box
-	VectorCopy(client->edict->mins, client->antilag_saved.mins);
-	VectorCopy(client->edict->maxs, client->antilag_saved.maxs);
-	VectorCopy(client->edict->s.origin, client->antilag_saved.origin);
-	client->antilag_saved.time = sv.time;
-
-	// if they didn't exist at the time then remove them from world so they don't get hit
+	// if they didn't exist (or teleported/unlinked) at the time, hide them from trace
 	if (!client->antilag_history[j].time)
 	{
-		SV_UnlinkEdict(client->edict);
+		v->hidden = true;
 		return;
 	}
 
-	// if we got past the first iteration and haven't wrapped back to the head, we've
-	// sandwiched, so we shift the client's position back to where he was at "time"
-	if (j != k && j != client->antilag_head)
+	head_rec = &client->antilag_history[client->antilag_head];
+
+	if (j == k && j == client->antilag_head && time > head_rec->time)
 	{
-		float	frac = (float)(time - client->antilag_history[j].time) /
-			(client->antilag_history[k].time - client->antilag_history[j].time);
+		// live-head interpolation between newest history entry and live inter-tick position
+		int dt = (int)(live_time - head_rec->time);
+		if (dt > 0)
+		{
+			float frac = (float)(time - head_rec->time) / (float)dt;
+			if (frac < 0.0f)
+				frac = 0.0f;
+			else if (frac > 1.0f)
+				frac = 1.0f;
 
-		// interpolate between the two origins to give position at time index "time"
-		TimeShiftLerp(frac, client->antilag_history[j].origin, client->antilag_history[k].origin, client->edict->s.origin);
+			TimeShiftLerp(frac, head_rec->origin, client->edict->s.origin, v->origin);
+			TimeShiftLerp(frac, head_rec->mins, client->edict->mins, v->mins);
+			TimeShiftLerp(frac, head_rec->maxs, client->edict->maxs, v->maxs);
+		}
+		else
+		{
+			VectorCopy(client->edict->s.origin, v->origin);
+			VectorCopy(client->edict->mins, v->mins);
+			VectorCopy(client->edict->maxs, v->maxs);
+		}
+	}
+	else if (j != k && j != client->antilag_head)
+	{
+		int dt = (int)(client->antilag_history[k].time - client->antilag_history[j].time);
+		if (dt > 0)
+		{
+			float frac = (float)(time - client->antilag_history[j].time) / (float)dt;
+			if (frac < 0.0f)
+				frac = 0.0f;
+			else if (frac > 1.0f)
+				frac = 1.0f;
 
-		// lerp these too, just for fun (and ducking)
-		TimeShiftLerp(frac, client->antilag_history[j].mins, client->antilag_history[k].mins, client->edict->mins);
-		TimeShiftLerp(frac, client->antilag_history[j].maxs, client->antilag_history[k].maxs, client->edict->maxs);
+			// interpolate between the two origins to give position at time index "time"
+			TimeShiftLerp(frac, client->antilag_history[j].origin, client->antilag_history[k].origin, v->origin);
+
+			// lerp these too, just for fun (and ducking)
+			TimeShiftLerp(frac, client->antilag_history[j].mins, client->antilag_history[k].mins, v->mins);
+			TimeShiftLerp(frac, client->antilag_history[j].maxs, client->antilag_history[k].maxs, v->maxs);
+		}
+		else
+		{
+			VectorCopy(client->antilag_history[k].origin, v->origin);
+			VectorCopy(client->antilag_history[k].mins, v->mins);
+			VectorCopy(client->antilag_history[k].maxs, v->maxs);
+		}
 	}
 	else
 	{
 		// otherwise use the closest that we have (may be latest or earliest)
-		VectorCopy(client->antilag_history[k].origin, client->edict->s.origin);
-		VectorCopy(client->antilag_history[k].mins, client->edict->mins);
-		VectorCopy(client->antilag_history[k].maxs, client->edict->maxs);
+		if (!client->antilag_history[k].time)
+		{
+			v->hidden = true;
+			return;
+		}
+		VectorCopy(client->antilag_history[k].origin, v->origin);
+		VectorCopy(client->antilag_history[k].mins, v->mins);
+		VectorCopy(client->antilag_history[k].maxs, v->maxs);
 	}
 
-	// don't go through solid obstacles
-/*	if (!VectorCompare(client->antilag_saved.origin, client->edict->s.origin))
-	{
-		trace_t tr = SV_Trace(client->antilag_saved.origin, client->edict->mins, client->edict->maxs, client->edict->s.origin, NULL, MASK_SOLID);
-Com_DPrintf("tr %f\n", tr.fraction);
-		VectorCopy(tr.endpos, client->edict->s.origin);
-	}*/
-
-	SV_LinkEdict(client->edict);
+	// compute virtual absmin/absmax matching SV_LinkEdict's +/-1 padding
+	VectorAdd(v->origin, v->mins, v->absmin);
+	VectorAdd(v->origin, v->maxs, v->absmax);
+	v->absmin[0] -= 1.0f;
+	v->absmin[1] -= 1.0f;
+	v->absmin[2] -= 1.0f;
+	v->absmax[0] += 1.0f;
+	v->absmax[1] += 1.0f;
+	v->absmax[2] += 1.0f;
 }
 
 void AntiLag_Start(edict_t *ent, qboolean useping)
 {
-	int i, limit, time;
-	client_t *client;
+	int i, limit, time, sfps, cfps, tick_ms, elapsed;
+	uint32 now_time, live_time;
+	client_t *attacker, *client;
 
-	client = &svs.clients[ent->s.number - 1];
-	if (!client->antilag_time) // a bot?
+	antilag_virtual_active = false;
+
+	if (!ent || ent->s.number < 1 || ent->s.number > maxclients->intvalue)
 		return;
+
+	attacker = &svs.clients[ent->s.number - 1];
+	if (!attacker->antilag_time) // a bot?
+		return;
+
+	sfps = sv_fps->intvalue > 0 ? sv_fps->intvalue : 10;
+	tick_ms = 1000 / sfps;
+	if (tick_ms < 1)
+		tick_ms = 1;
+
+	// unify antilag time domain on sv.time (matching AntiLag_Update & SV_ClientThink)
+	now_time = sv.time;
+	elapsed = svs.realtime - ((int)now_time - tick_ms);
+	if (elapsed < 0)
+		elapsed = 0;
+	else if (elapsed > tick_ms)
+		elapsed = tick_ms;
+	live_time = now_time + (uint32)elapsed;
 
 	// get time of client's shot (within limit)
 	if (useping)
-		time = svs.realtime - (client->ping + 1000 / client->settings[CLSET_FPS]);
+	{
+		cfps = (int)attacker->settings[CLSET_FPS];
+		if (cfps <= 0)
+			cfps = sfps;
+		time = (int)now_time - (attacker->ping + 1000 / cfps);
+	}
 	else
-		time = client->antilag_time;
-	limit = sv_antilag->intvalue > 1 ? sv_antilag->intvalue : 500;
-	if (time < svs.realtime - limit)
-		time = svs.realtime - limit;
+		time = attacker->antilag_time;
 
-	// move everyone else (hittable) to where they were at that time
+	limit = sv_antilag->intvalue > 1 ? sv_antilag->intvalue : 500;
+	if (time < (int)now_time - limit)
+		time = (int)now_time - limit;
+	if (time < 1)
+		time = 1;
+
+	// compute virtual rewound positions for everyone else (hittable) with zero SV_LinkEdict calls
 	for (i = 0; i < maxclients->intvalue; i++)
 	{
+		antilag_virtual[i].active = false;
+		antilag_virtual[i].hidden = false;
+
 		client = &svs.clients[i];
-		if (client->edict != ent && client->edict->area.prev)
-			TimeShiftClient(client, time);
+		if (client->edict && client->edict != ent && client->edict->area.prev)
+			TimeShiftClientVirtual(client, (uint32)time, live_time, &antilag_virtual[i]);
 	}
+
+	antilag_virtual_active = true;
 }
 
 void AntiLag_Finish(trace_t *tr)
 {
-	int i;
-	client_t *client;
-
 	VectorClear(sv.antilag_lastdelta);
 
-	for (i = 0; i < maxclients->intvalue; i++)
+	if (antilag_virtual_active && tr && tr->ent && tr->ent->s.number > 0 && tr->ent->s.number <= maxclients->intvalue)
 	{
-		client = &svs.clients[i];
-		if (client->antilag_saved.time != sv.time)
-			continue;
-
-		// if a client was hit, save the delta-position for blood
-		if (tr && tr->ent == client->edict)
-			VectorSubtract(client->antilag_saved.origin, client->edict->s.origin, sv.antilag_lastdelta);
-
-		// move them back
-		VectorCopy(client->antilag_saved.mins, client->edict->mins);
-		VectorCopy(client->antilag_saved.maxs, client->edict->maxs);
-		VectorCopy(client->antilag_saved.origin, client->edict->s.origin);
-		SV_LinkEdict(client->edict);
-
-		client->antilag_saved.time = 0;
+		const antilag_virtual_t *v = &antilag_virtual[tr->ent->s.number - 1];
+		if (v->active && !v->hidden)
+			VectorSubtract(tr->ent->s.origin, v->origin, sv.antilag_lastdelta);
 	}
+
+	antilag_virtual_active = false;
 }

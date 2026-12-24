@@ -97,6 +97,7 @@
     <ClInclude Include="game\q_shared.h" />
     <ClInclude Include="qcommon\qcommon.h" />
     <ClInclude Include="server\server.h" />
+    <ClInclude Include="server\sv_perf.h" />
     <ClInclude Include="zlib\zlib.h" />
   </ItemGroup>
   <ItemGroup>

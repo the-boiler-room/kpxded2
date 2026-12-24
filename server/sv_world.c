@@ -679,6 +679,7 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 	trace_t		trace;
 	int			headnode;
 	float		*angles;
+	qboolean	antilag_active = AntiLag_IsActive ();
 
 	num = SV_AreaEdicts (clip->boxmins, clip->boxmaxs, touchlist
 		, MAX_EDICTS, AREA_SOLID);
@@ -694,6 +695,12 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 			continue;
 		if (clip->trace.allsolid)
 			return;
+		if (antilag_active && touch->s.number > 0 && touch->s.number <= maxclients->intvalue)
+		{
+			const antilag_virtual_t *v = AntiLag_GetVirtualClient (touch->s.number - 1);
+			if (v && v->active)
+				continue;	// tested below against virtual rewound bounds
+		}
 		if (clip->passedict)
 		{
 		 	if (touch->owner == clip->passedict)
@@ -735,6 +742,81 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 		}
 		else if (trace.startsolid)
 			clip->trace.startsolid = true;
+	}
+
+	// test virtually rewound clients without SV_LinkEdict thrashing
+	if (antilag_active)
+	{
+		for (i = 0; i < maxclients->intvalue; i++)
+		{
+			const antilag_virtual_t *v = AntiLag_GetVirtualClient (i);
+			if (!v || !v->active || v->hidden)
+				continue;
+
+			touch = svs.clients[i].edict;
+			if (!touch || touch->solid == SOLID_NOT)
+				continue;
+			if (touch == clip->passedict)
+				continue;
+			if (clip->trace.allsolid)
+				return;
+			if (clip->passedict)
+			{
+				if (touch->owner == clip->passedict)
+					continue;
+				if (clip->passedict->owner == touch)
+					continue;
+			}
+			if ( !(clip->contentmask & CONTENTS_DEADMONSTER)
+			&& (touch->svflags & SVF_DEADMONSTER) )
+				continue;
+
+			// broadphase AABB reject against virtual rewound bounds
+			if (v->absmin[0] > clip->boxmaxs[0]
+			|| v->absmin[1] > clip->boxmaxs[1]
+			|| v->absmin[2] > clip->boxmaxs[2]
+			|| v->absmax[0] < clip->boxmins[0]
+			|| v->absmax[1] < clip->boxmins[1]
+			|| v->absmax[2] < clip->boxmins[2])
+				continue;
+
+			if (touch->solid == SOLID_BSP)
+			{
+				headnode = SV_HullForEntity (touch);
+				angles = touch->s.angles;
+			}
+			else
+			{
+				if (!(clip->contentmask & CONTENTS_MONSTER))
+					continue;
+				headnode = CM_HeadnodeForBox (v->mins, v->maxs);
+				angles = vec3_origin;
+			}
+
+			if (touch->svflags & SVF_MONSTER)
+				trace = CM_TransformedBoxTrace (clip->start, clip->end,
+					clip->mins2, clip->maxs2, headnode, clip->contentmask,
+					(vec_t *)v->origin, angles);
+			else
+				trace = CM_TransformedBoxTrace (clip->start, clip->end,
+					clip->mins, clip->maxs, headnode, clip->contentmask,
+					(vec_t *)v->origin, angles);
+
+			if (trace.allsolid || trace.startsolid ||
+			trace.fraction < clip->trace.fraction)
+			{
+				trace.ent = touch;
+				if (clip->trace.startsolid)
+				{
+					clip->trace = trace;
+					clip->trace.startsolid = true;
+				}
+				else
+					clip->trace = trace;
+			}
+			else if (trace.startsolid)
+				clip->trace.startsolid = true;
+		}
 	}
 }
 
@@ -863,6 +945,7 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	antilag = sv_antilag->intvalue // antilag enabled
 		&& (contentmask & MASK_SHOT) == MASK_SHOT // probably tracing a shot
 		&& passedict && passedict->s.number > 0 && passedict->s.number <= maxclients->intvalue // for a client
+		&& (!sv_thinking_client || passedict == sv_thinking_client->edict) // prevent victim-ping rewind in MDX_HitCheck
 		&& !(passedict->svflags & SVF_DEADMONSTER) // they aren't dead (skip bloodpool traces)
 		&& VectorCompare(maxs, vec3_origin); // no volume (skip flashlight traces)
 	if (antilag)

@@ -440,13 +440,18 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 		}
 	}
 	// MH: undo antilag move for blood (unless in eyecam) so it's seen at victim's current position
-	else if (next->data[0] == svc_temp_entity && sv.antilag_lastclient && !VectorCompare(sv.antilag_lastdelta, vec3_origin)
-		&& !((svs.game_features & GMF_CLIENTNUM) && cl->edict->client->clientNum == sv.antilag_lastclient - 1 && sv_antilagspec->intvalue))
+	// Restrict strictly to TE_BLOOD (never corrupt other svc_temp_entity payload layouts)
+	else if (next->data[0] == svc_temp_entity && next->cursize >= 8
+		&& next->data[1] == TE_BLOOD
+		&& sv.antilag_lastclient && !VectorCompare(sv.antilag_lastdelta, vec3_origin)
+		&& !((svs.game_features & GMF_CLIENTNUM) && cl->edict && cl->edict->client && cl->edict->client->clientNum == sv.antilag_lastclient - 1 && sv_antilagspec->intvalue))
 	{
-		short *pos = (short*)(next->data + 2);
-		pos[0] += sv.antilag_lastdelta[0] * 8;
-		pos[1] += sv.antilag_lastdelta[1] * 8;
-		pos[2] += sv.antilag_lastdelta[2] * 8;
+		int16 pos[3];
+		memcpy(pos, next->data + 2, sizeof(pos));
+		pos[0] = (int16)(pos[0] + (int)(sv.antilag_lastdelta[0] * 8.0f));
+		pos[1] = (int16)(pos[1] + (int)(sv.antilag_lastdelta[1] * 8.0f));
+		pos[2] = (int16)(pos[2] + (int)(sv.antilag_lastdelta[2] * 8.0f));
+		memcpy(next->data + 2, pos, sizeof(pos));
 	}
 }
 

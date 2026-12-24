@@ -1921,6 +1921,18 @@ void SV_BuildClientFrame (client_t *client)
 
 		*state = ent->s;
 
+		// apply virtual eyecam antilag origin (or skip hidden) without SV_LinkEdict
+		if (e <= maxclients->intvalue && AntiLag_IsActive())
+		{
+			const antilag_virtual_t *v = AntiLag_GetVirtualClient(e - 1);
+			if (v && v->active)
+			{
+				if (v->hidden)
+					continue;
+				FastVectorCopy(v->origin, state->origin);
+			}
+		}
+
 		// *********** NiceAss Start ************
 		if (!visible)
 		{
