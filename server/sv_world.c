@@ -1042,9 +1042,16 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	qboolean	antilag;
 	qboolean	in_scope = AntiLagExt_InFireScope ();
 
-	// MH: reset antilag trace info (preserve inside GMF_KPX_ANTILAG_SCOPE across MDX_HitCheck)
-	if (!in_scope)
+	// MH: reset antilag trace info on new non-scoped shot traces only (preserve across
+	// GMF_KPX_ANTILAG_SCOPE MDX_HitCheck and across non-MASK_SHOT helper traces such as
+	// victim AI cover probes inside T_Damage before TE_BLOOD / TE_SPLASH is multicast).
+	if (!in_scope
+		&& (contentmask & MASK_SHOT) == MASK_SHOT
+		&& (!sv_thinking_client || !passedict || passedict == sv_thinking_client->edict))
+	{
 		sv.antilag_lastclient = 0;
+		VectorClear (sv.antilag_lastdelta);
+	}
 
 	if (!mins)
 		mins = vec3_origin;

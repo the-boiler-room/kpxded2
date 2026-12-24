@@ -391,11 +391,20 @@ static void Test_MdxScopeAndMovingBmodels (void)
 		AntiLagExt_RecordScopeHit (&tr_hit, &edicts[1]);
 	}
 
-	/* Inside scope: virtual bounds match rewound victim, teleported client 2 hidden at t=3850 */
+	/* Inside scope: virtual bounds match rewound victim across ALL 3 axes (absmin & absmax!),
+	 * catching any compiler SLP miscompilation of origin + maxs + 1.0f (e.g. absmax[1] == 1.0f). */
 	{
 		const antilag_virtual_t *sv1 = AntiLagExt_GetScopeClient (1);
 		CHECK (sv1 != NULL && sv1->active && !sv1->hidden);
 		CHECK (NearF (sv1->origin[0], 1560.0f, 0.1f));
+		CHECK (NearF (sv1->origin[1], 200.0f, 0.1f));
+		CHECK (NearF (sv1->origin[2], 0.0f, 0.1f));
+		CHECK (NearF (sv1->absmin[0], 1560.0f - 16.0f - 1.0f, 0.1f));
+		CHECK (NearF (sv1->absmin[1], 200.0f - 16.0f - 1.0f, 0.1f));
+		CHECK (NearF (sv1->absmin[2], 0.0f - 24.0f - 1.0f, 0.1f));
+		CHECK (NearF (sv1->absmax[0], 1560.0f + 16.0f + 1.0f, 0.1f));
+		CHECK (NearF (sv1->absmax[1], 200.0f + 16.0f + 1.0f, 0.1f));
+		CHECK (NearF (sv1->absmax[2], 0.0f + 48.0f + 1.0f, 0.1f));
 	}
 
 	/* Inside scope: ONLY moving bmodel 85 is virtually rewound; 80 static brushes (incl. non-zero origin!) consume 0 slots */
@@ -871,11 +880,130 @@ static void Test_PmoveRulesParity (void)
 	PM_SetRulesMask (saved_mask);
 }
 
+/*
+==============================================================================
+6. ALL-OCTANT VIRTUAL AABB PARITY (AntiLagExt_BeginFireScope + AntiLag_Start)
+   Regression for MSVC 19.51 /O2 /arch:SSE2 SLP vectorizer miscompiling
+   scope_virtual[i].absmax[1] to 1.0f, breaking all y>=0, dy>=0 hitreg.
+==============================================================================
+*/
+static void Test_VirtualBoundsAllOctants (void)
+{
+	static edict_t		edicts[16];
+	static client_t		clients[16];
+	static game_export_t gexp;
+	static const float	coords[8][3] = {
+		{  380.5f,  1451.2f,  280.1f }, /* +X +Y +Z (kpdm1 street) */
+		{ -1325.0f, 2321.5f,   24.1f }, /* -X +Y +Z (kpdm1 e12 miss) */
+		{   -12.0f,   43.2f,   24.1f }, /* -X +Y +Z (tf2018 sf=5698 point-blank) */
+		{   229.8f,  389.0f,  -64.0f }, /* +X +Y -Z */
+		{   159.2f, -379.4f,   24.1f }, /* +X -Y +Z */
+		{  -240.0f, -512.5f,   24.1f }, /* -X -Y +Z */
+		{   310.0f, -120.0f, -180.0f }, /* +X -Y -Z */
+		{  -450.5f, -980.25f,-210.5f }  /* -X -Y -Z */
+	};
+	int o, axis, dir, tick;
+
+	memset (edicts, 0, sizeof(edicts));
+	memset (clients, 0, sizeof(clients));
+	memset (&gexp, 0, sizeof(gexp));
+	gexp.edicts = edicts;
+	gexp.edict_size = (int)sizeof(edict_t);
+	gexp.num_edicts = 16;
+	ge = &gexp;
+
+	svs.clients = clients;
+	cvar_maxclients_val.intvalue = 16;
+	cvar_sv_fps_val.intvalue = 40;
+	cvar_sv_antilag_val.intvalue = 1;
+	AntiLag_ResetAll ();
+
+	for (o = 0; o < 10; o++)
+	{
+		edicts[o + 1].inuse = true;
+		edicts[o + 1].s.number = o + 1;
+		edicts[o + 1].solid = SOLID_BBOX;
+		edicts[o + 1].area.prev = &edicts[o + 1].area;
+		edicts[o + 1].mins[0] = -16.0f; edicts[o + 1].mins[1] = -16.0f; edicts[o + 1].mins[2] = -24.0f;
+		edicts[o + 1].maxs[0] =  16.0f; edicts[o + 1].maxs[1] =  16.0f; edicts[o + 1].maxs[2] =  48.0f;
+		clients[o].edict = &edicts[o + 1];
+	}
+
+	for (o = 0; o < 8; o++)
+	{
+		edicts[o + 2].s.origin[0] = coords[o][0];
+		edicts[o + 2].s.origin[1] = coords[o][1];
+		edicts[o + 2].s.origin[2] = coords[o][2];
+	}
+
+	for (tick = 1; tick <= 12; tick++)
+	{
+		sv.time = (unsigned)(tick * 25);
+		svs.realtime = (int)sv.time;
+		AntiLag_Update ();
+	}
+
+	clients[0].antilag_time = 200; /* 100ms rewind from t=300 */
+	sv_thinking_client = &clients[0];
+
+	/* 1. Fire-scope virtual bounds (AntiLagExt_BeginFireScope) */
+	CHECK (AntiLagExt_BeginFireScope (&edicts[1], false));
+	for (o = 0; o < 8; o++)
+	{
+		const antilag_virtual_t *v = AntiLagExt_GetScopeClient (o + 1);
+		CHECK (v != NULL && v->active && !v->hidden);
+		for (axis = 0; axis < 3; axis++)
+		{
+			CHECK (NearF (v->origin[axis], coords[o][axis], 0.01f));
+			CHECK (NearF (v->absmin[axis], coords[o][axis] + edicts[o + 2].mins[axis] - 1.0f, 0.01f));
+			CHECK (NearF (v->absmax[axis], coords[o][axis] + edicts[o + 2].maxs[axis] + 1.0f, 0.01f));
+		}
+		/* Simulate SV_ClipMoveToEntities broadphase ray AABB test from all 6 directions (+/-X, +/-Y, +/-Z) */
+		for (axis = 0; axis < 3; axis++)
+		{
+			for (dir = -1; dir <= 1; dir += 2)
+			{
+				vec3_t st, en, bmin, bmax;
+				int k;
+				VectorCopy (coords[o], st);
+				VectorCopy (coords[o], en);
+				st[axis] -= (float)dir * 120.0f;
+				en[axis] += (float)dir * 4096.0f;
+				for (k = 0; k < 3; k++)
+				{
+					bmin[k] = (en[k] > st[k] ? st[k] : en[k]) - 1.0f;
+					bmax[k] = (en[k] > st[k] ? en[k] : st[k]) + 1.0f;
+				}
+				CHECK (!(v->absmin[0] > bmax[0] || v->absmin[1] > bmax[1] || v->absmin[2] > bmax[2]
+					|| v->absmax[0] < bmin[0] || v->absmax[1] < bmin[1] || v->absmax[2] < bmin[2]));
+			}
+		}
+	}
+	AntiLagExt_EndFireScope ();
+
+	/* 2. Legacy non-scoped virtual bounds (AntiLag_Start) */
+	AntiLag_Start (&edicts[1], false);
+	CHECK (AntiLag_IsActive ());
+	for (o = 0; o < 8; o++)
+	{
+		const antilag_virtual_t *v = AntiLag_GetVirtualClient (o + 1);
+		CHECK (v != NULL && v->active && !v->hidden);
+		for (axis = 0; axis < 3; axis++)
+		{
+			CHECK (NearF (v->absmin[axis], coords[o][axis] + edicts[o + 2].mins[axis] - 1.0f, 0.01f));
+			CHECK (NearF (v->absmax[axis], coords[o][axis] + edicts[o + 2].maxs[axis] + 1.0f, 0.01f));
+		}
+	}
+	AntiLag_Finish (NULL);
+	sv_thinking_client = NULL;
+}
+
 int main (void)
 {
 	InitStubCvars ();
 
 	Test_MdxScopeAndMovingBmodels ();
+	Test_VirtualBoundsAllOctants ();
 	Test_CoverGrace ();
 	Test_HttpDL ();
 	Test_PmoveRulesParity ();

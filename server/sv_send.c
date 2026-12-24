@@ -478,37 +478,57 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 		}
 	}
 	// Step 7 codec temp-entity translation (e.g. TE_SPLASH SPLASH_ARMOR 8 -> SPLASH_SPARKS 1 for legacy)
-	// plus MH antilag shift strictly on TE_BLOOD (supporting both P32 int16 and P33 int32 coords)
+	// plus MH antilag shift on TE_BLOOD and KPX armor-hit TE_SPLASH (supporting P32 int16 and P33 int32 coords)
 	else if (next->data[0] == svc_temp_entity)
 	{
 		const sv_codec_t *codec = SV_Codec_ForClient (cl);
+		qboolean wide_pos = (sv.kpx_active || cl->protocol == PROTOCOL_KPX) ? true : false;
+		qboolean shift_te = false;
+		int pos_ofs = 0;
+
+		if (next->data[1] == TE_BLOOD)
+		{
+			shift_te = true;
+			pos_ofs = 2;
+		}
+		else if (next->data[1] == TE_SPLASH)
+		{
+			/* Check KPX_SPLASH_ARMOR before translate_temp_entity remaps it for legacy clients. */
+			int type_ofs = wide_pos ? 16 : 10;
+			if (next->cursize > type_ofs && next->data[type_ofs] == KPX_SPLASH_ARMOR)
+			{
+				shift_te = true;
+				pos_ofs = 3;
+			}
+		}
+
 		if (codec->translate_temp_entity)
 			codec->translate_temp_entity (cl, next->data, next->cursize);
 
-		if (next->data[1] == TE_BLOOD
+		if (shift_te
 			&& sv.antilag_lastclient && !VectorCompare(sv.antilag_lastdelta, vec3_origin)
 			&& !((svs.game_features & GMF_CLIENTNUM) && cl->edict && cl->edict->client && cl->edict->client->clientNum == sv.antilag_lastclient - 1 && sv_antilagspec->intvalue))
 		{
-			if (cl->protocol == PROTOCOL_KPX)
+			if (wide_pos)
 			{
-				if (next->cursize >= 14)
+				if (next->cursize >= pos_ofs + 12)
 				{
 					int32 pos[3];
-					memcpy(pos, next->data + 2, sizeof(pos));
+					memcpy(pos, next->data + pos_ofs, sizeof(pos));
 					pos[0] += (int32)(sv.antilag_lastdelta[0] * 8.0f);
 					pos[1] += (int32)(sv.antilag_lastdelta[1] * 8.0f);
 					pos[2] += (int32)(sv.antilag_lastdelta[2] * 8.0f);
-					memcpy(next->data + 2, pos, sizeof(pos));
+					memcpy(next->data + pos_ofs, pos, sizeof(pos));
 				}
 			}
-			else if (next->cursize >= 8)
+			else if (next->cursize >= pos_ofs + 6)
 			{
 				int16 pos[3];
-				memcpy(pos, next->data + 2, sizeof(pos));
+				memcpy(pos, next->data + pos_ofs, sizeof(pos));
 				pos[0] = (int16)(pos[0] + (int)(sv.antilag_lastdelta[0] * 8.0f));
 				pos[1] = (int16)(pos[1] + (int)(sv.antilag_lastdelta[1] * 8.0f));
 				pos[2] = (int16)(pos[2] + (int)(sv.antilag_lastdelta[2] * 8.0f));
-				memcpy(next->data + 2, pos, sizeof(pos));
+				memcpy(next->data + pos_ofs, pos, sizeof(pos));
 			}
 		}
 	}

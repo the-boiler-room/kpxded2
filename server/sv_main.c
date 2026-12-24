@@ -3547,6 +3547,8 @@ static void SV_RunGameFrame (void)
 		ge->RunFrame ();
 		if (AntiLagExt_InFireScope ())
 			AntiLagExt_EndFireScope ();
+		sv.antilag_lastclient = 0;
+		VectorClear (sv.antilag_lastdelta);
 
 		if (MSG_GetLength())
 		{

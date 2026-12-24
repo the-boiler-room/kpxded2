@@ -744,19 +744,19 @@ qboolean AntiLagExt_BeginFireScope (edict_t *attacker, qboolean useping)
 		VectorCopy (rewound.maxs, e->maxs);
 		e->s.frame = rewound.frame;
 
-		/* Populate virtual AABB for SV_ClipMoveToEntities */
+		/* Populate virtual AABB for SV_ClipMoveToEntities using single-assignment
+		 * expressions (avoids MSVC 19.51 /O2 /arch:SSE2 SLP vectorizer miscompilation
+		 * on VectorAdd followed by in-place += 1.0f that corrupted absmax[1] to 1.0f). */
 		scope_virtual[i].hidden = false;
 		VectorCopy (rewound.origin, scope_virtual[i].origin);
 		VectorCopy (rewound.mins, scope_virtual[i].mins);
 		VectorCopy (rewound.maxs, scope_virtual[i].maxs);
-		VectorAdd (rewound.origin, rewound.mins, scope_virtual[i].absmin);
-		VectorAdd (rewound.origin, rewound.maxs, scope_virtual[i].absmax);
-		scope_virtual[i].absmin[0] -= 1.0f;
-		scope_virtual[i].absmin[1] -= 1.0f;
-		scope_virtual[i].absmin[2] -= 1.0f;
-		scope_virtual[i].absmax[0] += 1.0f;
-		scope_virtual[i].absmax[1] += 1.0f;
-		scope_virtual[i].absmax[2] += 1.0f;
+		scope_virtual[i].absmin[0] = rewound.origin[0] + rewound.mins[0] - 1.0f;
+		scope_virtual[i].absmin[1] = rewound.origin[1] + rewound.mins[1] - 1.0f;
+		scope_virtual[i].absmin[2] = rewound.origin[2] + rewound.mins[2] - 1.0f;
+		scope_virtual[i].absmax[0] = rewound.origin[0] + rewound.maxs[0] + 1.0f;
+		scope_virtual[i].absmax[1] = rewound.origin[1] + rewound.maxs[1] + 1.0f;
+		scope_virtual[i].absmax[2] = rewound.origin[2] + rewound.maxs[2] + 1.0f;
 	}
 
 	AntiLagExt_RewindBmodels ((uint32)target_time, live_time);
