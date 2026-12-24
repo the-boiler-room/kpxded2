@@ -2610,7 +2610,6 @@ static void SV_BeginDownload_f(void)
 
 	if (!valid)
 	{
-invalid:
 		Com_DPrintf ("Refusing to download %s to %s\n", name, sv_client->name);
 		if (strncmp(name, "maps/", 5) == 0 && !(allow_download_maps->intvalue & DL_UDP))
 		{
@@ -2955,9 +2954,11 @@ static void SV_ShowServerinfo_f (void)
 
 static void SV_ClientServerinfo_f (void)
 {
+#if !KINGPIN
 	const char	*strafejump_msg;
 	const char	*optimize_msg;
 	int			maxLen;
+#endif
 	int			sfps;
 	unsigned long cfps;
 

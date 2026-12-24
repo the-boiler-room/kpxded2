@@ -128,6 +128,12 @@ qboolean	SV_Codec_TranslateKPXKillerToPlain (const char *msg, char *out, size_t 
 qboolean	SV_Legacy_ParseStealthDoorPatch (const char *patch_str, int *entnum, int *channel, int *sound_idx, float *volume, float *attenuation, int *offset_ms);
 qboolean	SV_Legacy_ParseAutoBalPatch (const char *patch_str, int *team_num, char *team_name, size_t team_name_size);
 
+/* KPX v1 synced server-option registry (owned by sv_codec_kpx1.c) */
+#define KPX_SYNC_OPT_MAX			128
+int			SV_KPXSyncOptCount (void);
+const char	*SV_KPXSyncOptName (int index);
+const char	*SV_KPXSyncOptDefault (int index);
+
 /* Per-tick canonical entity prep cache (implemented in sv_ents.c) */
 void		SV_PrepareTickEntities (void);
 void		SV_PurgeTickEntities (void);

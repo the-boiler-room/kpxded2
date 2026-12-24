@@ -503,7 +503,6 @@ void Com_Error (int code, const char *fmt, ...)
 	}
 	else if (code == ERR_DROP || code == ERR_GAME || code == ERR_NET || code == ERR_HARD)
 	{
-		int	state = Com_ServerState() == ss_dead ? 0 : 1;
 		Com_Printf ("********************\nERROR: %s\n********************\n", LOG_GENERAL, msg);
 #ifndef NO_SERVER
 		SV_Shutdown (va("Server exited: %s\n", msg), false, false);

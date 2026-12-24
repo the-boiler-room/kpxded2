@@ -2522,7 +2522,7 @@ static qboolean FS_StatLocalPath (const char *ospath, unsigned int *out_size, un
 FS_StatBsp
 
 Lightweight size + mtime lookup for maps/<bspname>.bsp matching FS_FOpenFile search order
-(including loose maps/*.bsp override over .pak entries in the same gamedir_rank)
+(including loose maps/<name>.bsp override over .pak entries in the same gamedir_rank)
 without opening or reading loose BSP files.
 ===========
 */

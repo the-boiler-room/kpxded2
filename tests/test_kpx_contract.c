@@ -1,0 +1,836 @@
+/*
+Copyright (C) 2026 The KPX contributors
+
+This program is free software; you can redistribute it and/or
+modify it under the terms of the GNU General Public License
+as published by the Free Software Foundation; either version 2
+of the License, or (at your option) any later version.
+*/
+/*
+ * tests/test_kpx_contract.c -- Phase B contract verification suite for kpxded2:
+ *   1. kpx_sync_opts[] lockstep with KPX client kp_features.c (all 48 KP_SYNC_SERVER_OPT + VR/Xmas/JoyBots)
+ *   2. Step 7 vanilla killer health+armor strictly in PRINT_MEDIUM (0 svc_centerprint!) + KPX token translation
+ *   3. Step 7 TE_SPLASH(8) -> SPLASH_SPARKS(1) fallback for legacy codecs
+ *   4. Step 7 RF2 high-bit (16..31) stripping, keep_team_outline gating, and U_SCALE clamp
+ *   5. Carbon #19 ABI rule: version prefix starts with "kpded "
+ *   6. Per-map P32 (2048 edicts) vs P33 (16384 edicts), KPX_P33_CLIENT_ENTITIES=8192 (pow2),
+ *      visible entity caps (512 vs 192 vs 128), and IBSP >2MB lightmap compat (stock vs MH/SilentDuck)
+ *   7. 12-server near-free idle: SV_ShouldEnterAutoIdle 10s boot / 65s post-human-disconnect grace
+ *      + uint32 wraparound + CM_PurgeVisCache() drops cache to 0 bytes
+ *   8. #14 Netchan fragment hardening: truncated header, uint32 overflow, >64 frags cap, 5s stale reset
+ *   9. Step 7 layout clamp (1024B), dlconfigstrings (.ogg/.mp3/@moddir), stealth-door svc_sound fallback,
+ *      auto-balance PRINT_HIGH notice, sv_autorecord float semantics, and SV_Codec_SelectForClient matrix
+ */
+#include "../server/server.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_checks = 0;
+static int g_fails = 0;
+
+#define CHECK(cond, msg) do { \
+	g_checks++; \
+	if (!(cond)) { \
+		g_fails++; \
+		fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+	} \
+} while (0)
+
+/*
+==============================================================================
+MINIMAL ENGINE STUBS FOR STANDALONE LINKING
+==============================================================================
+*/
+server_static_t	svs;
+server_t		sv;
+game_export_t	*ge = NULL;
+unsigned int	curtime = 1000u;
+
+static cvar_t	s_zero_cvar   = { "zero", "0", NULL, 0, false, 0.0f, NULL, NULL, 0, NULL };
+static cvar_t	s_qport_cvar  = { "qport", "1234", NULL, 0, false, 1234.0f, NULL, NULL, 1234, NULL };
+static cvar_t	s_maxcl_cvar  = { "maxclients", "32", NULL, 0, false, 32.0f, NULL, NULL, 32, NULL };
+static cvar_t	s_svfps_cvar  = { "sv_fps", "40", NULL, 0, false, 40.0f, NULL, NULL, 40, NULL };
+static cvar_t	s_maxmsg_cvar = { "net_maxmsglen", "1390", NULL, 0, false, 1390.0f, NULL, NULL, 1390, NULL };
+static cvar_t	s_extworld    = { "kp_extlimits_world", "0", NULL, 0, false, 0.0f, NULL, NULL, 0, NULL };
+static cvar_t	s_extgame     = { "kp_extlimits_game", "0", NULL, 0, false, 0.0f, NULL, NULL, 0, NULL };
+static cvar_t	s_noareas     = { "map_noareas", "0", NULL, 0, false, 0.0f, NULL, NULL, 0, NULL };
+static cvar_t	s_flushmap    = { "flushmap", "1", NULL, 0, false, 1.0f, NULL, NULL, 1, NULL };
+
+cvar_t	*maxclients = &s_maxcl_cvar;
+cvar_t	*sv_fps = &s_svfps_cvar;
+cvar_t	*sv_gamedebug = &s_zero_cvar;
+cvar_t	*nostdin = &s_zero_cvar;
+
+extern sizebuf_t msgbuff;
+extern byte message_buff[0x10000];
+extern jmp_buf abortframe;
+
+/* Captured SV_AddMessage / SV_ClientPrintf emissions for Step 7 assertions */
+static int	cap_centerprint_calls = 0;
+static int	cap_sound_calls = 0;
+static int	cap_sound_flags = 0;
+static int	cap_sound_idx = 0;
+static int	cap_sound_vol_byte = -1;
+static int	cap_client_prints = 0;
+static int	cap_client_print_level = -1;
+static char	cap_client_print_buf[512];
+
+static void reset_captures (void)
+{
+	cap_centerprint_calls = 0;
+	cap_sound_calls = 0;
+	cap_sound_flags = 0;
+	cap_sound_idx = 0;
+	cap_sound_vol_byte = -1;
+	cap_client_prints = 0;
+	cap_client_print_level = -1;
+	cap_client_print_buf[0] = 0;
+}
+
+void Sys_DebugBreak (void) {}
+void Sys_Error (const char *error, ...)
+{
+	va_list ap;
+	va_start (ap, error);
+	vfprintf (stderr, error, ap);
+	va_end (ap);
+	exit (2);
+}
+void Sys_Quit (void) { exit (0); }
+void Sys_Init (void) {}
+char *Sys_ConsoleInput (void) { return NULL; }
+void Sys_ConsoleOutput (const char *string) { (void)string; }
+void Sys_ProcessTimes_f (void) {}
+void Sys_Spinstats_f (void) {}
+unsigned int Sys_Milliseconds (void) { return curtime; }
+int64 Sys_Microseconds (void) { return (int64)curtime * 1000LL; }
+
+static void *EXPORT z_tagmalloc_stub (int size, int tag) { (void)tag; return calloc (1, (size_t)size); }
+static void EXPORT z_free_stub (const void *ptr) { free ((void *)ptr); }
+
+cvar_t *Cvar_Get (const char *var_name, const char *value, int flags)
+{
+	(void)value; (void)flags;
+	if (!strcmp (var_name, "qport")) return &s_qport_cvar;
+	if (!strcmp (var_name, "sv_fps")) return &s_svfps_cvar;
+	if (!strcmp (var_name, "maxclients")) return &s_maxcl_cvar;
+	if (!strcmp (var_name, "net_maxmsglen")) return &s_maxmsg_cvar;
+	if (!strcmp (var_name, "kp_extlimits_world")) return &s_extworld;
+	if (!strcmp (var_name, "map_noareas")) return &s_noareas;
+	if (!strcmp (var_name, "flushmap")) return &s_flushmap;
+	return &s_zero_cvar;
+}
+int Cvar_IntValue (const char *var_name)
+{
+	if (!strcmp (var_name, "flushmap")) return 1;
+	if (!strcmp (var_name, "kp_extlimits_world")) return s_extworld.intvalue;
+	return 0;
+}
+cvar_t *Cvar_ForceSet (const char *var_name, const char *value) { (void)var_name; (void)value; return &s_zero_cvar; }
+const char *Cvar_VariableString (const char *var_name) { (void)var_name; return ""; }
+void Cvar_Init (void) {}
+
+void Cbuf_Init (void) {}
+void Cbuf_AddText (const char *text) { (void)text; }
+void Cbuf_AddEarlyCommands (qboolean clear) { (void)clear; }
+qboolean Cbuf_AddLateCommands (void) { return false; }
+void Cbuf_Execute (void) {}
+
+void Cmd_Init (void) {}
+void EXPORT Cmd_AddCommand (const char *cmd_name, xcommand_t function) { (void)cmd_name; (void)function; }
+int EXPORT Cmd_Argc (void) { return 0; }
+char *EXPORT Cmd_Argv (int arg) { (void)arg; return ""; }
+char *EXPORT Cmd_Args (void) { return ""; }
+void Cmd_ExecuteString (char *text) { (void)text; }
+
+void FS_InitFilesystem (void) {}
+void FS_AddPackDirs (void) {}
+char *EXPORT FS_Gamedir (void) { return "main"; }
+int EXPORT FS_LoadFile (const char *path, void **buffer) { (void)path; if (buffer) *buffer = NULL; return -1; }
+void EXPORT FS_FreeFile (void *buffer) { free (buffer); }
+int EXPORT FS_FOpenFile (const char *filename, FILE **file, handlestyle_t openHandle, qboolean *closeHandle)
+{
+	(void)filename; (void)openHandle;
+	if (file) *file = NULL;
+	if (closeHandle) *closeHandle = false;
+	return -1;
+}
+void EXPORT FS_FCloseFile (FILE *f) { (void)f; }
+void FS_FlushCache (void) {}
+void EXPORT FS_Read (void *buffer, int len, FILE *f) { (void)buffer; (void)len; (void)f; }
+
+void SV_Init (void) {}
+void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing) { (void)finalmsg; (void)reconnect; (void)crashing; }
+void SV_Frame (int msec) { (void)msec; }
+
+void SV_AddMessage (client_t *cl, qboolean reliable)
+{
+	byte *data = MSG_GetData ();
+	int len = MSG_GetLength ();
+	(void)cl;
+	(void)reliable;
+	if (len <= 0 || !data)
+		return;
+	if (data[0] == svc_centerprint)
+	{
+		cap_centerprint_calls++;
+	}
+	else if (data[0] == svc_sound && len >= 3)
+	{
+		cap_sound_calls++;
+		cap_sound_flags = data[1];
+		cap_sound_idx = data[2];
+		if ((cap_sound_flags & SND_VOLUME) && len >= 4)
+			cap_sound_vol_byte = data[3];
+	}
+	MSG_FreeData ();
+}
+
+void SV_ClientPrintf (client_t *cl, int level, const char *fmt, ...)
+{
+	va_list ap;
+	(void)cl;
+	cap_client_prints++;
+	cap_client_print_level = level;
+	va_start (ap, fmt);
+	vsnprintf (cap_client_print_buf, sizeof(cap_client_print_buf) - 1, fmt, ap);
+	va_end (ap);
+	cap_client_print_buf[sizeof(cap_client_print_buf) - 1] = 0;
+}
+
+void NET_Init (void) {}
+int NET_SendPacket (netsrc_t sock, int length, const void *data, netadr_t *to)
+{
+	(void)sock; (void)data; (void)to;
+	return length;
+}
+char *NET_AdrToString (netadr_t *a) { (void)a; return "127.0.0.1:31510"; }
+void seedMT (uint32 seed) { (void)seed; }
+
+/*
+==============================================================================
+1. kpx_sync_opts[] LOCKSTEP WITH kp_features.c
+==============================================================================
+*/
+static qboolean has_sync_opt (const char *name)
+{
+	int i, n = SV_KPXSyncOptCount ();
+	for (i = 0; i < n; i++)
+	{
+		const char *s = SV_KPXSyncOptName (i);
+		if (s && strcmp (s, name) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void test_kpx_sync_opts_lockstep (void)
+{
+	static const char *const paths[] = {
+		"C:\\Repos\\kpx\\deps\\kingpin\\src\\engine\\qcommon\\kp_features.c",
+		"/mnt/c/Repos/kpx/deps/kingpin/src/engine/qcommon/kp_features.c",
+		"../kpx/deps/kingpin/src/engine/qcommon/kp_features.c",
+		NULL
+	};
+	FILE *f = NULL;
+	int i, j, n = SV_KPXSyncOptCount ();
+	int found_in_kp_features = 0;
+
+	CHECK (n >= 48 && n <= KPX_SYNC_OPT_MAX, "kpx_sync_opts count within [48..KPX_SYNC_OPT_MAX]");
+	CHECK (SV_KPXSyncOptName (-1) == NULL && SV_KPXSyncOptName (n) == NULL, "SV_KPXSyncOptName bounds-safe");
+
+	/* No duplicate entries in kpx_sync_opts[] */
+	for (i = 0; i < n; i++)
+	{
+		for (j = i + 1; j < n; j++)
+		{
+			if (strcmp (SV_KPXSyncOptName (i), SV_KPXSyncOptName (j)) == 0)
+			{
+				fprintf (stderr, "Duplicate kpx_sync_opts entry: %s\n", SV_KPXSyncOptName (i));
+				CHECK (0, "no duplicate kpx_sync_opts entries");
+			}
+		}
+	}
+
+	/* Required Phase B additions */
+	CHECK (has_sync_opt ("sv_kpx_vr_cmds"), "kpx_sync_opts includes sv_kpx_vr_cmds");
+	CHECK (has_sync_opt ("sv_xmas"), "kpx_sync_opts includes sv_xmas");
+	CHECK (has_sync_opt ("jb_bot_mode"), "kpx_sync_opts includes jb_bot_mode");
+	CHECK (has_sync_opt ("g_rat_no_damage"), "kpx_sync_opts includes g_rat_no_damage");
+	CHECK (has_sync_opt ("sv_pull_doors"), "kpx_sync_opts includes sv_pull_doors");
+	CHECK (has_sync_opt ("sv_auto_balance"), "kpx_sync_opts includes sv_auto_balance");
+
+	for (i = 0; paths[i]; i++)
+	{
+		f = fopen (paths[i], "rb");
+		if (f)
+			break;
+	}
+	CHECK (f != NULL, "opened reference KPX kp_features.c for lockstep audit");
+	if (f)
+	{
+		long sz;
+		char *buf;
+		fseek (f, 0, SEEK_END);
+		sz = ftell (f);
+		fseek (f, 0, SEEK_SET);
+		buf = (char *)malloc ((size_t)sz + 1);
+		CHECK (buf != NULL, "allocated buffer for kp_features.c");
+		if (buf)
+		{
+			size_t rd = fread (buf, 1, (size_t)sz, f);
+			char *tbl, *tbl_end, *p;
+			buf[rd] = 0;
+			tbl = strstr (buf, "kp_feature_table[] = {");
+			CHECK (tbl != NULL, "located kp_feature_table[] in kp_features.c");
+			if (tbl)
+			{
+				tbl_end = strstr (tbl, "\n};");
+				if (tbl_end)
+					*tbl_end = 0;
+				p = tbl;
+				while ((p = strstr (p, "\n    {")) != NULL)
+				{
+					char *next_blk = strstr (p + 6, "\n    {");
+					char *sync_pos = strstr (p + 6, "KP_SYNC_SERVER_OPT");
+					if (sync_pos && (!next_blk || sync_pos < next_blk))
+					{
+						char *q1 = strchr (p + 6, '"');
+						char *q2 = q1 ? strchr (q1 + 1, '"') : NULL;
+						if (q1 && q2 && (size_t)(q2 - q1 - 1) < 64)
+						{
+							char cvar[64];
+							size_t len = (size_t)(q2 - q1 - 1);
+							memcpy (cvar, q1 + 1, len);
+							cvar[len] = 0;
+							found_in_kp_features++;
+							if (!has_sync_opt (cvar))
+							{
+								fprintf (stderr, "MISSING from kpx_sync_opts[]: %s\n", cvar);
+								CHECK (0, "KP_SYNC_SERVER_OPT cvar present in kpx_sync_opts[]");
+							}
+							else
+							{
+								CHECK (1, "KP_SYNC_SERVER_OPT cvar matched");
+							}
+						}
+					}
+					p += 6;
+				}
+			}
+			free (buf);
+		}
+		fclose (f);
+	}
+	CHECK (found_in_kp_features >= 48, "verified all 48+ KP_SYNC_SERVER_OPT entries from kp_features.c");
+}
+
+/*
+==============================================================================
+2. STEP 7 VANILLA KILLER STATS (STRICT PRINT_MEDIUM, 0 svc_centerprint)
+==============================================================================
+*/
+static void test_step7_killer_stats (void)
+{
+	const sv_codec_t *stock = SV_Codec_Get (SV_CODEC_LEGACY_STOCK);
+	const sv_codec_t *mh    = SV_Codec_Get (SV_CODEC_LEGACY_MH);
+	const sv_codec_t *kpx32 = SV_Codec_Get (SV_CODEC_KPX1_P32);
+	client_t cl_legacy, cl_kpx;
+	char out[256];
+
+	memset (&cl_legacy, 0, sizeof(cl_legacy));
+	memset (&cl_kpx, 0, sizeof(cl_kpx));
+	cl_kpx.has_kpxopts = true;
+	reset_captures ();
+
+	/* Case A: KPX-token line translated to plain English for legacy PRINT_MEDIUM */
+	CHECK (stock->format_killer_stats (&cl_legacy, PRINT_MEDIUM,
+		"SaintRat had + 75  HH 50  LB 100  HL 25\n", 0, 0, 0, false, false, out, sizeof(out)) == true,
+		"legacy stock translates KPX killer token string");
+	CHECK (strcmp (out, "SaintRat had 75 health (Armor: Head 50H, Body 100L, Legs 25H)\n") == 0,
+		"legacy stock plain-English armor formatting exact");
+
+	CHECK (mh->format_killer_stats (&cl_legacy, PRINT_MEDIUM,
+		"Joyeuse had + 12\n", 0, 0, 0, false, false, out, sizeof(out)) == true,
+		"legacy MH translates KPX token with no armor");
+	CHECK (strcmp (out, "Joyeuse had 12 health\n") == 0,
+		"legacy MH plain-English health-only exact");
+
+	/* Case B: 3rd-party / JoyBots plain obituary enriched in PRINT_MEDIUM; ignores >= 2000 invuln flash */
+	CHECK (stock->format_killer_stats (&cl_legacy, PRINT_MEDIUM,
+		"+BotKiller had 60 health\n", 1024 + 80, 45, 2023, true, true, out, sizeof(out)) == true,
+		"legacy enriches plain killer health with armor stats");
+	CHECK (strcmp (out, "+BotKiller had 60 health (Armor: Head 80H, Body 45L)\n") == 0,
+		"legacy ignores >=2000 invuln flash and formats Head/Body cleanly");
+
+	/* Strict PRINT_MEDIUM gate: PRINT_HIGH, PRINT_CHAT, PRINT_LOW must NEVER trigger */
+	CHECK (stock->format_killer_stats (&cl_legacy, PRINT_HIGH,
+		"SaintRat had + 75  HH 50\n", 0, 0, 0, false, false, out, sizeof(out)) == false,
+		"killer stats rejected on PRINT_HIGH");
+	CHECK (stock->format_killer_stats (&cl_legacy, PRINT_CHAT,
+		"SaintRat had + 75  HH 50\n", 0, 0, 0, false, false, out, sizeof(out)) == false,
+		"killer stats rejected on PRINT_CHAT");
+	CHECK (stock->format_killer_stats (&cl_legacy, PRINT_LOW,
+		"SaintRat had 60 health\n", 1024 + 50, 0, 0, true, true, out, sizeof(out)) == false,
+		"killer stats rejected on PRINT_LOW");
+
+	/* KPX client receives compact KPX token format in PRINT_MEDIUM */
+	CHECK (kpx32->format_killer_stats (&cl_kpx, PRINT_MEDIUM,
+		"Joyeuse had 60 health\n", 1024 + 50, 100, 0, true, true, out, sizeof(out)) == true,
+		"kpx1 enriches plain killer health into KPX tokens");
+	CHECK (strcmp (out, "Joyeuse had + 60  HH 50  LB 100\n") == 0,
+		"kpx1 emits compact HH/LB tokens");
+	CHECK (kpx32->format_killer_stats (&cl_kpx, PRINT_HIGH,
+		"Joyeuse had 60 health\n", 1024 + 50, 100, 0, true, true, out, sizeof(out)) == false,
+		"kpx1 also restricts killer stats to PRINT_MEDIUM");
+
+	CHECK (cap_centerprint_calls == 0, "killer stats NEVER emit svc_centerprint (0 calls)");
+}
+
+/*
+==============================================================================
+3. STEP 7 TE_SPLASH(8) -> SPLASH_SPARKS(1) FALLBACK
+==============================================================================
+*/
+static void test_step7_te_splash_fallback (void)
+{
+	const sv_codec_t *stock = SV_Codec_Get (SV_CODEC_LEGACY_STOCK);
+	const sv_codec_t *mh    = SV_Codec_Get (SV_CODEC_LEGACY_MH);
+	const sv_codec_t *kpx32 = SV_Codec_Get (SV_CODEC_KPX1_P32);
+	const sv_codec_t *kpx33 = SV_Codec_Get (SV_CODEC_KPX1_P33);
+	byte pkt_armor[11] = { svc_temp_entity, TE_SPLASH, 16, 1, 2, 3, 4, 5, 6, 7, KPX_SPLASH_ARMOR };
+	byte pkt_blood[11] = { svc_temp_entity, TE_SPLASH, 16, 1, 2, 3, 4, 5, 6, 7, SPLASH_BLOOD };
+	byte buf[11];
+
+	memcpy (buf, pkt_armor, sizeof(buf));
+	stock->translate_temp_entity (NULL, buf, (int)sizeof(buf));
+	CHECK (buf[10] == SPLASH_SPARKS, "legacy stock rewrites TE_SPLASH(8) -> SPLASH_SPARKS(1)");
+
+	memcpy (buf, pkt_armor, sizeof(buf));
+	mh->translate_temp_entity (NULL, buf, (int)sizeof(buf));
+	CHECK (buf[10] == SPLASH_SPARKS, "legacy MH rewrites TE_SPLASH(8) -> SPLASH_SPARKS(1)");
+
+	memcpy (buf, pkt_blood, sizeof(buf));
+	stock->translate_temp_entity (NULL, buf, (int)sizeof(buf));
+	CHECK (buf[10] == SPLASH_BLOOD, "legacy preserves SPLASH_BLOOD(6)");
+
+	memcpy (buf, pkt_armor, sizeof(buf));
+	kpx32->translate_temp_entity (NULL, buf, (int)sizeof(buf));
+	CHECK (buf[10] == KPX_SPLASH_ARMOR, "kpx1-p32 preserves SPLASH_ARMOR(8)");
+
+	memcpy (buf, pkt_armor, sizeof(buf));
+	kpx33->translate_temp_entity (NULL, buf, (int)sizeof(buf));
+	CHECK (buf[10] == KPX_SPLASH_ARMOR, "kpx1-p33 preserves SPLASH_ARMOR(8)");
+}
+
+/*
+==============================================================================
+4. STEP 7 RF2 HIGH BITS, keep_team_outline & U_SCALE CLAMP
+==============================================================================
+*/
+static void test_step7_rf2_and_scale (void)
+{
+	const sv_codec_t *stock = SV_Codec_Get (SV_CODEC_LEGACY_STOCK);
+	const sv_codec_t *mh    = SV_Codec_Get (SV_CODEC_LEGACY_MH);
+	const sv_codec_t *kpx32 = SV_Codec_Get (SV_CODEC_KPX1_P32);
+	const sv_codec_t *kpx33 = SV_Codec_Get (SV_CODEC_KPX1_P33);
+	const uint32 stock_low = RF2_SURF_ALPHA | RF2_DIR_LIGHTS | RF2_PASSLIGHT;
+	const uint32 kpx_high  = RF2_TEAM1 | (2u << RF2_ARMOR_HEAD_SHIFT) | (1u << RF2_ARMOR_BODY_SHIFT);
+	entity_state_t st;
+	client_t cl_noopts, cl_opts;
+
+	memset (&cl_noopts, 0, sizeof(cl_noopts));
+	memset (&cl_opts, 0, sizeof(cl_opts));
+	cl_opts.has_kpxopts = true;
+
+	CHECK (stock->allow_team_outline_pvs == false && stock->keep_rf2_high_bits == false,
+		"legacy stock disables team outline PVS & RF2 high bits");
+	CHECK (mh->allow_team_outline_pvs == false && mh->keep_rf2_high_bits == false,
+		"legacy MH disables team outline PVS & RF2 high bits");
+	CHECK (kpx32->allow_team_outline_pvs == true && kpx32->keep_rf2_high_bits == true,
+		"kpx1-p32 enables team outline PVS & RF2 high bits");
+	CHECK (kpx33->allow_team_outline_pvs == true && kpx33->keep_rf2_high_bits == true,
+		"kpx1-p33 enables team outline PVS & RF2 high bits");
+
+	/* Legacy strips bits 16..31 while preserving low bits 0..15 and clamping scale */
+	memset (&st, 0, sizeof(st));
+	st.renderfx2 = (int)(stock_low | kpx_high);
+	st.scale = 5.0f;
+	stock->sanitize_entity_state (&cl_noopts, &st);
+	CHECK ((uint32)st.renderfx2 == stock_low, "legacy strips RF2 bits 16..31 and keeps low bits 0..15");
+	CHECK (st.scale <= (255.0f / 127.0f - 1.0f) + 0.0001f, "legacy clamps upper scale to P32 byte max");
+
+	st.scale = -4.0f;
+	stock->sanitize_entity_state (&cl_noopts, &st);
+	CHECK (fabsf (st.scale - (-1.0f)) < 0.0001f, "legacy clamps lower scale to -1.0");
+
+	/* kpx1-p32 without has_kpxopts strips RF2 high bits; with has_kpxopts preserves them */
+	st.renderfx2 = (int)(stock_low | kpx_high);
+	kpx32->sanitize_entity_state (&cl_noopts, &st);
+	CHECK ((uint32)st.renderfx2 == stock_low, "kpx1-p32 strips RF2 high bits when !has_kpxopts");
+
+	st.renderfx2 = (int)(stock_low | kpx_high);
+	kpx32->sanitize_entity_state (&cl_opts, &st);
+	CHECK ((uint32)st.renderfx2 == (stock_low | kpx_high), "kpx1-p32 preserves RF2 high bits when has_kpxopts");
+
+	/* kpx1-p33 preserves both RF2 high bits and full float scale */
+	st.renderfx2 = (int)(stock_low | kpx_high);
+	st.scale = 3.5f;
+	kpx33->sanitize_entity_state (&cl_opts, &st);
+	CHECK ((uint32)st.renderfx2 == (stock_low | kpx_high), "kpx1-p33 preserves full 32-bit RF2");
+	CHECK (fabsf (st.scale - 3.5f) < 0.0001f, "kpx1-p33 preserves unclamped float scale");
+}
+
+/*
+==============================================================================
+5. CARBON #19 ABI VERSION PREFIX ("kpded ")
+==============================================================================
+*/
+static void test_version_prefix_abi (void)
+{
+	CHECK (strncmp (R1Q2_VERSION_STRING, "kpded ", 6) == 0,
+		"R1Q2_VERSION_STRING starts with \"kpded \" for monkey-mod/crash/joybots ABI");
+	CHECK (strstr (R1Q2_VERSION_STRING, "kpxded2") != NULL,
+		"R1Q2_VERSION_STRING identifies kpxded2");
+	CHECK (strcmp (KPBUILD, "2.3-kpxded2") == 0,
+		"KPBUILD is 2.3-kpxded2");
+}
+
+/*
+==============================================================================
+6. P32 vs P33 SIZING, 8192 RING CAP & MAP COMPAT
+==============================================================================
+*/
+static void test_p32_p33_sizing_and_compat (void)
+{
+	kpx_caps_t stock_caps, ext_caps;
+	const sv_codec_t *stock = SV_Codec_Get (SV_CODEC_LEGACY_STOCK);
+	const sv_codec_t *mh    = SV_Codec_Get (SV_CODEC_LEGACY_MH);
+	const sv_codec_t *kpx32 = SV_Codec_Get (SV_CODEC_KPX1_P32);
+	const sv_codec_t *kpx33 = SV_Codec_Get (SV_CODEC_KPX1_P33);
+	char reject[256];
+
+	KPX_CapsInitStock (&stock_caps);
+	KPX_CapsInitExtended (&ext_caps);
+
+	CHECK (stock_caps.max_edicts == MAX_EDICTS && MAX_EDICTS == 2048,
+		"P32 stock caps allocate 2048 edicts");
+	CHECK (ext_caps.max_edicts == KPX_DEFAULT_MAX_EDICTS && KPX_DEFAULT_MAX_EDICTS == 16384,
+		"P33 extended caps allocate 16384 edicts");
+	CHECK (KPX_P33_CLIENT_ENTITIES == 8192 && (KPX_P33_CLIENT_ENTITIES & (KPX_P33_CLIENT_ENTITIES - 1)) == 0,
+		"KPX_P33_CLIENT_ENTITIES == 8192 and power-of-2");
+	CHECK (kpx33->max_visible_entities == 512, "P33 visible entity cap == 512");
+	CHECK (kpx32->max_visible_entities == 192, "KPX P32 visible entity cap == 192");
+	CHECK (stock->max_visible_entities == 128 && mh->max_visible_entities == 128,
+		"legacy visible entity cap == 128");
+
+	/* IBSP >2MB lightmap: stock 1.21 rejected politely with KPX URL; MH Patch / SilentDuck & KPX allowed */
+	reject[0] = 0;
+	CHECK (stock->check_map_compat (NULL, false, "", "big_ibsp", SV_IBSP_STOCK_MAX_LIGHTMAP + 1, 1000, 2000,
+		reject, sizeof(reject)) == false,
+		"stock 1.21 rejected on IBSP >2MB lightmap");
+	CHECK (strstr (reject, KPX_UPDATE_SITE_URL) != NULL && strstr (reject, "lightmap > 2 MB") != NULL,
+		"stock 1.21 rejection cites lightmap > 2 MB and KPX URL");
+
+	CHECK (mh->check_map_compat (NULL, false, "", "big_ibsp", SV_IBSP_STOCK_MAX_LIGHTMAP + 1, 1000, 2000,
+		reject, sizeof(reject)) == true,
+		"MH Patch / SilentDuck allowed on IBSP >2MB lightmap");
+
+	/* P33 active map: stock, MH, and KPX P32 rejected; KPX P33 accepted */
+	reject[0] = 0;
+	CHECK (mh->check_map_compat (NULL, true, "QBSP v38", "mega_qbsp", 0, 0, 0, reject, sizeof(reject)) == false,
+		"MH Patch rejected on P33 QBSP map");
+	CHECK (strstr (reject, "QBSP v38") != NULL && strstr (reject, KPX_UPDATE_SITE_URL) != NULL,
+		"P33 rejection includes reason and KPX URL");
+	CHECK (kpx32->check_map_compat (NULL, true, "QBSP v38", "mega_qbsp", 0, 0, 0, reject, sizeof(reject)) == false,
+		"KPX P32 rejected when server is P33 active");
+	CHECK (kpx33->check_map_compat (NULL, true, "QBSP v38", "mega_qbsp", 0, 0, 0, reject, sizeof(reject)) == true,
+		"KPX P33 accepted on P33 map");
+}
+
+/*
+==============================================================================
+7. 12-SERVER NEAR-FREE IDLE (10s BOOT, 65s POST-DC, CACHE PURGE)
+==============================================================================
+*/
+static void test_idle_policy_and_cache_purge (void)
+{
+	/* Boot grace: 10,000 ms */
+	CHECK (SV_ShouldEnterAutoIdle (true, false, false, 0, 109999u, 100000u, 0u) == false,
+		"auto-idle blocked at 9999ms post-boot");
+	CHECK (SV_ShouldEnterAutoIdle (true, false, false, 0, 110000u, 100000u, 0u) == true,
+		"auto-idle allowed at 10000ms post-boot with 0 humans and no prior human dc");
+
+	/* Post-human-disconnect grace: 65,000 ms (after 15-20s vote reset + 60s mod ResetServer) */
+	CHECK (SV_ShouldEnterAutoIdle (true, false, false, 0, 200000u + 64999u, 100000u, 200000u) == false,
+		"auto-idle blocked at 64999ms after last human disconnect");
+	CHECK (SV_ShouldEnterAutoIdle (true, false, false, 0, 200000u + 65000u, 100000u, 200000u) == true,
+		"auto-idle allowed at 65000ms after last human disconnect");
+
+	/* Negative guards */
+	CHECK (SV_ShouldEnterAutoIdle (false, false, false, 0, 500000u, 100000u, 0u) == false,
+		"auto-idle blocked when sv_autoidle=0");
+	CHECK (SV_ShouldEnterAutoIdle (true, true, false, 0, 500000u, 100000u, 0u) == false,
+		"auto-idle blocked when already idle");
+	CHECK (SV_ShouldEnterAutoIdle (true, false, true, 0, 500000u, 100000u, 0u) == false,
+		"auto-idle blocked while SV_Vote_PendingEmptyReset is active");
+	CHECK (SV_ShouldEnterAutoIdle (true, false, false, 1, 500000u, 100000u, 0u) == false,
+		"auto-idle blocked while >= 1 human connected");
+
+	/* uint32 millisecond wraparound safety */
+	CHECK (SV_ShouldEnterAutoIdle (true, false, false, 0, 5000u, 0xFFFFF000u, 0u) == false,
+		"uint32 wrap: 9096ms post-boot still blocked");
+	CHECK (SV_ShouldEnterAutoIdle (true, false, false, 0, 7000u, 0xFFFFF000u, 0u) == true,
+		"uint32 wrap: 11096ms post-boot allowed");
+
+	/* CM_PurgeVisCache drops PVS/PHS cache bytes cleanly to 0 */
+	CM_PurgeVisCache ();
+	CHECK (CM_VisCacheBytes () == 0, "CM_PurgeVisCache drops CM_VisCacheBytes() to 0");
+}
+
+/*
+==============================================================================
+8. #14 NETCHAN FRAGMENT HARDENING
+==============================================================================
+*/
+static void write_le32 (byte *p, unsigned int v)
+{
+	p[0] = (byte)(v & 0xFFu);
+	p[1] = (byte)((v >> 8) & 0xFFu);
+	p[2] = (byte)((v >> 16) & 0xFFu);
+	p[3] = (byte)((v >> 24) & 0xFFu);
+}
+
+static void write_le16 (byte *p, unsigned int v)
+{
+	p[0] = (byte)(v & 0xFFu);
+	p[1] = (byte)((v >> 8) & 0xFFu);
+}
+
+static void test_netchan_frag_hardening (void)
+{
+	netchan_t rx;
+	netadr_t adr;
+	sizebuf_t msg;
+	byte pkt[2048];
+	int i;
+
+	memset (&rx, 0, sizeof(rx));
+	memset (&adr, 0, sizeof(adr));
+	adr.type = NA_IP;
+	adr.port = 27901;
+
+	Netchan_Setup (NS_SERVER, &rx, &adr, PROTOCOL_KPX, 1234, 0);
+	CHECK (Netchan_EnableKPX (&rx, KPX_MAX_MSGLEN) == true, "Netchan_EnableKPX succeeds");
+	CHECK (rx.kpx_magic == KPX_NETCHAN_MAGIC, "Netchan_EnableKPX stamps kpx_magic");
+
+	/* 8a. Truncated fragment header (< 6 bytes after 10-byte client header) -> cleanly rejected */
+	curtime = 5000u;
+	memset (pkt, 0, sizeof(pkt));
+	write_le32 (pkt + 0, 1u | NETCHAN_FRAG_BIT);
+	write_le32 (pkt + 4, 0u);
+	write_le16 (pkt + 8, 1234u);
+	SZ_Init (&msg, pkt, sizeof(pkt));
+	msg.cursize = 14; /* 10 + 4 (< 6 byte frag header) */
+	CHECK (Netchan_Process (&rx, &msg) == false, "#14 truncated frag header rejected");
+
+	/* 8b. uint32 overflow wrap: frag_off = 0xFFFFFFFC, frag_len = 8 -> rejected */
+	memset (pkt, 0, sizeof(pkt));
+	write_le32 (pkt + 0, 2u | NETCHAN_FRAG_BIT);
+	write_le32 (pkt + 4, 0u);
+	write_le16 (pkt + 8, 1234u);
+	write_le32 (pkt + 10, 0xFFFFFFFCu);
+	write_le16 (pkt + 14, 8u | 0x8000u);
+	SZ_Init (&msg, pkt, sizeof(pkt));
+	msg.cursize = 24;
+	CHECK (Netchan_Process (&rx, &msg) == false, "#14 uint32 frag_off+frag_len overflow rejected");
+
+	/* 8c. Exceeding max_msglen -> rejected */
+	memset (pkt, 0, sizeof(pkt));
+	write_le32 (pkt + 0, 3u | NETCHAN_FRAG_BIT);
+	write_le32 (pkt + 4, 0u);
+	write_le16 (pkt + 8, 1234u);
+	write_le32 (pkt + 10, (unsigned int)KPX_MAX_MSGLEN);
+	write_le16 (pkt + 14, 16u);
+	SZ_Init (&msg, pkt, sizeof(pkt));
+	msg.cursize = 32;
+	CHECK (Netchan_Process (&rx, &msg) == false, "#14 frag past kpx_frag_buf_cap rejected");
+
+	/* 8d. > KPX_MAX_FRAGS_PER_MSG (64) tiny fragments on one sequence -> 65th fragment rejected */
+	for (i = 0; i < KPX_MAX_FRAGS_PER_MSG; i++)
+	{
+		memset (pkt, 0, sizeof(pkt));
+		write_le32 (pkt + 0, 4u | NETCHAN_FRAG_BIT);
+		write_le32 (pkt + 4, 0u);
+		write_le16 (pkt + 8, 1234u);
+		write_le32 (pkt + 10, (unsigned int)(i * 4));
+		write_le16 (pkt + 14, 4u | 0x8000u); /* more=1 */
+		SZ_Init (&msg, pkt, sizeof(pkt));
+		msg.cursize = 20;
+		CHECK (Netchan_Process (&rx, &msg) == false, "#14 partial frag within 64-frag cap accepted as incomplete");
+	}
+	/* 65th fragment (more=0) must be dropped & reset rather than completing */
+	memset (pkt, 0, sizeof(pkt));
+	write_le32 (pkt + 0, 4u | NETCHAN_FRAG_BIT);
+	write_le32 (pkt + 4, 0u);
+	write_le16 (pkt + 8, 1234u);
+	write_le32 (pkt + 10, (unsigned int)(KPX_MAX_FRAGS_PER_MSG * 4));
+	write_le16 (pkt + 14, 4u); /* more=0 */
+	SZ_Init (&msg, pkt, sizeof(pkt));
+	msg.cursize = 20;
+	CHECK (Netchan_Process (&rx, &msg) == false, "#14 >64 fragments dropped & reset");
+	CHECK (rx.kpx_frag_recv_seq == 0 && rx.kpx_frag_recv_count == 0, "#14 frag state cleared after cap exceed");
+
+	/* 8e. Stale partial fragment buffer (>5s old) resets cleanly and delivers fresh sequence */
+	curtime = 10000u;
+	memset (pkt, 0, sizeof(pkt));
+	write_le32 (pkt + 0, 5u | NETCHAN_FRAG_BIT);
+	write_le32 (pkt + 4, 0u);
+	write_le16 (pkt + 8, 1234u);
+	write_le32 (pkt + 10, 0u);
+	write_le16 (pkt + 14, 8u | 0x8000u);
+	SZ_Init (&msg, pkt, sizeof(pkt));
+	msg.cursize = 24;
+	CHECK (Netchan_Process (&rx, &msg) == false, "partial seq 5 started");
+	CHECK (rx.kpx_frag_recv_seq == 5, "seq 5 tracked in frag buffer");
+
+	/* Advance 6 seconds -> stale buffer resets on arrival of seq 6 */
+	curtime = 16000u;
+	memset (pkt, 0, sizeof(pkt));
+	write_le32 (pkt + 0, 6u | NETCHAN_FRAG_BIT);
+	write_le32 (pkt + 4, 0u);
+	write_le16 (pkt + 8, 1234u);
+	write_le32 (pkt + 10, 0u);
+	write_le16 (pkt + 14, 4u); /* single-frag final */
+	pkt[16] = 0xAA; pkt[17] = 0xBB; pkt[18] = 0xCC; pkt[19] = 0xDD;
+	SZ_Init (&msg, pkt, sizeof(pkt));
+	msg.cursize = 20;
+	CHECK (Netchan_Process (&rx, &msg) == true, "#14 fresh seq 6 completes after >5s stale reset");
+	CHECK (msg.cursize - msg.readcount == 4 && msg.data[msg.readcount] == 0xAA,
+		"#14 reassembled payload intact after stale reset");
+
+	Netchan_FreeKPX (&rx);
+	CHECK (rx.kpx_magic == 0 && rx.kpx_frag_recv_buf == NULL, "Netchan_FreeKPX clears kpx_magic and buffers");
+}
+
+/*
+==============================================================================
+9. STEP 7 FALLBACKS (LAYOUT, DL FILTER, STEALTH DOORS, AUTOBAL), AUTORECORD & DISPATCH
+==============================================================================
+*/
+static void test_step7_misc_and_dispatch (void)
+{
+	const sv_codec_t *stock = SV_Codec_Get (SV_CODEC_LEGACY_STOCK);
+	const sv_codec_t *mh    = SV_Codec_Get (SV_CODEC_LEGACY_MH);
+	const sv_codec_t *kpx32 = SV_Codec_Get (SV_CODEC_KPX1_P32);
+	const sv_codec_t *kpx33 = SV_Codec_Get (SV_CODEC_KPX1_P33);
+	client_t cl;
+	edict_t edicts[8];
+	game_export_t mock_ge;
+
+	/* Layout clamp */
+	CHECK (stock->clamp_layout (NULL, 4096) == 1024, "legacy stock hard-clamps layout to 1024B");
+	CHECK (mh->clamp_layout (NULL, 4096) == 1024, "legacy MH hard-clamps layout to 1024B");
+	CHECK (kpx32->clamp_layout (NULL, 1400) == 1350, "kpx1-p32 clamps layout to 1350B");
+	CHECK (kpx33->clamp_layout (NULL, KPX_MAX_MSGLEN) == KPX_MAX_LAYOUT, "kpx1-p33 allows KPX_MAX_LAYOUT");
+
+	/* Download configstring filter: hide .ogg/.mp3 and @moddir from legacy */
+	memset (&cl, 0, sizeof(cl));
+	CHECK (stock->filter_dl_configstring (&cl, "music/track01.ogg") == false, "legacy hides .ogg");
+	CHECK (stock->filter_dl_configstring (&cl, "sound/MUSIC.MP3") == false, "legacy hides .MP3");
+	CHECK (stock->filter_dl_configstring (&cl, "@kpx/pak0.pak") == false, "legacy hides @moddir");
+	CHECK (stock->filter_dl_configstring (&cl, "sound/doors/dr1_strt.wav") == true, "legacy allows .wav");
+	cl.has_modstack = true;
+	CHECK (kpx32->filter_dl_configstring (&cl, "music/track01.ogg") == true, "kpx1 allows .ogg");
+	CHECK (kpx32->filter_dl_configstring (&cl, "@kpx/pak0.pak") == true, "kpx1 allows @moddir");
+
+	/* Stealth-door fallback -> attenuated unicast svc_sound (0 centerprint) */
+	memset (&mock_ge, 0, sizeof(mock_ge));
+	memset (edicts, 0, sizeof(edicts));
+	edicts[1].inuse = true;
+	edicts[5].inuse = true;
+	VectorSet (edicts[1].s.origin, 0.0f, 0.0f, 0.0f);
+	VectorSet (edicts[5].s.origin, 64.0f, 0.0f, 0.0f);
+	mock_ge.edicts = edicts;
+	mock_ge.edict_size = (int)sizeof(edict_t);
+	mock_ge.num_edicts = 8;
+	ge = &mock_ge;
+
+	memset (&cl, 0, sizeof(cl));
+	cl.state = cs_spawned;
+	cl.edict = &edicts[1];
+	reset_captures ();
+	CHECK (stock->handle_filtered_kpx_patch (&cl, "\x7fp sndofs 5 1 12 1.0 1.0 250\n") == true,
+		"legacy handles stealth-door sndofs patch");
+	CHECK (cap_sound_calls == 1 && cap_sound_idx == 12 && cap_sound_vol_byte == 153,
+		"stealth-door fallback emits attenuated unicast svc_sound (0.6 * 255 = 153)");
+	CHECK (cap_centerprint_calls == 0, "stealth-door fallback emits 0 svc_centerprint");
+
+	/* Auto-balance fallback -> PRINT_HIGH text (0 centerprint) */
+	reset_captures ();
+	CHECK (stock->handle_filtered_kpx_patch (&cl, "\x7fp autobal 1 Dragons\n") == true,
+		"legacy handles autobal patch");
+	CHECK (cap_client_prints == 1 && cap_client_print_level == PRINT_HIGH,
+		"autobal fallback uses PRINT_HIGH");
+	CHECK (strstr (cap_client_print_buf, "Dragons") != NULL,
+		"autobal fallback mentions assigned team name");
+	CHECK (cap_centerprint_calls == 0, "autobal fallback emits 0 svc_centerprint");
+	ge = NULL;
+
+	/* Unified sv_autorecord float semantics */
+	CHECK (SV_AutoRecordEffectiveCap (0.0f, 50) == 0, "sv_autorecord 0 -> disabled (0)");
+	CHECK (SV_AutoRecordEffectiveCap (-1.0f, 50) == -1, "sv_autorecord -1 -> unlimited (-1)");
+	CHECK (SV_AutoRecordEffectiveCap (1.0f, 50) == 50, "sv_autorecord 1 -> honors sv_autorecord_max (50)");
+	CHECK (SV_AutoRecordEffectiveCap (1.0f, 0) == 50, "sv_autorecord 1 with max=0 -> fallback 50");
+	CHECK (SV_AutoRecordEffectiveCap (25.0f, 50) == 25, "sv_autorecord 25 -> direct cap 25");
+
+	/* SV_Codec_SelectForClient dispatch matrix */
+	memset (&cl, 0, sizeof(cl));
+	cl.protocol = PROTOCOL_ORIGINAL;
+	CHECK (SV_Codec_SelectForClient (&cl)->id == SV_CODEC_LEGACY_STOCK, "stock 1.21 -> SV_CODEC_LEGACY_STOCK");
+	cl.patched = 4;
+	CHECK (SV_Codec_SelectForClient (&cl)->id == SV_CODEC_LEGACY_MH, "MH patched>=4 -> SV_CODEC_LEGACY_MH");
+	cl.patched = 0;
+	cl.has_xdownload = true;
+	CHECK (SV_Codec_SelectForClient (&cl)->id == SV_CODEC_LEGACY_MH, "SilentDuck has_xdownload -> SV_CODEC_LEGACY_MH");
+	cl.has_kpxopts = true;
+	CHECK (SV_Codec_SelectForClient (&cl)->id == SV_CODEC_KPX1_P32, "KPX P32 has_kpxopts -> SV_CODEC_KPX1_P32");
+	cl.protocol = PROTOCOL_KPX;
+	CHECK (SV_Codec_SelectForClient (&cl)->id == SV_CODEC_KPX1_P33, "KPX P33 -> SV_CODEC_KPX1_P33");
+}
+
+int main (void)
+{
+	if (setjmp (abortframe))
+	{
+		fprintf (stderr, "test_kpx_contract: UNEXPECTED Com_Error\n");
+		return 1;
+	}
+
+	Z_TagMalloc = z_tagmalloc_stub;
+	Z_Free = z_free_stub;
+	kp_extlimits_world = &s_extworld;
+	kp_extlimits_game = &s_extgame;
+	Swap_Init ();
+	SZ_Init (&msgbuff, message_buff, sizeof(message_buff));
+	Netchan_Init ();
+
+	test_kpx_sync_opts_lockstep ();
+	test_step7_killer_stats ();
+	test_step7_te_splash_fallback ();
+	test_step7_rf2_and_scale ();
+	test_version_prefix_abi ();
+	test_p32_p33_sizing_and_compat ();
+	test_idle_policy_and_cache_purge ();
+	test_netchan_frag_hardening ();
+	test_step7_misc_and_dispatch ();
+
+	printf ("test_kpx_contract: %d checks, %d failures\n", g_checks, g_fails);
+	return g_fails ? 1 : 0;
+}

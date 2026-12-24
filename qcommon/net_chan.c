@@ -684,7 +684,7 @@ qboolean Netchan_Process (netchan_t *chan, sizebuf_t *msg)
 	if (sequence_ack > chan->incoming_acknowledged)
 	{
 		extern cvar_t *sv_fps;
-		if (chan->countacks && (curtime - chan->last_received < 900 / sv_fps->intvalue || sequence_ack == chan->incoming_acknowledged + 1))
+		if (chan->countacks && (curtime - chan->last_received < (unsigned int)(900 / sv_fps->intvalue) || sequence_ack == (unsigned int)(chan->incoming_acknowledged + 1)))
 		{
 			chan->out_total += sequence_ack - chan->incoming_acknowledged;
 			chan->out_dropped += sequence_ack - chan->incoming_acknowledged - 1;

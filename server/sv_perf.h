@@ -227,4 +227,44 @@ Q_INLINE void SV_RateBucket_Debit (client_t *c, int bytes, int64 now_us)
 	c->message_total = (int)c->rate_bps_ewma;
 }
 
+/*
+==============================================================================
+12-SERVER NEAR-FREE IDLE & UNIFIED AUTORECORD POLICY HELPERS
+==============================================================================
+*/
+
+Q_INLINE qboolean SV_ShouldEnterAutoIdle (qboolean autoidle_on, qboolean already_idle, qboolean vote_pending_reset,
+	int human_count, uint32 now_ms, uint32 map_boot_ms, uint32 last_human_dc_ms)
+{
+	if (!autoidle_on || already_idle || vote_pending_reset)
+		return false;
+	if (human_count > 0)
+		return false;
+	/* Gate 1: >= 10s post-map-boot so startup scripts, game timers, and initial bot spawns settle */
+	if ((uint32)(now_ms - map_boot_ms) < 10000u)
+		return false;
+	/* Gate 2: >= 65s after last human disconnect (clears 15-20s SV_Vote_PendingEmptyReset + 60s mod ResetServer(true)) */
+	if (last_human_dc_ms != 0 && (uint32)(now_ms - last_human_dc_ms) < 65000u)
+		return false;
+	return true;
+}
+
+/*
+ * Unified sv_autorecord float semantics:
+ *   0        -> disabled (returns 0)
+ *  <0        -> unlimited (returns -1)
+ *   1        -> enabled, honor sv_autorecord_max (default 50)
+ *  >1        -> enabled, direct max demo count cap
+ */
+Q_INLINE int SV_AutoRecordEffectiveCap (float autorecord_val, int max_val)
+{
+	if (autorecord_val == 0.0f)
+		return 0;
+	if (autorecord_val < 0.0f)
+		return -1;
+	if ((int)autorecord_val == 1)
+		return (max_val >= 1) ? max_val : 50;
+	return (int)autorecord_val;
+}
+
 #endif /* _SV_PERF_H */

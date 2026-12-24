@@ -2630,24 +2630,6 @@ recorded, but no playerinfo will be stored.  Primarily for demo merging.
 */
 static qboolean sv_autorecord_active = false;
 
-/*
- * Unified sv_autorecord float semantics:
- *   0        -> disabled (returns 0)
- *  -1 (<=0)  -> unlimited (returns -1)
- *   1        -> enabled, honor sv_autorecord_max (default 50)
- *  >1        -> enabled, direct max demo count cap
- */
-int SV_AutoRecordEffectiveCap (float autorecord_val, int max_val)
-{
-	if (autorecord_val == 0.0f)
-		return 0;
-	if (autorecord_val < 0.0f)
-		return -1;
-	if ((int)autorecord_val == 1)
-		return (max_val >= 1) ? max_val : 50;
-	return (int)autorecord_val;
-}
-
 static void SV_PruneAutoDemos (const char *dir, const char *prefix, int max_keep)
 {
 	if (max_keep < 0)

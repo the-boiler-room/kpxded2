@@ -647,7 +647,12 @@ static sv_plug_lib_t SV_PluginOpenLib (const char *fullpath, char *errbuf, size_
 static kp_plugin_api_fn SV_PluginResolveAPI (sv_plug_lib_t h)
 {
 #ifdef _WIN32
-	return (kp_plugin_api_fn)GetProcAddress(h, "KP_PluginAPI");
+	union {
+		FARPROC ptr;
+		kp_plugin_api_fn fn;
+	} u;
+	u.ptr = GetProcAddress(h, "KP_PluginAPI");
+	return u.fn;
 #else
 	union {
 		void *ptr;

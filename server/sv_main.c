@@ -908,22 +908,6 @@ int SV_CountInDllBots (void)
 	return bots;
 }
 
-qboolean SV_ShouldEnterAutoIdle (qboolean autoidle_on, qboolean already_idle, qboolean vote_pending_reset,
-	int human_count, uint32 now_ms, uint32 map_boot_ms, uint32 last_human_dc_ms)
-{
-	if (!autoidle_on || already_idle || vote_pending_reset)
-		return false;
-	if (human_count > 0)
-		return false;
-	/* Gate 1: >= 10s post-map-boot so startup scripts, game timers, and initial bot spawns settle */
-	if ((uint32)(now_ms - map_boot_ms) < 10000u)
-		return false;
-	/* Gate 2: >= 65s after last human disconnect (clears 15-20s SV_Vote_PendingEmptyReset + 60s mod ResetServer(true)) */
-	if (last_human_dc_ms != 0 && (uint32)(now_ms - last_human_dc_ms) < 65000u)
-		return false;
-	return true;
-}
-
 void SV_EnterIdle (void)
 {
 	int i;
@@ -949,10 +933,6 @@ void SV_EnterIdle (void)
 	SV_Send_PurgeTransient ();
 	SV_World_PurgeTransient ();
 
-	fflush (stdout);
-	if (svs.demofile)
-		fflush (svs.demofile);
-
 #ifdef _WIN32
 	_heapmin ();
 #elif defined(__GLIBC__)
@@ -963,6 +943,9 @@ void SV_EnterIdle (void)
 	Sys_SetIdleTimerMode (true);
 
 	Com_Printf ("Entering idle mode (caches purged, timer relaxed)\n", LOG_SERVER | LOG_NOTICE);
+	fflush (stdout);
+	if (svs.demofile)
+		fflush (svs.demofile);
 }
 
 void SV_ExitIdle (void)
@@ -982,6 +965,7 @@ void SV_ExitIdle (void)
 					svs.clients[i].lastmessage = svs.realtime;
 			}
 		}
+		Com_Printf ("Leaving idle mode\n", LOG_SERVER | LOG_NOTICE);
 	}
 
 	if (g_idle && g_idle->intvalue)

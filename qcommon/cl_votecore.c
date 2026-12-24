@@ -656,7 +656,10 @@ static int ParseLegacyPrintLine (const char *line, char *out_desc, int desc_size
 		const char *mstart = p + strlen (" has requested a map change to ");
 		size_t mlen = 0;
 		while (mstart[mlen] && mstart[mlen] != '.' && mstart[mlen] != ' ' && mlen + 1 < sizeof(mapname))
-			mapname[mlen++] = mstart[mlen];
+		{
+			mapname[mlen] = mstart[mlen];
+			mlen++;
+		}
 		mapname[mlen] = 0;
 		if (out_desc && desc_size > 0)
 		{
@@ -714,7 +717,10 @@ static int ParseLegacyPrintLine (const char *line, char *out_desc, int desc_size
 		char act[KP_VOTE_DESC_LEN];
 		size_t alen = 0;
 		while (astart[alen] && astart[alen] != '.' && alen + 1 < sizeof(act))
-			act[alen++] = astart[alen];
+		{
+			act[alen] = astart[alen];
+			alen++;
+		}
 		while (alen > 0 && act[alen - 1] == ' ')
 			alen--;
 		act[alen] = 0;
@@ -739,7 +745,10 @@ static int ParseLegacyPrintLine (const char *line, char *out_desc, int desc_size
 		char act[KP_VOTE_DESC_LEN];
 		size_t alen = 0;
 		while (astart[alen] && (!endp || astart + alen < endp) && alen + 1 < sizeof(act))
-			act[alen++] = astart[alen];
+		{
+			act[alen] = astart[alen];
+			alen++;
+		}
 		while (alen > 0 && (act[alen - 1] == ' ' || act[alen - 1] == '.'))
 			alen--;
 		act[alen] = 0;

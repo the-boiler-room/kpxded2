@@ -812,112 +812,6 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 }
 
 #if KINGPIN
-typedef struct {
-	const char	*cvar;
-	const char	*stock_default;
-} kpx_sync_opt_t;
-
-static const kpx_sync_opt_t kpx_sync_opts[] = {
-	{ "sv_no_weapon_rng",       "0"  },
-	{ "sv_melee_balance",       "0"  },
-	{ "sv_killer_armor",        "0"  },
-	{ "sv_killer_health",       "0"  },
-	{ "sv_respawn_time",        "1"  },
-	{ "sv_item_timers",         "0"  },
-	{ "sv_respawn_armor",       "-1" },
-	{ "sv_respawn_health",      "-1" },
-	{ "sv_respawn_mods",        "-1" },
-	{ "sv_respawn_weapons",     "-1" },
-	{ "sv_respawn_ammo",        "-1" },
-	{ "sv_respawn_powerups",    "-1" },
-	{ "sv_activate_range",      "0"  },
-	{ "sv_melee_cone",          "0"  },
-	{ "sv_flame_hit",           "0"  },
-	{ "sv_magmod_drop_invuln",  "0"  },
-	{ "sv_persist_pistol_mods", "0"  },
-	{ "sv_allow_dm_entities",   "0"  },
-	{ "sv_dm_cutscenes",        "0"  },
-	{ "sv_fall_impact",         "0"  },
-	{ "bm_cash_transfer",       "0"  },
-	{ "bm_team_grenades",       "0"  },
-	{ "bm_cash_particles",      "0"  },
-	{ "bm_bag_return_near",     "0"  },
-	{ "bm_bag_return_auto",     "0"  },
-	{ "bm_team_softcoll",       "0"  },
-	{ "sv_easy_ladders",        "1"  },
-	{ "sv_stealth_doors",       "0"  },
-	{ "sv_pull_doors",          "0"  },
-	{ "sv_team_outline",        "0"  },
-	{ "sv_auto_balance",        "0"  },
-	{ "crash_quick_nade",       "0"  },
-	{ "crash_fast_equip",       "0"  },
-	{ "crash_nade_sync",        "0"  },
-	{ "crash_sniper_hs",        "0"  },
-	{ "crash_fix_corpses",      "0"  },
-	{ "crash_bomb_retract",     "0"  },
-	{ "crash_team_outline",     "0"  },
-	{ "crash_kick",             "0"  },
-	{ "sv_kpx_vr_cmds",         "0"  },
-	{ "sv_xmas",                "0"  },
-	/* Live vote-menu & bot state cvars (NULL stock_default = only emit when registered on server) */
-	{ "timelimit",              NULL },
-	{ "map_timelimit",          NULL },
-	{ "cashlimit",              NULL },
-	{ "fraglimit",              NULL },
-	{ "sv_gravity",             NULL },
-	{ "sv_reload_cancel",       NULL },
-	{ "g_weapon_cancel",        NULL },
-	{ "crash_easy_bomb",        NULL },
-	{ "crash_extra_models",     NULL },
-	{ "crash_pointblank_2x",    NULL },
-	{ "crash_melee_50",         NULL },
-	{ "crash_backstab",         NULL },
-	{ "crash_radar_teammates",  NULL },
-	{ "crash_weap_order",       NULL },
-	{ "crash_round_hold",       NULL },
-	{ "jb_crash_bot_vip",       NULL },
-	{ "jb_crash_bot_bomb",      NULL },
-	{ "dm_ragdoll_corpses",     NULL },
-	{ "dm_gore",                NULL },
-	{ "dm_realmode",            NULL },
-	{ "dm_props",               NULL },
-	{ "dm_lightramp",           NULL },
-	{ "dm_cast_bum",            NULL },
-	{ "dm_jumppad_lock",        NULL },
-	{ "dm_modern_entities",     NULL },
-	{ "dm_cast",                NULL },
-	{ "bm_cash_models",         NULL },
-	{ "sv_antilag",             NULL },
-	{ "sv_dm_spawn_fix",        NULL },
-	{ "g_props_model",          NULL },
-	{ "g_entity_scale",         NULL },
-	{ "g_unrestricted_keys",    NULL },
-	{ "g_rat_no_damage",        NULL },
-	{ "antilag",                NULL },
-	{ "props",                  NULL },
-	{ "bonus",                  NULL },
-	{ "no_zoom",                NULL },
-	{ "anti_spawncamp",         NULL },
-	{ "jb_skill",               NULL },
-	{ "jb_chat",                NULL },
-	{ "jb_min_players",         NULL },
-	{ "jb_bot_mode",            NULL }
-};
-
-#define KPX_SYNC_OPT_COUNT ((int)(sizeof(kpx_sync_opts) / sizeof(kpx_sync_opts[0])))
-
-int SV_KPXSyncOptCount (void)
-{
-	return KPX_SYNC_OPT_COUNT;
-}
-
-const char *SV_KPXSyncOptName (int index)
-{
-	if (index < 0 || index >= KPX_SYNC_OPT_COUNT)
-		return NULL;
-	return kpx_sync_opts[index].cvar;
-}
-
 static void SV_ItemTimers_NoteDllNative (void);
 
 qboolean SV_IsKPXPatchMsg (const byte *data, int len)
@@ -944,7 +838,7 @@ qboolean SV_ClientAcceptsKPXPatch (const client_t *cl)
 	return SV_Codec_ForClient (cl)->accepts_kpx_patch;
 }
 
-static void SV_GetKPXOptionValue (const kpx_sync_opt_t *opt, cvar_t *v, char *out, int out_size)
+static void SV_GetKPXOptionValue (const char *stock_default, cvar_t *v, char *out, int out_size)
 {
 	const char	*src;
 	int			n = 0;
@@ -954,8 +848,8 @@ static void SV_GetKPXOptionValue (const kpx_sync_opt_t *opt, cvar_t *v, char *ou
 	out[0] = 0;
 	if (v && v->string && v->string[0])
 		src = v->string;
-	else if (opt->stock_default)
-		src = opt->stock_default;
+	else if (stock_default)
+		src = stock_default;
 	else
 		return;
 	while (*src && n < out_size - 1)
@@ -979,25 +873,30 @@ static void SV_SendKPXOptsLine (client_t *cl, const char *line)
 
 void SV_SendKPXOptionsToClient (client_t *cl)
 {
-	int		i, len;
+	int		i, len, opt_count;
 	char	line[280];
 
 	if (!cl || !cl->has_kpxopts)
 		return;
 
+	opt_count = SV_KPXSyncOptCount ();
+	if (opt_count > KPX_SYNC_OPT_MAX)
+		opt_count = KPX_SYNC_OPT_MAX;
+
 	strcpy (line, "\x7fp opts ");
 	len = (int)strlen (line);
 
-	for (i = 0; i < KPX_SYNC_OPT_COUNT; i++)
+	for (i = 0; i < opt_count; i++)
 	{
-		cvar_t	*v = Cvar_FindVar (kpx_sync_opts[i].cvar);
-		char	val[32], pair[96];
-		int		plen;
+		const char	*opt_name = SV_KPXSyncOptName (i);
+		cvar_t		*v = Cvar_FindVar (opt_name);
+		char		val[32], pair[96];
+		int			plen;
 
-		SV_GetKPXOptionValue (&kpx_sync_opts[i], v, val, sizeof(val));
+		SV_GetKPXOptionValue (SV_KPXSyncOptDefault (i), v, val, sizeof(val));
 		if (!val[0])
 			continue;
-		Com_sprintf (pair, sizeof(pair), "%s=%s;", kpx_sync_opts[i].cvar, val);
+		Com_sprintf (pair, sizeof(pair), "%s=%s;", opt_name, val);
 		plen = (int)strlen (pair);
 		if (len + plen + 2 >= (int)sizeof(line))
 		{
@@ -1021,10 +920,10 @@ void SV_SendKPXOptionsToClient (client_t *cl)
 
 void SV_CheckKPXOptionsSync (void)
 {
-	static char		s_last_vals[KPX_SYNC_OPT_COUNT][32];
-	static cvar_t	*s_opt_cvars[KPX_SYNC_OPT_COUNT];
+	static char		s_last_vals[KPX_SYNC_OPT_MAX][32];
+	static cvar_t	*s_opt_cvars[KPX_SYNC_OPT_MAX];
 	static int		s_last_spawncount = -1;
-	int				i, j, len;
+	int				i, j, len, opt_count;
 	char			line[280];
 	qboolean		any_changed = false;
 	qboolean		have_kpx_client = false;
@@ -1032,13 +931,17 @@ void SV_CheckKPXOptionsSync (void)
 	if (sv.state != ss_game)
 		return;
 
+	opt_count = SV_KPXSyncOptCount ();
+	if (opt_count > KPX_SYNC_OPT_MAX)
+		opt_count = KPX_SYNC_OPT_MAX;
+
 	if (s_last_spawncount != svs.spawncount)
 	{
 		s_last_spawncount = svs.spawncount;
-		for (i = 0; i < KPX_SYNC_OPT_COUNT; i++)
+		for (i = 0; i < opt_count; i++)
 		{
-			s_opt_cvars[i] = Cvar_FindVar (kpx_sync_opts[i].cvar);
-			SV_GetKPXOptionValue (&kpx_sync_opts[i], s_opt_cvars[i], s_last_vals[i], sizeof(s_last_vals[i]));
+			s_opt_cvars[i] = Cvar_FindVar (SV_KPXSyncOptName (i));
+			SV_GetKPXOptionValue (SV_KPXSyncOptDefault (i), s_opt_cvars[i], s_last_vals[i], sizeof(s_last_vals[i]));
 		}
 		return;
 	}
@@ -1055,14 +958,15 @@ void SV_CheckKPXOptionsSync (void)
 	strcpy (line, "\x7fp opts ");
 	len = (int)strlen (line);
 
-	for (i = 0; i < KPX_SYNC_OPT_COUNT; i++)
+	for (i = 0; i < opt_count; i++)
 	{
-		char	val[32], pair[96];
-		int		plen;
+		const char	*opt_name = SV_KPXSyncOptName (i);
+		char		val[32], pair[96];
+		int			plen;
 
 		if (!s_opt_cvars[i])
-			s_opt_cvars[i] = Cvar_FindVar (kpx_sync_opts[i].cvar);
-		SV_GetKPXOptionValue (&kpx_sync_opts[i], s_opt_cvars[i], val, sizeof(val));
+			s_opt_cvars[i] = Cvar_FindVar (opt_name);
+		SV_GetKPXOptionValue (SV_KPXSyncOptDefault (i), s_opt_cvars[i], val, sizeof(val));
 		if (strcmp (val, s_last_vals[i]) == 0)
 			continue;
 
@@ -1073,7 +977,7 @@ void SV_CheckKPXOptionsSync (void)
 		if (!have_kpx_client)
 			continue;
 
-		Com_sprintf (pair, sizeof(pair), "%s=%s;", kpx_sync_opts[i].cvar, val);
+		Com_sprintf (pair, sizeof(pair), "%s=%s;", opt_name, val);
 		plen = (int)strlen (pair);
 		if (len + plen + 2 >= (int)sizeof(line))
 		{

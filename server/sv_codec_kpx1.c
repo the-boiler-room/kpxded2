@@ -246,3 +246,118 @@ const sv_codec_t *SV_Codec_ForClient (const client_t *cl)
 		return cl->codec;
 	return SV_Codec_SelectForClient (cl);
 }
+
+/*
+ * KPX Option Sync registry (lockstep with KPX client kp_features.c KP_SYNC_SERVER_OPT
+ * plus live vote-menu, JoyBots, VR, and Xmas cvars).
+ */
+typedef struct {
+	const char	*cvar;
+	const char	*stock_default;
+} kpx_sync_opt_t;
+
+static const kpx_sync_opt_t kpx_sync_opts[] = {
+	{ "sv_no_weapon_rng",       "0"  },
+	{ "sv_melee_balance",       "0"  },
+	{ "sv_killer_armor",        "0"  },
+	{ "sv_killer_health",       "0"  },
+	{ "sv_respawn_time",        "1"  },
+	{ "sv_item_timers",         "0"  },
+	{ "sv_respawn_armor",       "-1" },
+	{ "sv_respawn_health",      "-1" },
+	{ "sv_respawn_mods",        "-1" },
+	{ "sv_respawn_weapons",     "-1" },
+	{ "sv_respawn_ammo",        "-1" },
+	{ "sv_respawn_powerups",    "-1" },
+	{ "sv_activate_range",      "0"  },
+	{ "sv_melee_cone",          "0"  },
+	{ "sv_flame_hit",           "0"  },
+	{ "sv_magmod_drop_invuln",  "0"  },
+	{ "sv_persist_pistol_mods", "0"  },
+	{ "sv_allow_dm_entities",   "0"  },
+	{ "sv_dm_cutscenes",        "0"  },
+	{ "sv_fall_impact",         "0"  },
+	{ "bm_cash_transfer",       "0"  },
+	{ "bm_team_grenades",       "0"  },
+	{ "bm_cash_particles",      "0"  },
+	{ "bm_bag_return_near",     "0"  },
+	{ "bm_bag_return_auto",     "0"  },
+	{ "bm_team_softcoll",       "0"  },
+	{ "sv_easy_ladders",        "1"  },
+	{ "sv_stealth_doors",       "0"  },
+	{ "sv_pull_doors",          "0"  },
+	{ "sv_team_outline",        "0"  },
+	{ "sv_auto_balance",        "0"  },
+	{ "crash_quick_nade",       "0"  },
+	{ "crash_fast_equip",       "0"  },
+	{ "crash_nade_sync",        "0"  },
+	{ "crash_sniper_hs",        "0"  },
+	{ "crash_fix_corpses",      "0"  },
+	{ "crash_bomb_retract",     "0"  },
+	{ "crash_team_outline",     "0"  },
+	{ "crash_kick",             "0"  },
+	{ "sv_kpx_vr_cmds",         "0"  },
+	{ "sv_xmas",                "0"  },
+	/* Live vote-menu & bot state cvars (NULL stock_default = only emit when registered on server) */
+	{ "timelimit",              NULL },
+	{ "map_timelimit",          NULL },
+	{ "cashlimit",              NULL },
+	{ "fraglimit",              NULL },
+	{ "sv_gravity",             NULL },
+	{ "sv_reload_cancel",       NULL },
+	{ "g_weapon_cancel",        NULL },
+	{ "crash_easy_bomb",        NULL },
+	{ "crash_extra_models",     NULL },
+	{ "crash_pointblank_2x",    NULL },
+	{ "crash_melee_50",         NULL },
+	{ "crash_backstab",         NULL },
+	{ "crash_radar_teammates",  NULL },
+	{ "crash_weap_order",       NULL },
+	{ "crash_round_hold",       NULL },
+	{ "jb_crash_bot_vip",       NULL },
+	{ "jb_crash_bot_bomb",      NULL },
+	{ "dm_ragdoll_corpses",     NULL },
+	{ "dm_gore",                NULL },
+	{ "dm_realmode",            NULL },
+	{ "dm_props",               NULL },
+	{ "dm_lightramp",           NULL },
+	{ "dm_cast_bum",            NULL },
+	{ "dm_jumppad_lock",        NULL },
+	{ "dm_modern_entities",     NULL },
+	{ "dm_cast",                NULL },
+	{ "bm_cash_models",         NULL },
+	{ "sv_antilag",             NULL },
+	{ "sv_dm_spawn_fix",        NULL },
+	{ "g_props_model",          NULL },
+	{ "g_entity_scale",         NULL },
+	{ "g_unrestricted_keys",    NULL },
+	{ "g_rat_no_damage",        NULL },
+	{ "antilag",                NULL },
+	{ "props",                  NULL },
+	{ "bonus",                  NULL },
+	{ "no_zoom",                NULL },
+	{ "anti_spawncamp",         NULL },
+	{ "jb_skill",               NULL },
+	{ "jb_chat",                NULL },
+	{ "jb_min_players",         NULL },
+	{ "jb_bot_mode",            NULL }
+};
+
+int SV_KPXSyncOptCount (void)
+{
+	return (int)(sizeof(kpx_sync_opts) / sizeof(kpx_sync_opts[0]));
+}
+
+const char *SV_KPXSyncOptName (int index)
+{
+	if (index < 0 || index >= SV_KPXSyncOptCount ())
+		return NULL;
+	return kpx_sync_opts[index].cvar;
+}
+
+const char *SV_KPXSyncOptDefault (int index)
+{
+	if (index < 0 || index >= SV_KPXSyncOptCount ())
+		return NULL;
+	return kpx_sync_opts[index].stock_default;
+}
