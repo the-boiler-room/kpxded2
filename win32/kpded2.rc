@@ -54,11 +54,7 @@ END
 
 // Icon with lowest ID value placed first to ensure application icon
 // remains consistent on all systems.
-#ifdef KINGPIN
 IDI_ICON2               ICON                    "kp.ico"
-#else
-IDI_ICON2               ICON                    "q2.ico"
-#endif
 
 /////////////////////////////////////////////////////////////////////////////
 //
@@ -111,12 +107,8 @@ BEGIN
     BEGIN
         BLOCK "040004b0"
         BEGIN
-#ifdef KINGPIN
-            VALUE "FileDescription", "kpded2 - Enhanced Kingpin Server"
-#else
-            VALUE "FileDescription", "R1Q2/kpded2 - Enhanced Quake II Server"
-#endif
-            VALUE "FileVersion", "2.2"
+            VALUE "FileDescription", "kpxded2 - Kingpin Extended Dedicated Server"
+            VALUE "FileVersion", "2.3"
         END
     END
     BLOCK "VarFileInfo"

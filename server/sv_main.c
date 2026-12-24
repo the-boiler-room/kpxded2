@@ -162,7 +162,6 @@ cvar_t	*sv_validate_playerskins;
 cvar_t	*sv_idlekick;
 cvar_t	*sv_entity_inuse_hack;
 
-cvar_t	*sv_force_reconnect;
 cvar_t	*sv_download_refuselimit;
 
 cvar_t	*sv_download_drop_file;
@@ -1303,12 +1302,9 @@ static void SVC_DirectConnect (void)
 	int			previousclients;
 
 	qboolean	allowed;
-	qboolean	reconnected;
 
 	char		*pass;
 
-	char		saved_var[32];
-	char		saved_val[32];
 	char		userinfo[MAX_INFO_STRING];
 	//char		key[MAX_INFO_KEY];
 
@@ -1591,8 +1587,6 @@ static void SVC_DirectConnect (void)
 	//newcl = &temp;
 //	memset (newcl, 0, sizeof(client_t));
 
-	saved_var[0] = saved_val[0] = 0;
-
 	// if there is already a slot for this ip, reuse it
 	for (i=0,cl=svs.clients ; i < maxclients->intvalue; i++,cl++)
 	{
@@ -1631,20 +1625,6 @@ static void SVC_DirectConnect (void)
 
 			//r1: clean up last client data
 			SV_CleanClient (cl);
-
-			if (cl->reconnect_var[0])
-			{
-				if (adr->port != cl->netchan.remote_address.port)
-					Com_Printf ("WARNING: %s[%s] reconnected from a different port (%d -> %d)! Tried to use ratbot/proxy or has broken router?\n", LOG_SERVER|LOG_WARNING, Info_ValueForKey (userinfo, "name"), NET_AdrToString (adr), ShortSwap (cl->netchan.remote_address.port), ShortSwap(adr->port));
-
-#if !KINGPIN
-				if (cl->protocol != protocol)
-					Com_Printf ("WARNING: %s[%s] reconnected using a different protocol (%d -> %d)! Why would that happen?\n", LOG_SERVER|LOG_WARNING, Info_ValueForKey (userinfo, "name"), NET_AdrToString (adr), cl->protocol, protocol);
-#endif
-			}
-
-			strcpy (saved_var, cl->reconnect_var);
-			strcpy (saved_val, cl->reconnect_value);
 
 			newcl = cl;
 			goto gotnewcl;
@@ -1899,13 +1879,6 @@ gotnewcl:
 
 	memset (newcl, 0, sizeof(*newcl));
 
-	//r1: reconnect check
-	if (saved_var[0] && saved_val[0])
-	{
-		strcpy (newcl->reconnect_value, saved_val);
-		strcpy (newcl->reconnect_var, saved_var);
-	}
-
 	edictnum = (int)(newcl-svs.clients)+1;
 	ent = EDICT_NUM(edictnum);
 	newcl->edict = ent;
@@ -1942,9 +1915,6 @@ gotnewcl:
 	}
 #endif
 
-	reconnected = (!sv_force_reconnect->string[0] || saved_var[0] || NET_IsLANAddress(adr));
-
-	if (reconnected)
 	{
 		// MH: log userinfo (maybe useful for debugging or stats)
 		Com_Printf ("ConnectInfo: %s\n", LOG_SERVER|LOG_CONNECT, userinfo);
@@ -2022,7 +1992,7 @@ gotnewcl:
 	strcpy (newcl->userinfo, userinfo);
 
 	//r1: this fills in the fields of userinfo.
-	SV_UpdateUserinfo (newcl, reconnected);
+	SV_UpdateUserinfo (newcl, true);
 
 	//r1: netchan init was here
 
@@ -2046,12 +2016,8 @@ gotnewcl:
 		sv_connectmessage->modified = false;
 	}
 
-	if (reconnected)
-	{
-		//only show message on reconnect
-		if (sv_connectmessage->string[0])
-			Netchan_OutOfBandPrint (NS_SERVER, adr, "print\n%s\n", sv_connectmessage->string);
-	}
+	if (sv_connectmessage->string[0])
+		Netchan_OutOfBandPrint (NS_SERVER, adr, "print\n%s\n", sv_connectmessage->string);
 
 	newcl->protocol = protocol;
 	newcl->state = cs_connected;
@@ -4242,10 +4208,6 @@ void SV_Init (void)
 	//r1: don't send ents that are marked !inuse?
 	sv_entity_inuse_hack = Cvar_Get ("sv_entity_inuse_hack", "0", 0);
 	sv_entity_inuse_hack->help = "Save network bandwidth by not sending entities that are marked as no longer in use. This only applies to buggy mods that do not mark entities as unused when they are no longer in use. Note that some mods may have problems with this if set to 1. Default 0.\n";
-
-	//r1: force reconnect?
-	sv_force_reconnect = Cvar_Get ("sv_force_reconnect", "", 0);
-	sv_force_reconnect->help = "Force a quick reconnect to this specified IP/hostname. Useful as an anti-proxy check, specify your full IP:PORT. Default empty.\n";
 
 	//r1: refuse downloads if this many players connected
 	sv_download_refuselimit = Cvar_Get ("sv_download_refuselimit", "0", 0);

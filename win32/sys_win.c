@@ -48,8 +48,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <curl/curl.h>
 #endif
 
-#include "../win32/conproc.h"
-
 // MH: enables separate threads for the main loop and console
 #define CONSOLETHREAD	1
 
@@ -958,9 +956,6 @@ void Sys_Init (void)
 			console_buffer.allowoverflow = true;
 			console_bufferevent = CreateEvent(NULL, FALSE, FALSE, NULL);
 #endif
-
-			// let QHOST hook in
-			InitConProc (argc, argv);	
 		}
 		else
 		{

@@ -1081,12 +1081,6 @@ static void SV_New_f (void)
 	edict_t				*ent;
 	varban_t			*bans;
 
-	//cvar chars that we can use without causing problems on clients.
-	//nocheat uses %var.
-	//r1q2 uses ${var}.
-	//others???. note we like `/~ since it prevents user from using console :)
-	static const char junkChars[] = "!#.-0123456789@<=>?:&ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz~~~~``````";
-
 	Com_DPrintf ("New() from %s\n", sv_client->name);
 
 	if (sv_client->state != cs_connected)
@@ -1139,130 +1133,6 @@ static void SV_New_f (void)
 	if (SV_UserInfoBanned (sv_client))
 		return;
 
-	if (sv_force_reconnect->string[0] && !sv_client->reconnect_done && !NET_IsLANAddress (&sv_client->netchan.remote_address))
-	{
-		if (sv_client->reconnect_var[0] == 0)
-		{
-			int		i;
-			int		j;
-			int		rnd, rnd2;
-
-			int		varindex;
-			int		conindex;
-			int		realIndex = 0;
-			int		serverIndex;
-
-			char	aliasConnect[4][8];
-			char	aliasSet[4][8];
-
-			char	aliasJunk[10][8];
-			char	randomIP[10][64];
-
-			for (i = 0; i < sizeof(sv_client->reconnect_var)-1; i++)
-			{
-				sv_client->reconnect_var[i] = junkChars[(int)(random() * (sizeof(junkChars)-1))];
-			}
-
-			for (i = 0; i < sizeof(sv_client->reconnect_var)-1; i++)
-				sv_client->reconnect_value[i] = junkChars[(int)(random() * (sizeof(junkChars)-1))];
-
-			for (i = 0; i < 4; i++)
-			{
-				for (j = 0; j < sizeof(aliasSet[0])-1; j++)
-					aliasSet[i][j] = junkChars[(int)(random() * (sizeof(junkChars)-1))];
-				aliasSet[i][j] = 0;
-			}
-
-			for (i = 0; i < 4; i++)
-			{
-				for (j = 0; j < sizeof(aliasConnect[0])-1; j++)
-					aliasConnect[i][j] = junkChars[(int)(random() * (sizeof(junkChars)-1))];
-				aliasConnect[i][j] = 0;
-			}
-
-			for (i = 0; i < 10; i++)
-			{
-				for (j = 0; j < sizeof(aliasJunk[0])-1; j++)
-					aliasJunk[i][j] = junkChars[(int)(random() * (sizeof(junkChars)-1))];
-
-				aliasJunk[i][j] = 0;
-				Com_sprintf (randomIP[i], sizeof(randomIP[0]), "%d.%d.%d.%d:%d", (int)(random() * 255),  (int)(random() * 255), (int)(random() * 255), (int)(random() * 255), server_port);
-			}
-
-			serverIndex = (int)(random() * 9);
-
-			Q_strncpy (randomIP[serverIndex], sv_force_reconnect->string, sizeof(randomIP[0])-1);
-
-			conindex = (int)(random() * 9);
-			varindex = (int)(random() * 9);
-
-			MSG_BeginWriting (svc_stufftext);
-			MSG_WriteString (va("set %s set\n", aliasSet[0]));
-			SV_AddMessage (sv_client, true);
-
-			MSG_BeginWriting (svc_stufftext);
-			MSG_WriteString (va("$%s %s $%s\n", aliasSet[0], aliasSet[1], aliasSet[0]));
-			SV_AddMessage (sv_client, true);
-
-			MSG_BeginWriting (svc_stufftext);
-			MSG_WriteString (va("$%s %s $%s\n", aliasSet[1], aliasSet[2], aliasSet[1]));
-			SV_AddMessage (sv_client, true);
-
-			MSG_BeginWriting (svc_stufftext);
-			MSG_WriteString (va("$%s %s $%s\n", aliasSet[2], aliasSet[3], aliasSet[0]));
-			SV_AddMessage (sv_client, true);
-
-			for (i = 0; i < 10; i++)
-			{
-				rnd = (int)(random () * 3);
-				rnd2 = (int)(random () * 3);
-				if (i == conindex)
-				{
-					MSG_BeginWriting (svc_stufftext);
-					MSG_WriteString (va ("$%s %s connect\n", aliasSet[rnd], aliasConnect[rnd2]));
-					SV_AddMessage (sv_client, true);
-					realIndex = rnd2;
-				}
-				else if ((int)(random() * 5) == 3)
-				{
-					MSG_BeginWriting (svc_stufftext);
-					MSG_WriteString (va ("$%s %s connect\n", aliasSet[rnd], aliasConnect[rnd2]));
-					SV_AddMessage (sv_client, true);
-				}
-				if (i == varindex)
-				{
-					MSG_BeginWriting (svc_stufftext);
-					MSG_WriteString (va ("$%s %s %s\n", aliasSet[rnd], sv_client->reconnect_var, sv_client->reconnect_value));
-					SV_AddMessage (sv_client, true);
-				}
-				MSG_BeginWriting (svc_stufftext);
-				MSG_WriteString (va ("$%s %s %s\n", aliasSet[rnd], aliasJunk[i], randomIP[i]));
-				SV_AddMessage (sv_client, true);
-			}
-
-			MSG_BeginWriting (svc_stufftext);
-			MSG_WriteString (va ("$%s $%s\n",  aliasConnect[realIndex], aliasJunk[serverIndex]));
-			SV_AddMessage (sv_client, true);
-
-			if (sv_client->netchan.reliable_length)
-			{
-				//FIXME: why does this happen?
-				Com_Printf ("WARNING: Calling SV_WriteReliableMessages for %s but netchan already has %d bytes of data! This shouldn't happen.\n", LOG_SERVER|LOG_WARNING, sv_client->name, sv_client->netchan.reliable_length);
-				Com_Printf ("Netchan data: %s\n", LOG_GENERAL, MakePrintable (sv_client->netchan.message.data, sv_client->netchan.message.cursize));
-			}
-			else
-			{
-				//add to netchan immediately since we destroy it next line
-				SV_WriteReliableMessages (sv_client, sv_client->netchan.message.buffsize);
-			}
-
-			//give them 5 seconds to reconnect
-			//sv_client->lastmessage = svs.realtime - ((timeout->intvalue - 5) * 1000);
-			SV_DropClient (sv_client, false);
-			return;
-		}
-	}
-
 	//
 	// serverdata needs to go over for all types of servers
 	// to make sure the protocol is right, and to set the gamedir
@@ -1313,16 +1183,6 @@ static void SV_New_f (void)
 	MSG_BeginWriting (svc_stufftext);
 	MSG_WriteString ("\n");
 	SV_AddMessage (sv_client, true);
-
-	if (sv_force_reconnect->string[0] && !sv_client->reconnect_done && !NET_IsLANAddress (&sv_client->netchan.remote_address))
-	{
-		if (sv_client->reconnect_var[0])
-		{
-			MSG_BeginWriting (svc_stufftext);
-			MSG_WriteString (va ("cmd \177c %s $%s\n", sv_client->reconnect_var, sv_client->reconnect_var));
-			SV_AddMessage (sv_client, true);
-		}
-	}
 
 	if (!sv_client->versionString)
 	{
@@ -1715,13 +1575,6 @@ void SV_ClientBegin (client_t *cl)
 	else if (cl->handshake_nonce[0] && !cl->nodata && !NET_IsLocalHost (&cl->netchan.remote_address))
 	{
 		Com_Printf ("WARNING: Didn't receive handshake proof from %s[%s], client dropped.\n", LOG_SERVER|LOG_WARNING, cl->name, NET_AdrToString (&cl->netchan.remote_address));
-		SV_DropClient (cl, false);
-		return;
-	}
-	else if (cl->reconnect_var[0])
-	{
-		//r1: or the reconnect cvar...
-		Com_Printf ("WARNING: Client %s[%s] didn't respond to reconnect check, hacked/broken client? Client dropped.\n", LOG_SERVER|LOG_WARNING, cl->name, NET_AdrToString (&cl->netchan.remote_address));
 		SV_DropClient (cl, false);
 		return;
 	}
@@ -3118,12 +2971,6 @@ static void SV_CvarResult_f (void)
 		if (sv_client->versionString)
 			Z_Free (sv_client->versionString);
 		sv_client->versionString = CopyString (result, TAGMALLOC_CVARBANS);
-	}
-	else if (!strcmp (Cmd_Argv(1), sv_client->reconnect_var))
-	{
-		sv_client->reconnect_var[0] = sv_client->reconnect_value[0] = 0;
-		sv_client->reconnect_done = true;
-		return;
 	}
 	// MH: check that cl_maxfps is within sv_minpps - sv_maxpps range
 	else if (!strcmp (Cmd_Argv(1), "\177fps"))

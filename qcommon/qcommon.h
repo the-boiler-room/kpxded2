@@ -22,9 +22,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifndef _QCOMMON_H
 
-#if KINGPIN
-#define NPROFILE 1
+#ifndef KINGPIN
+#define KINGPIN 1
 #endif
+
+#define NPROFILE 1
 
 #include "../build.h"
 
@@ -36,11 +38,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "../game/q_shared.h"
 
-#if KINGPIN
 #define	BASEDIRNAME	"main"
-#else
-#define	BASEDIRNAME	"baseq2"
-#endif
 
 #ifdef _WIN32
 	#ifdef _WIN64
@@ -141,11 +139,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 	#define PRODUCTNAMELOWER "r1q2 (mod)"
 #endif
 
-#if KINGPIN
 #define R1Q2_VERSION_STRING "kpded " VERSION " " CPUSTRING " " __DATE__ " " BUILDSTRING
-#else
-#define R1Q2_VERSION_STRING "R1Q2/kpded " VERSION " " CPUSTRING " " __DATE__ " " BUILDSTRING
-#endif
 
 //============================================================================
 
@@ -297,14 +291,6 @@ qboolean isvalidchar (int c);
 void Info_Print (const char *s);
 
 
-/* crc.h */
-
-void CRC_Init(uint16 /*@out@*/*crcvalue);
-void CRC_ProcessByte(uint16 *crcvalue, byte data);
-uint16 CRC_Value(uint16 crcvalue);
-uint16 CRC_Block (byte *start, int count);
-
-
 /*
 ==============================================================
 
@@ -315,18 +301,7 @@ PROTOCOL
 
 // protocol.h -- communications protocols
 
-#if KINGPIN
 #define	PROTOCOL_ORIGINAL	32
-#else
-#define	PROTOCOL_ORIGINAL	34
-#define	PROTOCOL_R1Q2		35
-
-#define	MINOR_VERSION_R1Q2				1905
-
-//minimum versions for some features
-#define MINOR_VERSION_R1Q2_UCMD_UPDATES	1904
-#define	MINOR_VERSION_R1Q2_32BIT_SOLID	1905
-#endif
 
 //=========================================
 

@@ -21,10 +21,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "qcommon.h"
 #include "redblack.h"
 
-#if !defined(NO_ZLIB) && !KINGPIN
-#include "unzip.h"
-#endif
-
 #include <sys/types.h>
 #include <sys/stat.h>
 #ifdef _WIN32

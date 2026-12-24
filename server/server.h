@@ -330,10 +330,6 @@ typedef struct client_s
 	//r1: version string
 	char			*versionString;
 
-	char			reconnect_var[32];
-	char			reconnect_value[32];
-	qboolean		reconnect_done;
-
 	messagelist_t	*messageListData;
 	messagelist_t	*msgListStart;
 	messagelist_t	*msgListEnd;
@@ -584,7 +580,6 @@ extern	cvar_t		*sv_validate_playerskins;
 extern	cvar_t		*sv_idlekick;
 
 extern	cvar_t		*sv_entity_inuse_hack;
-extern	cvar_t		*sv_force_reconnect;
 
 extern	cvar_t		*timeout;
 extern	cvar_t		*sv_download_refuselimit;
