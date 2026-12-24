@@ -2760,13 +2760,13 @@ fail:
 	}
 
 	//download should be ok by here
-	if (offset == 0 && !ismodpath
+	if (offset == 0
 		&& (sv_client->has_kpxopts || sv_client->kpx_capable)
 		&& sv_downloadurl && sv_downloadurl->string[0])
 	{
 		char httpdl_cmd[768];
 		qboolean allow_priv = (sv_downloadurl_allow_private && sv_downloadurl_allow_private->intvalue != 0) ? true : false;
-		if (SV_HttpDL_FormatFileDirective (sv_downloadurl->string, relpath, NULL,
+		if (SV_HttpDL_FormatFileDirective (sv_downloadurl->string, ismodpath ? name : relpath, NULL,
 			(uint64)sv_client->downloadsize, allow_priv, httpdl_cmd, sizeof(httpdl_cmd)))
 		{
 			MSG_BeginWriting (svc_stufftext);

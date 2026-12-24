@@ -992,6 +992,86 @@ static void test_gamemap_p32_p33_transitions (void)
 	cleanup_test_client (&cl);
 }
 
+/*
+==============================================================================
+11. SetLevelMode EDICT TABLE REALLOCATION (2048 <-> 16384) REBIND SAFETY
+==============================================================================
+*/
+static void test_set_level_mode_edict_rebind (void)
+{
+	const int		mc = 8;
+	client_t		clients[8];
+	game_export_t	mock_ge;
+	edict_t			*pool_p32 = NULL;
+	edict_t			*pool_p33 = NULL;
+	edict_t			*pool_p32_2 = NULL;
+	client_t		*saved_clients = svs.clients;
+	game_export_t	*saved_ge = ge;
+	int				saved_mc = s_maxcl_cvar.intvalue;
+	int				i;
+
+	memset (clients, 0, sizeof(clients));
+	memset (&mock_ge, 0, sizeof(mock_ge));
+
+	pool_p32 = (edict_t *)calloc (MAX_EDICTS, sizeof(edict_t));
+	CHECK (pool_p32 != NULL, "allocated initial 2048-edict P32 g_edicts pool");
+	mock_ge.edicts = pool_p32;
+	mock_ge.edict_size = (int)sizeof(edict_t);
+	mock_ge.max_edicts = MAX_EDICTS;
+	mock_ge.num_edicts = mc + 1;
+
+	svs.clients = clients;
+	ge = &mock_ge;
+	s_maxcl_cvar.intvalue = mc;
+
+	/* Initial P32 binding */
+	SV_RebindClientEdicts ();
+	for (i = 0; i < mc; i++)
+	{
+		CHECK (clients[i].edict == &pool_p32[i + 1], "initial P32 client edict bound to pool_p32[i+1]");
+		CHECK (clients[i].edict->s.number == i + 1, "initial P32 client edict->s.number == i+1");
+	}
+
+	/* Simulate SetLevelMode(true): reallocate g_edicts 2048 -> 16384 and poison/free old pool */
+	pool_p33 = (edict_t *)calloc (KPX_DEFAULT_MAX_EDICTS, sizeof(edict_t));
+	CHECK (pool_p33 != NULL && pool_p33 != pool_p32, "allocated 16384-edict P33 g_edicts pool");
+	memset (pool_p32, 0xDD, MAX_EDICTS * sizeof(edict_t));
+	free (pool_p32);
+	pool_p32 = NULL;
+
+	mock_ge.edicts = pool_p33;
+	mock_ge.max_edicts = KPX_DEFAULT_MAX_EDICTS;
+
+	SV_RebindClientEdicts ();
+	for (i = 0; i < mc; i++)
+	{
+		CHECK (clients[i].edict == &pool_p33[i + 1], "P32->P33 SetLevelMode rebinds svs.clients[i].edict to pool_p33[i+1]");
+		CHECK (clients[i].edict->s.number == i + 1, "P32->P33 SetLevelMode restores edict->s.number == i+1");
+	}
+
+	/* Simulate SetLevelMode(false): downgrade g_edicts 16384 -> 2048 and poison/free P33 pool */
+	pool_p32_2 = (edict_t *)calloc (MAX_EDICTS, sizeof(edict_t));
+	CHECK (pool_p32_2 != NULL && pool_p32_2 != pool_p33, "allocated fresh 2048-edict P32 g_edicts pool");
+	memset (pool_p33, 0xDD, KPX_DEFAULT_MAX_EDICTS * sizeof(edict_t));
+	free (pool_p33);
+	pool_p33 = NULL;
+
+	mock_ge.edicts = pool_p32_2;
+	mock_ge.max_edicts = MAX_EDICTS;
+
+	SV_RebindClientEdicts ();
+	for (i = 0; i < mc; i++)
+	{
+		CHECK (clients[i].edict == &pool_p32_2[i + 1], "P33->P32 SetLevelMode rebinds svs.clients[i].edict to pool_p32_2[i+1]");
+		CHECK (clients[i].edict->s.number == i + 1, "P33->P32 SetLevelMode restores edict->s.number == i+1");
+	}
+
+	free (pool_p32_2);
+	svs.clients = saved_clients;
+	ge = saved_ge;
+	s_maxcl_cvar.intvalue = saved_mc;
+}
+
 int main (void)
 {
 	if (setjmp (abortframe))
@@ -1018,6 +1098,7 @@ int main (void)
 	test_netchan_frag_hardening ();
 	test_step7_misc_and_dispatch ();
 	test_gamemap_p32_p33_transitions ();
+	test_set_level_mode_edict_rebind ();
 
 	printf ("test_kpx_contract: %d checks, %d failures\n", g_checks, g_fails);
 	return g_fails ? 1 : 0;

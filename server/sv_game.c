@@ -1099,12 +1099,21 @@ it is changing to a different game directory.
 */
 void SV_ShutdownGameProgs (void)
 {
+	int i;
+
 	if (!ge)
 		return;
 	ge->Shutdown ();
 	SV_PluginUnloadAll ();
 	Sys_UnloadGame ();
 	ge = NULL;
+	sv_player = NULL;
+	sv_thinking_client = NULL;
+	if (svs.clients && maxclients)
+	{
+		for (i = 0; i < maxclients->intvalue; i++)
+			svs.clients[i].edict = NULL;
+	}
 	svs.kpx_game_ex = false;
 	svs.kpx_client_pmove_ex_offset = 0;
 	svs.kpx_set_level_mode = NULL;

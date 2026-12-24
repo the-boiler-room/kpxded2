@@ -252,6 +252,26 @@ const sv_codec_t *SV_Codec_ForClient (const client_t *cl)
 }
 
 /*
+ * Rebind all svs.clients[i].edict pointers (and ent->s.number = i + 1) into the
+ * current ge->edicts table. Must be called immediately after SetLevelMode
+ * reallocates g_edicts (2048 <-> 16384) and SV_PluginSyncExports() syncs ge.
+ */
+void SV_RebindClientEdicts (void)
+{
+	int i;
+
+	if (!ge || !ge->edicts || ge->edict_size <= 0 || !svs.clients || !maxclients)
+		return;
+
+	for (i = 0; i < maxclients->intvalue; i++)
+	{
+		edict_t *ent = EDICT_NUM (i + 1);
+		ent->s.number = i + 1;
+		svs.clients[i].edict = ent;
+	}
+}
+
+/*
  * Allocate, resize, or refresh per-client buffers for the client's active protocol.
  * Safe across all connected-client gamemap transitions (P32->P32, P32->P33, P33->P33, P33->P32):
  *  - Always refreshes cl->lastlines = sv.kpx_baselines on P33 (prevents UAF after SV_FreeLevelBuffers)

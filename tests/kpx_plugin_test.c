@@ -560,6 +560,26 @@ static void test_plugin_stack_and_ragdoll (void)
 	wrapped_gi.linkentity(&e_link);
 	CHECK(e_link.solid == SOLID_BBOX, "ragdoll plugin preserves live player SOLID_BBOX");
 
+	/* Test 5: SV_PluginSyncExports propagates reallocated real_ge->edicts immediately (SetLevelMode 2048 <-> 16384) */
+	{
+		edict_t *p33_edicts = (edict_t *)calloc(256, sizeof(edict_t));
+		CHECK(p33_edicts != NULL, "allocated mock P33 edicts array");
+		g_real_ge.edicts = p33_edicts;
+		g_real_ge.max_edicts = 16384;
+		g_real_ge.num_edicts = 33;
+		SV_PluginSyncExports();
+		CHECK(ge->edicts == p33_edicts && ge->max_edicts == 16384 && ge->num_edicts == 33,
+			"SV_PluginSyncExports immediately updates proxy ge->edicts/max_edicts/num_edicts");
+
+		g_real_ge.edicts = g_mock_edicts;
+		g_real_ge.max_edicts = 2048;
+		g_real_ge.num_edicts = 12;
+		SV_PluginSyncExports();
+		CHECK(ge->edicts == g_mock_edicts && ge->max_edicts == 2048 && ge->num_edicts == 12,
+			"SV_PluginSyncExports immediately restores proxy ge->edicts on P33->P32 downgrade");
+		free(p33_edicts);
+	}
+
 	ge->Shutdown();
 	SV_PluginUnloadAll();
 }

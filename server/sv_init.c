@@ -19,6 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "server.h"
+#include "sv_plugin.h"
 
 #ifdef _WIN32
 #include <process.h>
@@ -763,8 +764,17 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 			sv.kpx_reason[sizeof(sv.kpx_reason) - 1] = 0;
 		}
 
+		AntiLag_ResetAll ();
+		SV_ItemTimers_Reset ();
+		sv_player = NULL;
+		sv_thinking_client = NULL;
+
 		if (svs.kpx_game_ex && svs.kpx_set_level_mode)
+		{
 			svs.kpx_set_level_mode (level_kpx, level_kpx ? &svs.kpx_ext_limits : &svs.kpx_stock_limits);
+			SV_PluginSyncExports ();
+			SV_RebindClientEdicts ();
+		}
 
 		sv_kpx_load_overflow = false;
 
@@ -980,6 +990,7 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 
 			//r1ch: override what the game dll may or may not have set for this with the true value
 			Com_sprintf (sv.configstrings[CS_MAXCLIENTS], sizeof(sv.configstrings[0]), "%d", maxclients->intvalue);
+			SV_RebindClientEdicts ();
 
 			if (allow_download_maps->intvalue)
 			{

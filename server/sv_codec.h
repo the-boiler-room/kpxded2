@@ -131,6 +131,7 @@ qboolean	SV_TransitionClientProtocol (struct client_s *cl,
 										 int num_verts,
 										 char *reject_msg,
 										 size_t reject_size);
+void		SV_RebindClientEdicts (void);
 
 /* Shared helpers exposed for codec implementations and contract tests */
 void		SV_Codec_DecodeArmorStat (int raw, const char *light_tag, const char *heavy_tag, const char **out_tag, int *out_val);

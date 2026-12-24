@@ -48,6 +48,11 @@ static void SV_PluginSyncGE (void)
 	sv_plugin_ge_proxy.max_edicts = sv_plugin_real_ge->max_edicts;
 }
 
+void SV_PluginSyncExports (void)
+{
+	SV_PluginSyncGE ();
+}
+
 static qboolean SV_PluginPathSafe (const char *rel)
 {
 	size_t len;

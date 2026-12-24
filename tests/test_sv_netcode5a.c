@@ -665,6 +665,9 @@ static void Test_HttpDL (void)
 	CHECK (strstr (cmd, "\177p httpdl get maps/kpdm1.bsp 123456 0123456789abcdef0123456789abcdef") != NULL);
 	CHECK (SV_HttpDL_FormatFileDirective ("https://dl.example.com/kp", "maps/kpdm1.bsp", NULL, 123456ULL, false, cmd, sizeof(cmd)));
 	CHECK (strcmp (cmd, "\177p httpdl get maps/kpdm1.bsp 123456\n") == 0);
+	CHECK (SV_HttpDL_FormatFileDirective ("https://dl.example.com/kp", "@modpack/maps/custom.bsp", NULL, 98765ULL, false, cmd, sizeof(cmd)));
+	CHECK (strcmp (cmd, "\177p httpdl get @modpack/maps/custom.bsp 98765\n") == 0);
+	CHECK (!SV_HttpDL_FormatFileDirective ("https://dl.example.com/kp", "@modpack/../evil.bsp", NULL, 98765ULL, false, cmd, sizeof(cmd)));
 	CHECK (!SV_HttpDL_FormatFileDirective ("https://dl.example.com/kp", "maps/kpdm1.bsp", "not-a-sha", 123456ULL, false, cmd, sizeof(cmd)));
 	CHECK (!SV_HttpDL_FormatFileDirective ("https://dl.example.com/kp", "../evil.bsp", NULL, 123456ULL, false, cmd, sizeof(cmd)));
 }
