@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "server.h"
 #include "sv_plugin.h"
 #include "../geoip/maxminddb.h"
+#include <malloc.h>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -452,6 +453,8 @@ or crashing.
 */
 void SV_DropClient (client_t *drop, qboolean notify)
 {
+	qboolean was_human = (drop->state >= cs_connected && !SV_IsBotClientName (drop->name)) ? true : false;
+
 	// add/force the disconnect
 	if (notify)
 	{
@@ -489,6 +492,8 @@ void SV_DropClient (client_t *drop, qboolean notify)
 
 	drop->state = cs_zombie;
 	drop->name[0] = 0;
+	if (was_human && SV_CountHumanPlayers () == 0)
+		svs.last_human_disconnect_time = curtime ? curtime : 1u;
 	SV_Vote_ClientDrop (drop);
 	SV_AutoRecordCheckHumans ();
 	SV_InvalidateStatusCache ();
@@ -903,12 +908,84 @@ int SV_CountInDllBots (void)
 	return bots;
 }
 
+qboolean SV_ShouldEnterAutoIdle (qboolean autoidle_on, qboolean already_idle, qboolean vote_pending_reset,
+	int human_count, uint32 now_ms, uint32 map_boot_ms, uint32 last_human_dc_ms)
+{
+	if (!autoidle_on || already_idle || vote_pending_reset)
+		return false;
+	if (human_count > 0)
+		return false;
+	/* Gate 1: >= 10s post-map-boot so startup scripts, game timers, and initial bot spawns settle */
+	if ((uint32)(now_ms - map_boot_ms) < 10000u)
+		return false;
+	/* Gate 2: >= 65s after last human disconnect (clears 15-20s SV_Vote_PendingEmptyReset + 60s mod ResetServer(true)) */
+	if (last_human_dc_ms != 0 && (uint32)(now_ms - last_human_dc_ms) < 65000u)
+		return false;
+	return true;
+}
+
+void SV_EnterIdle (void)
+{
+	int i;
+
+	if (svs.idle_active)
+		return;
+	svs.idle_active = true;
+
+	/* Expire zombie slots immediately without disturbing active bot slots */
+	if (svs.clients && maxclients)
+	{
+		for (i = 0; i < maxclients->intvalue; i++)
+		{
+			if (svs.clients[i].state == cs_zombie)
+				svs.clients[i].lastmessage = 0;
+		}
+	}
+
+	/* Purge transient caches and buffers for near-zero 12-server fleet RSS */
+	ClearCachedDownloads ();
+	CM_PurgeVisCache ();
+	SV_Ents_PurgeTransient ();
+	SV_Send_PurgeTransient ();
+	SV_World_PurgeTransient ();
+
+	fflush (stdout);
+	if (svs.demofile)
+		fflush (svs.demofile);
+
+#ifdef _WIN32
+	_heapmin ();
+#elif defined(__GLIBC__)
+	malloc_trim (0);
+#endif
+
+	/* Release OS high-res timer (timeEndPeriod(1) on Win32 / PR_SET_TIMERSLACK 50ms on Linux) */
+	Sys_SetIdleTimerMode (true);
+
+	Com_Printf ("Entering idle mode (caches purged, timer relaxed)\n", LOG_SERVER | LOG_NOTICE);
+}
+
 void SV_ExitIdle (void)
 {
+	int i;
+
+	Sys_SetIdleTimerMode (false);
+
+	if (svs.idle_active)
+	{
+		svs.idle_active = false;
+		if (svs.clients && maxclients)
+		{
+			for (i = 0; i < maxclients->intvalue; i++)
+			{
+				if (svs.clients[i].state >= cs_connected)
+					svs.clients[i].lastmessage = svs.realtime;
+			}
+		}
+	}
+
 	if (g_idle && g_idle->intvalue)
 		Cvar_ForceSet ("g_idle", "0");
-	svs.idle_active = false;
-	Sys_SetIdleTimerMode (false);
 }
 
 static void SVC_Info (qboolean oob_checked)
@@ -2218,6 +2295,8 @@ gotnewcl:
 	SV_InvalidateStatusCache ();
 
 	// MH: disable idle mode (challenge-verified connect wakes server in <0.1 ms)
+	if (!SV_IsBotClientName (newcl->name))
+		svs.last_human_disconnect_time = 0;
 	SV_ExitIdle ();
 
 #ifdef _WIN32
@@ -2464,6 +2543,7 @@ static void SVC_RemoteCommand (void)
 
 		if (allowed)
 		{
+			SV_ExitIdle ();
 			Cmd_ExecuteString (remaining);
 			Com_EndRedirect (true);
 			Com_Printf ("Rcon from %s[%s]: %s\n", LOG_SERVER, NET_AdrToString (&net_from), FindPlayer(&net_from), remaining);
@@ -3570,22 +3650,20 @@ static void SV_RunPmoves (int msec)
 	}
 }
 
-// MH: activate auto-idle mode if the server is empty
+// MH + KPX: activate near-free auto-idle mode after 10s post-boot and 65s post-human-disconnect grace
 static void SV_CheckAutoIdle (void)
 {
-	int		i;
-	client_t	*cl;
-
-	if (!sv_autoidle->intvalue || g_idle->intvalue)
+	if (!SV_ShouldEnterAutoIdle (
+			(sv_autoidle && sv_autoidle->intvalue != 0) ? true : false,
+			(g_idle && g_idle->intvalue != 0) ? true : false,
+			SV_Vote_PendingEmptyReset (),
+			SV_CountHumanPlayers (),
+			curtime,
+			sv.map_boot_time,
+			svs.last_human_disconnect_time))
 		return;
 
-	for (i=0,cl=svs.clients ; i<maxclients->intvalue ; i++,cl++)
-	{
-		if (cl->state)
-			return;
-	}
-
-	Cvar_ForceSet("g_idle", "1");
+	Cvar_ForceSet ("g_idle", "1");
 }
 
 /*
@@ -4047,17 +4125,18 @@ static void _rcon_buffsize_changed (cvar_t *var, char *oldvalue, char *newvalue)
 	}
 }
 
-// MH: check that idle mode can be enabled
+// MH + KPX: check that idle mode can be enabled (only humans block idle; bots do not)
 static void _g_idle_changed (cvar_t *var, char *oldvalue, char *newvalue)
 {
+	(void)oldvalue;
+	(void)newvalue;
 	if (var->intvalue)
 	{
-		// idle mode is only allowed on an empty server
-		if (SV_CountPlayers())
+		if (SV_CountHumanPlayers ())
 		{
 			if (sv_gamedebug->intvalue)
 			{
-				Com_Printf("GAME WARNING: Attempt to activate g_idle while server is not empty.\n", LOG_SERVER | LOG_WARNING | LOG_GAMEDEBUG);
+				Com_Printf("GAME WARNING: Attempt to activate g_idle while humans are connected.\n", LOG_SERVER | LOG_WARNING | LOG_GAMEDEBUG);
 				if (sv_gamedebug->intvalue > 1)
 					Sys_DebugBreak();
 			}
@@ -4066,14 +4145,12 @@ static void _g_idle_changed (cvar_t *var, char *oldvalue, char *newvalue)
 		}
 		else
 		{
-			// make any zombies timeout immediately
-			int		i;
-			client_t	*cl;
-			for (i=0, cl=svs.clients; i<maxclients->intvalue; i++, cl++)
-				cl->lastmessage = 0;
-
-			Com_Printf("Entering idle mode\n", LOG_SERVER|LOG_NOTICE);
+			SV_EnterIdle ();
 		}
+	}
+	else if (svs.idle_active)
+	{
+		SV_ExitIdle ();
 	}
 }
 
@@ -4583,9 +4660,9 @@ void SV_Init (void)
 	g_idle = Cvar_Get ("g_idle", "0", CVAR_NOSET);
 	g_idle->changed = _g_idle_changed;
 
-	// MH: automatically enable idle mode when the server is empty
-	sv_autoidle = Cvar_Get ("sv_autoidle", "0", 0);
-	sv_autoidle->help = "Suspend the game when the server is empty. Default 0.\n";
+	// MH + KPX: automatically enable near-free idle mode when empty (default 1 in kpxded2)
+	sv_autoidle = Cvar_Get ("sv_autoidle", "1", 0);
+	sv_autoidle->help = "Suspend the game and purge caches when no humans are connected (10s post-boot, 65s post-disconnect grace). Default 1.\n";
 
 	// MH: GeoIP database
 	sv_geoipdb = Cvar_Get ("sv_geoipdb", Sys_FileLength("GeoLite2-Country.mmdb") > 0 ? "GeoLite2-Country.mmdb" : "", 0);
