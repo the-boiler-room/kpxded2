@@ -70,6 +70,13 @@ void (EXPORT *Z_Free)(const void *buf) = Stub_Z_Free;
 
 extern byte	*cmod_base;
 extern int	numclusters;
+void CMod_LoadSurfaces (lump_t *l);
+void CMod_LoadPlanes (lump_t *l);
+void CMod_LoadBrushSides (lump_t *l);
+void CMod_LoadBrushes (lump_t *l);
+void CMod_LoadLeafBrushes (lump_t *l);
+void CMod_LoadLeafs (lump_t *l);
+void CMod_LoadNodes (lump_t *l);
 void CMod_LoadVisibility (lump_t *l);
 
 static void InitStubCvars (void)
@@ -771,6 +778,339 @@ static void Test_AdaptiveVisCache (void)
 	Test_VisCacheForSize (8192, false);
 }
 
+/*
+==============================================================================
+5. CM_ClipBoxToBrush 6-FACE AXIAL (+X/-X/+Y/-Y/+Z/-Z) & DIAGONAL PARITY
+==============================================================================
+*/
+
+typedef struct
+{
+	float	normal[3];
+	float	dist;
+	uint32	type;
+} ref_plane_t;
+
+static void RefClipBoxToBrush (const ref_plane_t *planes, int nplanes,
+	const vec3_t mins, const vec3_t maxs, const vec3_t p1, const vec3_t p2,
+	qboolean is_point, trace_t *out)
+{
+	int			i, j;
+	float		enterfrac = -1.0f;
+	float		leavefrac = 1.0f;
+	qboolean	getout = false;
+	qboolean	startout = false;
+	const ref_plane_t *clipplane = NULL;
+
+	memset (out, 0, sizeof(*out));
+	out->fraction = 1.0f;
+
+	for (i = 0; i < nplanes; i++)
+	{
+		const ref_plane_t *pl = &planes[i];
+		float dist, d1, d2, f;
+		vec3_t ofs;
+
+		if (!is_point)
+		{
+			for (j = 0; j < 3; j++)
+				ofs[j] = (pl->normal[j] < 0.0f) ? maxs[j] : mins[j];
+			dist = pl->dist - DotProduct (ofs, pl->normal);
+		}
+		else
+		{
+			dist = pl->dist;
+		}
+
+		d1 = DotProduct (p1, pl->normal) - dist;
+		d2 = DotProduct (p2, pl->normal) - dist;
+
+		if (d2 > 0.0f)
+			getout = true;
+		if (d1 > 0.0f)
+			startout = true;
+		if (d1 > 0.0f && d2 >= d1)
+			return;
+		if (d1 <= 0.0f && d2 <= 0.0f)
+			continue;
+
+		if (d1 > d2)
+		{
+			f = (d1 - 0.03125f) / (d1 - d2);
+			if (f > enterfrac)
+			{
+				enterfrac = f;
+				clipplane = pl;
+			}
+		}
+		else
+		{
+			f = (d1 + 0.03125f) / (d1 - d2);
+			if (f < leavefrac)
+				leavefrac = f;
+		}
+	}
+
+	if (!startout)
+	{
+		out->startsolid = true;
+		if (!getout)
+			out->allsolid = true;
+		return;
+	}
+	if (enterfrac < leavefrac && enterfrac > -1.0f && enterfrac < out->fraction)
+	{
+		if (enterfrac < 0.0f)
+			enterfrac = 0.0f;
+		out->fraction = enterfrac;
+		out->contents = CONTENTS_SOLID;
+		if (clipplane)
+		{
+			out->plane.normal[0] = clipplane->normal[0];
+			out->plane.normal[1] = clipplane->normal[1];
+			out->plane.normal[2] = clipplane->normal[2];
+			out->plane.dist = clipplane->dist;
+			out->plane.type = (byte)clipplane->type;
+		}
+	}
+}
+
+static void LoadSyntheticBrushBSP (const ref_plane_t *planes, int nplanes)
+{
+	static byte lump_buf[4096];
+	dplane_t *dp;
+	texinfo_t *ti;
+	dbrushside_t *bs;
+	dbrush_t *br;
+	uint16 *lb;
+	dleaf_t *lf;
+	dnode_t *nd;
+	lump_t l;
+	int i, ofs = 0;
+
+	memset (lump_buf, 0, sizeof(lump_buf));
+	cmod_base = lump_buf;
+
+	/* 1. Surfaces (1 solid surface) */
+	ti = (texinfo_t *)(lump_buf + ofs);
+	strcpy (ti[0].texture, "test_solid");
+	l.fileofs = ofs;
+	l.filelen = (int)sizeof(texinfo_t);
+	CMod_LoadSurfaces (&l);
+	ofs += (l.filelen + 15) & ~15;
+
+	/* 2. Planes: nplanes brush planes + 1 positive X root split plane far away (x = 10000) */
+	dp = (dplane_t *)(lump_buf + ofs);
+	for (i = 0; i < nplanes; i++)
+	{
+		dp[i].normal[0] = planes[i].normal[0];
+		dp[i].normal[1] = planes[i].normal[1];
+		dp[i].normal[2] = planes[i].normal[2];
+		dp[i].dist = planes[i].dist;
+		dp[i].type = planes[i].type;
+	}
+	dp[nplanes].normal[0] = 1.0f;
+	dp[nplanes].normal[1] = 0.0f;
+	dp[nplanes].normal[2] = 0.0f;
+	dp[nplanes].dist = 10000.0f;
+	dp[nplanes].type = PLANE_X;
+	l.fileofs = ofs;
+	l.filelen = (int)((size_t)(nplanes + 1) * sizeof(dplane_t));
+	CMod_LoadPlanes (&l);
+	ofs += (l.filelen + 15) & ~15;
+
+	/* 3. Brush sides (referencing all nplanes) */
+	bs = (dbrushside_t *)(lump_buf + ofs);
+	for (i = 0; i < nplanes; i++)
+	{
+		bs[i].planenum = (uint16)i;
+		bs[i].texinfo = 0;
+	}
+	l.fileofs = ofs;
+	l.filelen = (int)((size_t)nplanes * sizeof(dbrushside_t));
+	CMod_LoadBrushSides (&l);
+	ofs += (l.filelen + 15) & ~15;
+
+	/* 4. Brush (1 solid brush) */
+	br = (dbrush_t *)(lump_buf + ofs);
+	br[0].firstside = 0;
+	br[0].numsides = nplanes;
+	br[0].contents = CONTENTS_SOLID;
+	l.fileofs = ofs;
+	l.filelen = (int)sizeof(dbrush_t);
+	CMod_LoadBrushes (&l);
+	ofs += (l.filelen + 15) & ~15;
+
+	/* 5. Leaf brushes (brush 0) */
+	lb = (uint16 *)(lump_buf + ofs);
+	lb[0] = 0;
+	l.fileofs = ofs;
+	l.filelen = (int)sizeof(uint16);
+	CMod_LoadLeafBrushes (&l);
+	ofs += (l.filelen + 15) & ~15;
+
+	/* 6. Leafs: leaf 0 = CONTENTS_SOLID (Q2 invariant), leaf 1 = empty, leaf 2 = brush 0 */
+	lf = (dleaf_t *)(lump_buf + ofs);
+	lf[0].contents = CONTENTS_SOLID;
+	lf[0].cluster = -1;
+	lf[0].area = 0;
+	lf[1].contents = 0;
+	lf[1].cluster = 0;
+	lf[1].area = 1;
+	lf[2].contents = CONTENTS_SOLID;
+	lf[2].cluster = 0;
+	lf[2].area = 1;
+	lf[2].firstleafbrush = 0;
+	lf[2].numleafbrushes = 1;
+	l.fileofs = ofs;
+	l.filelen = (int)(3 * sizeof(dleaf_t));
+	CMod_LoadLeafs (&l);
+	ofs += (l.filelen + 15) & ~15;
+
+	/* 7. Single BSP node splitting at x=10000: front=leaf 1 (empty), back=leaf 2 (brush 0) */
+	nd = (dnode_t *)(lump_buf + ofs);
+	nd[0].planenum = nplanes;
+	nd[0].children[0] = -2; /* leaf 1 (empty) */
+	nd[0].children[1] = -3; /* leaf 2 (our brush!) */
+	l.fileofs = ofs;
+	l.filelen = (int)sizeof(dnode_t);
+	CMod_LoadNodes (&l);
+}
+
+static void VerifyBrushTraces (const ref_plane_t *planes, int nplanes,
+	const float (*rays)[6], int nrays)
+{
+	static const vec3_t pmins = { -16.0f, -16.0f, -24.0f };
+	static const vec3_t pmaxs = {  16.0f,  16.0f,  48.0f };
+	static const vec3_t zvec  = {   0.0f,   0.0f,   0.0f };
+	int r, mode;
+
+	LoadSyntheticBrushBSP (planes, nplanes);
+
+	for (r = 0; r < nrays; r++)
+	{
+		for (mode = 0; mode < 2; mode++)
+		{
+			vec3_t start, end, mins, maxs;
+			trace_t got, ref;
+			qboolean is_point = (mode == 0);
+
+			start[0] = rays[r][0]; start[1] = rays[r][1]; start[2] = rays[r][2];
+			end[0]   = rays[r][3]; end[1]   = rays[r][4]; end[2]   = rays[r][5];
+			if (is_point)
+			{
+				VectorCopy (zvec, mins);
+				VectorCopy (zvec, maxs);
+			}
+			else
+			{
+				VectorCopy (pmins, mins);
+				VectorCopy (pmaxs, maxs);
+			}
+
+			got = CM_BoxTrace (start, end, mins, maxs, 0, CONTENTS_SOLID);
+			RefClipBoxToBrush (planes, nplanes, mins, maxs, start, end, is_point, &ref);
+
+			CHECK (got.startsolid == ref.startsolid);
+			CHECK (got.allsolid == ref.allsolid);
+			CHECK (Q_FloatToUInt32 (got.fraction) == Q_FloatToUInt32 (ref.fraction));
+			if (ref.fraction < 1.0f && !ref.startsolid)
+			{
+				CHECK (got.contents == CONTENTS_SOLID);
+				CHECK (Q_FloatToUInt32 (got.plane.normal[0]) == Q_FloatToUInt32 (ref.plane.normal[0]));
+				CHECK (Q_FloatToUInt32 (got.plane.normal[1]) == Q_FloatToUInt32 (ref.plane.normal[1]));
+				CHECK (Q_FloatToUInt32 (got.plane.normal[2]) == Q_FloatToUInt32 (ref.plane.normal[2]));
+				CHECK (Q_FloatToUInt32 (got.plane.dist) == Q_FloatToUInt32 (ref.plane.dist));
+			}
+		}
+	}
+}
+
+static void Test_ClipBoxToBrushAxial (void)
+{
+	/*
+	 * Brush 1: Elevated floor/block at [100..228, 100..228, 200..256].
+	 * Real qbsp3 axial brush-side planes have type 0..2 on BOTH positive (signbits=0)
+	 * and negative (signbits=1<<type, negative dist!) faces.
+	 */
+	static const ref_plane_t elevated_box[6] = {
+		{ {  1.0f,  0.0f,  0.0f },  228.0f, PLANE_X }, /* +X: x <= 228 */
+		{ { -1.0f,  0.0f,  0.0f }, -100.0f, PLANE_X }, /* -X: x >= 100 (signbits=1!) */
+		{ {  0.0f,  1.0f,  0.0f },  228.0f, PLANE_Y }, /* +Y: y <= 228 */
+		{ {  0.0f, -1.0f,  0.0f }, -100.0f, PLANE_Y }, /* -Y: y >= 100 (signbits=2!) */
+		{ {  0.0f,  0.0f,  1.0f },  256.0f, PLANE_Z }, /* +Z floor top: z <= 256 */
+		{ {  0.0f,  0.0f, -1.0f }, -200.0f, PLANE_Z }  /* -Z underside: z >= 200 (signbits=4!) */
+	};
+	static const float elevated_rays[][6] = {
+		/* +Z floor landing (player falling onto elevated floor!) */
+		{ 164.0f, 164.0f, 340.0f, 164.0f, 164.0f, 220.0f },
+		/* -Z ceiling hit (player jumping up into underside!) */
+		{ 164.0f, 164.0f, 100.0f, 164.0f, 164.0f, 220.0f },
+		/* +X wall approach */
+		{ 300.0f, 164.0f, 228.0f, 180.0f, 164.0f, 228.0f },
+		/* -X wall approach */
+		{  20.0f, 164.0f, 228.0f, 150.0f, 164.0f, 228.0f },
+		/* +Y wall approach */
+		{ 164.0f, 300.0f, 228.0f, 164.0f, 180.0f, 228.0f },
+		/* -Y wall approach */
+		{ 164.0f,  20.0f, 228.0f, 164.0f, 150.0f, 228.0f },
+		/* Grazing miss outside +X */
+		{ 260.0f, 164.0f, 320.0f, 260.0f, 164.0f, 120.0f },
+		/* Grazing miss outside -X */
+		{  60.0f, 164.0f, 320.0f,  60.0f, 164.0f, 120.0f },
+		/* Diagonal corner hit */
+		{  40.0f,  40.0f, 340.0f, 180.0f, 180.0f, 210.0f },
+		/* Start inside -> exit (+Z) */
+		{ 164.0f, 164.0f, 228.0f, 164.0f, 164.0f, 350.0f },
+		/* Allsolid completely inside */
+		{ 164.0f, 164.0f, 228.0f, 168.0f, 168.0f, 230.0f }
+	};
+
+	/* Brush 2: Origin-straddling axial block + 45-deg non-axial bevel plane (PLANE_ANYX=3) */
+	static const ref_plane_t beveled_box[7] = {
+		{ {  1.0f,  0.0f,  0.0f },   64.0f, PLANE_X },
+		{ { -1.0f,  0.0f,  0.0f },   64.0f, PLANE_X },
+		{ {  0.0f,  1.0f,  0.0f },   64.0f, PLANE_Y },
+		{ {  0.0f, -1.0f,  0.0f },   64.0f, PLANE_Y },
+		{ {  0.0f,  0.0f,  1.0f },   32.0f, PLANE_Z },
+		{ {  0.0f,  0.0f, -1.0f },   32.0f, PLANE_Z },
+		{ {  0.70710678f, 0.0f, 0.70710678f }, 48.0f, PLANE_ANYX }
+	};
+	static const float beveled_rays[][6] = {
+		/* Diagonal ramp face hit */
+		{ 120.0f, 0.0f, 120.0f,   0.0f, 0.0f,   0.0f },
+		/* +Z top */
+		{ -20.0f, 0.0f, 100.0f, -20.0f, 0.0f,   0.0f },
+		/* -Z bottom */
+		{   0.0f, 0.0f,-120.0f,   0.0f, 0.0f,   0.0f },
+		/* -X side */
+		{-120.0f, 0.0f,   0.0f,   0.0f, 0.0f,   0.0f },
+		/* -Y side */
+		{   0.0f,-120.0f,  0.0f,  0.0f, 0.0f,   0.0f },
+		/* +Y side */
+		{   0.0f, 120.0f,  0.0f,  0.0f, 0.0f,   0.0f }
+	};
+
+	VerifyBrushTraces (elevated_box, 6, elevated_rays, (int)(sizeof(elevated_rays) / sizeof(elevated_rays[0])));
+	VerifyBrushTraces (beveled_box, 7, beveled_rays, (int)(sizeof(beveled_rays) / sizeof(beveled_rays[0])));
+
+	/* Sanity check: elevated +Z floor landing MUST actually hit floor (fraction < 1, normal.z == +1) */
+	{
+		vec3_t s = { 164.0f, 164.0f, 340.0f };
+		vec3_t e = { 164.0f, 164.0f, 220.0f };
+		vec3_t pmins = { -16.0f, -16.0f, -24.0f };
+		vec3_t pmaxs = {  16.0f,  16.0f,  48.0f };
+		trace_t tr;
+
+		LoadSyntheticBrushBSP (elevated_box, 6);
+		tr = CM_BoxTrace (s, e, pmins, pmaxs, 0, CONTENTS_SOLID);
+		CHECK (!tr.startsolid && !tr.allsolid);
+		CHECK (tr.fraction < 1.0f && tr.fraction > 0.0f);
+		CHECK (NearFloat (tr.plane.normal[2], 1.0f, 0.0001f));
+		CHECK (NearFloat (tr.endpos[2], 280.0f, 0.1f)); /* 256 + 24 = 280 */
+	}
+}
+
 int main (void)
 {
 	InitStubCvars ();
@@ -779,6 +1119,7 @@ int main (void)
 	Test_WallClockRateLimiter ();
 	Test_VirtualAntilag ();
 	Test_AdaptiveVisCache ();
+	Test_ClipBoxToBrushAxial ();
 
 	if (g_failures == 0)
 	{

@@ -1252,11 +1252,17 @@ void CM_ClipBoxToBrush (vec3_t mins, vec3_t maxs, vec3_t p1, vec3_t p2,
 		side = &map_brushsides[brush->firstbrushside+i];
 		plane = side->plane;
 
-		if (plane->type < 3)
+		if (plane->type < 3 && !plane->signbits)
 		{	// fast axial positive plane case (normal[type] == +1)
 			dist = trace_ispoint ? plane->dist : (plane->dist - mins[plane->type]);
 			d1 = p1[plane->type] - dist;
 			d2 = p2[plane->type] - dist;
+		}
+		else if (plane->type < 3 && plane->signbits == (1 << plane->type))
+		{	// fast axial negative plane case (normal[type] == -1)
+			dist = trace_ispoint ? plane->dist : (plane->dist + maxs[plane->type]);
+			d1 = -p1[plane->type] - dist;
+			d2 = -p2[plane->type] - dist;
 		}
 		else
 		{
