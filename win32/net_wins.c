@@ -42,10 +42,26 @@ static cvar_t	*net_rcvbuf;
 static cvar_t	*net_sndbuf;
 
 #if KINGPIN
-static SOCKET		ip_sockets[3]; // MH: extra socket for Gamespy status requests
+#define NET_MAX_SOCKETS 3
+static SOCKET		ip_sockets[NET_MAX_SOCKETS]; // MH: extra socket for Gamespy status requests
 #else
-static SOCKET		ip_sockets[2];
+#define NET_MAX_SOCKETS 2
+static SOCKET		ip_sockets[NET_MAX_SOCKETS];
 #endif
+static WSAEVENT		net_sock_events[NET_MAX_SOCKETS];
+static HANDLE		net_wake_event = NULL;
+static HANDLE		net_wait_timer = NULL;
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+typedef HANDLE (WINAPI *PFN_CreateWaitableTimerExW) (
+	LPSECURITY_ATTRIBUTES lpTimerAttributes,
+	LPCWSTR lpTimerName,
+	DWORD dwFlags,
+	DWORD dwDesiredAccess);
+
 int			server_port;
 //int			ipx_sockets[2];
 
@@ -280,22 +296,22 @@ int NET_IPSocket (char *net_interface, int port)
 		return 0;
 	}
 
-	i = net_rcvbuf->intvalue * 1024;
+	i = (net_rcvbuf->intvalue > 0 ? net_rcvbuf->intvalue : 512) * 1024;
 	if (i)
 	{
 		setsockopt (newsocket, SOL_SOCKET, SO_RCVBUF, (char *)&i, sizeof(i));
 		getsockopt (newsocket, SOL_SOCKET, SO_RCVBUF, (char *)&j, &x);
 		if (i != j)
-			Com_Printf ("WARNING: Setting SO_RCVBUF: wanted %d, got %d\n", LOG_NET, i, j);
+			Com_DPrintf ("Setting SO_RCVBUF: wanted %d, got %d\n", i, j);
 	}
 
-	i = net_sndbuf->intvalue * 1024;
+	i = (net_sndbuf->intvalue > 0 ? net_sndbuf->intvalue : 512) * 1024;
 	if (i)
 	{
 		setsockopt (newsocket, SOL_SOCKET, SO_SNDBUF, (char *)&i, sizeof(i));
 		getsockopt (newsocket, SOL_SOCKET, SO_SNDBUF, (char *)&j, &x);
 		if (i != j)
-			Com_Printf ("WARNING: Setting SO_SNDBUF: wanted %d, got %d\n", LOG_NET, i, j);
+			Com_DPrintf ("Setting SO_SNDBUF: wanted %d, got %d\n", i, j);
 	}
 
 	i = 1;
@@ -403,26 +419,199 @@ static WSADATA		winsockdata;
 
 /*
 ====================
+NET_PlatformAttachSocket / CloseSocket / SleepUs (Winsock 2.2 WSAEventSelect + High-Res Waitable Timer)
+====================
+*/
+static void NET_PlatformAttachSocket (netsrc_t sock)
+{
+	if ((int)sock < 0 || (int)sock >= NET_MAX_SOCKETS || !ip_sockets[sock])
+		return;
+
+	if (net_sock_events[sock])
+	{
+		WSAEventSelect (ip_sockets[sock], NULL, 0);
+		WSACloseEvent (net_sock_events[sock]);
+		net_sock_events[sock] = NULL;
+	}
+
+	net_sock_events[sock] = WSACreateEvent ();
+	if (net_sock_events[sock] == WSA_INVALID_EVENT)
+	{
+		net_sock_events[sock] = NULL;
+		return;
+	}
+
+	if (WSAEventSelect (ip_sockets[sock], net_sock_events[sock], FD_READ) == SOCKET_ERROR)
+	{
+		WSACloseEvent (net_sock_events[sock]);
+		net_sock_events[sock] = NULL;
+	}
+}
+
+static void NET_PlatformCloseSocket (netsrc_t sock)
+{
+	if ((int)sock < 0 || (int)sock >= NET_MAX_SOCKETS)
+		return;
+
+	if (net_sock_events[sock])
+	{
+		if (ip_sockets[sock])
+			WSAEventSelect (ip_sockets[sock], NULL, 0);
+		WSACloseEvent (net_sock_events[sock]);
+		net_sock_events[sock] = NULL;
+	}
+}
+
+static qboolean NET_PlatformSleepUs (int64 usec)
+{
+	HANDLE handles[4];
+	int sock_map[4];
+	DWORD nhandles = 0;
+	DWORD timer_idx = (DWORD)-1;
+	DWORD wake_idx = (DWORD)-1;
+	DWORD wait_ms = INFINITE;
+	DWORD r;
+	qboolean use_timer = false;
+	qboolean woke_by_io = false;
+	int i;
+
+	if (net_sock_events[NS_SERVER])
+	{
+		sock_map[nhandles] = NS_SERVER;
+		handles[nhandles++] = net_sock_events[NS_SERVER];
+	}
+#if KINGPIN
+	if (ip_sockets[NS_SERVER_GS] && net_sock_events[NS_SERVER_GS])
+	{
+		sock_map[nhandles] = NS_SERVER_GS;
+		handles[nhandles++] = net_sock_events[NS_SERVER_GS];
+	}
+#endif
+
+	/* Fallback to select() if WSAEventSelect could not attach */
+	if (nhandles == 0)
+	{
+		struct timeval tv;
+		fd_set fdset;
+		FD_ZERO (&fdset);
+		FD_SET (ip_sockets[NS_SERVER], &fdset);
+#if KINGPIN
+		if (ip_sockets[NS_SERVER_GS])
+			FD_SET (ip_sockets[NS_SERVER_GS], &fdset);
+#endif
+		if (usec > 0x7fffffffLL * 1000LL)
+			usec = 0x7fffffffLL * 1000LL;
+		tv.tv_sec = (long)(usec / 1000000LL);
+		tv.tv_usec = (long)(usec % 1000000LL);
+		return select (0, &fdset, NULL, NULL, &tv) > 0;
+	}
+
+	if (net_wake_event)
+	{
+		wake_idx = nhandles;
+		sock_map[nhandles] = -1;
+		handles[nhandles++] = net_wake_event;
+	}
+
+	if (net_wait_timer && usec < 3600LL * 1000000LL)
+	{
+		LARGE_INTEGER due;
+		due.QuadPart = -(usec * 10LL);
+		if (due.QuadPart >= 0)
+			due.QuadPart = -1;
+		if (SetWaitableTimer (net_wait_timer, &due, 0, NULL, NULL, FALSE))
+		{
+			timer_idx = nhandles;
+			sock_map[nhandles] = -1;
+			handles[nhandles++] = net_wait_timer;
+			use_timer = true;
+			wait_ms = INFINITE;
+		}
+	}
+
+	if (!use_timer)
+	{
+		int64 ms = (usec + 999LL) / 1000LL;
+		if (ms > 0x7fffffffLL)
+			wait_ms = INFINITE;
+		else
+			wait_ms = (DWORD)ms;
+	}
+
+	r = WaitForMultipleObjects (nhandles, handles, FALSE, wait_ms);
+
+	if (use_timer)
+		CancelWaitableTimer (net_wait_timer);
+
+	/*
+	 * Reset signaled WSAEVENTs via WSAEnumNetworkEvents; SV_ReadPackets will
+	 * immediately drain both NS_SERVER and NS_SERVER_GS until WSAEWOULDBLOCK
+	 * to re-arm FD_READ on both sockets.
+	 */
+	for (i = 0; i < (int)nhandles; i++)
+	{
+		int s = sock_map[i];
+		if (s >= 0 && ip_sockets[s] && net_sock_events[s])
+		{
+			if ((r == WAIT_OBJECT_0 + (DWORD)i) || (WaitForSingleObject (net_sock_events[s], 0) == WAIT_OBJECT_0))
+			{
+				WSANETWORKEVENTS ne;
+				WSAEnumNetworkEvents (ip_sockets[s], net_sock_events[s], &ne);
+				woke_by_io = true;
+			}
+		}
+	}
+
+	if (wake_idx != (DWORD)-1 && r == WAIT_OBJECT_0 + wake_idx)
+		woke_by_io = true;
+
+	(void)timer_idx;
+	return woke_by_io;
+}
+
+void NET_BeginSendBatch (void)
+{
+}
+
+void NET_FlushSendBatch (void)
+{
+}
+
+/*
+====================
 NET_Init
 ====================
 */
 void NET_Init (void)
 {
-//	WORD	wVersionRequested; 
 	int		r;
+	HMODULE	hKernel32;
 
-//	wVersionRequested = MAKEWORD(1, 1);
-	
-
-	r = WSAStartup (MAKEWORD(1, 1), &winsockdata);
+	r = WSAStartup (MAKEWORD(2, 2), &winsockdata);
+	if (r)
+		r = WSAStartup (MAKEWORD(1, 1), &winsockdata);
 
 	if (r)
 		Com_Error (ERR_FATAL,"Winsock initialization failed.");
 
+	net_wake_event = CreateEvent (NULL, FALSE, FALSE, NULL);
+
+	/* Prefer Win10 1803+ high-resolution waitable timer; fall back cleanly on WinXP/Win7 */
+	hKernel32 = GetModuleHandleA ("kernel32.dll");
+	if (hKernel32)
+	{
+		PFN_CreateWaitableTimerExW pCreateWaitableTimerExW =
+			(PFN_CreateWaitableTimerExW)GetProcAddress (hKernel32, "CreateWaitableTimerExW");
+		if (pCreateWaitableTimerExW)
+			net_wait_timer = pCreateWaitableTimerExW (NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	}
+	if (!net_wait_timer)
+		net_wait_timer = CreateWaitableTimerW (NULL, FALSE, NULL);
+
 	NET_Common_Init ();
 
-	net_rcvbuf = Cvar_Get ("net_rcvbuf", "0", 0);
-	net_sndbuf = Cvar_Get ("net_sndbuf", "0", 0);
+	net_rcvbuf = Cvar_Get ("net_rcvbuf", "512", 0);
+	net_sndbuf = Cvar_Get ("net_sndbuf", "512", 0);
 
 #ifndef NO_SERVER
 	if (dedicated->intvalue)
@@ -430,14 +619,6 @@ void NET_Init (void)
 #endif
 
 	Com_Printf("Winsock Initialized\n", LOG_NET);
-
-
-
-
-	//noudp = Cvar_Get ("noudp", "0", CVAR_NOSET);
-	//noipx = Cvar_Get ("noipx", "0", CVAR_NOSET);
-
-	//net_shownet = Cvar_Get ("net_shownet", "0", 0);
 }
 
 
@@ -449,6 +630,17 @@ NET_Shutdown
 void	NET_Shutdown (void)
 {
 	NET_Config (NET_NONE);	// close sockets
+
+	if (net_wait_timer)
+	{
+		CloseHandle (net_wait_timer);
+		net_wait_timer = NULL;
+	}
+	if (net_wake_event)
+	{
+		CloseHandle (net_wake_event);
+		net_wake_event = NULL;
+	}
 
 	WSACleanup ();
 }
@@ -521,13 +713,9 @@ char *NET_ErrorString (void)
 	}
 }
 
-// MH: interrupt NET_Sleep by sending ourself an empty packet
-void NET_InterruptSleep()
+// Wake WaitForMultipleObjects immediately via event handle (zero loopback UDP packet hack)
+void NET_InterruptSleep (void)
 {
-	struct sockaddr_in addr;
-	int s = sizeof(addr);
-	getsockname(ip_sockets[NS_SERVER], (struct sockaddr*)&addr, &s);
-	if (addr.sin_addr.s_addr == INADDR_ANY)
-		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	sendto (ip_sockets[NS_SERVER], "", 0, 0, (struct sockaddr*)&addr, sizeof(addr));
+	if (net_wake_event)
+		SetEvent (net_wake_event);
 }

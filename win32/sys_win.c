@@ -122,7 +122,28 @@ char	bname[MAX_QPATH];
 // MH: custom console window title
 char	*win_title = NULL;
 
-void NET_InterruptSleep();
+qboolean	win_headless = false;
+static qboolean	win_timer_period_active = false;
+
+void Sys_SetIdleTimerMode (qboolean idle)
+{
+	if (idle)
+	{
+		if (win_timer_period_active)
+		{
+			timeEndPeriod (1);
+			win_timer_period_active = false;
+		}
+	}
+	else
+	{
+		if (!win_timer_period_active)
+		{
+			timeBeginPeriod (1);
+			win_timer_period_active = true;
+		}
+	}
+}
 
 /*
 ===============================================================================
@@ -179,6 +200,20 @@ NORETURN void Sys_Error (const char *error, ...)
 
 	text[sizeof(text)-1] = 0;
 
+	/* Never call MessageBox (or trigger Windows exclamation audio beep) in headless/silent/service mode */
+	if (win_headless
+		|| (win_silentexceptionhandler && win_silentexceptionhandler->intvalue)
+#ifdef DEDICATED_ONLY
+		|| global_Service
+#endif
+		)
+	{
+		fprintf (stderr, "Fatal Error: %s\n", text);
+		fflush (stderr);
+		Sys_SetIdleTimerMode (true);
+		ExitProcess (1);
+	}
+
 	if (strlen(text) < 900)
 		strcat (text, "\r\n\r\nWould you like to debug? (DEVELOPERS ONLY!)\n");
 
@@ -222,7 +257,7 @@ void Sys_Quit (void)
 	exitmainloop = true;
 #endif
 
-	timeEndPeriod( 1 );
+	Sys_SetIdleTimerMode (true);
 
 #ifndef DEDICATED_ONLY
 	CL_Shutdown();
@@ -554,6 +589,8 @@ void ServerWindowProcCommandExecute (void)
 
 void Sys_UpdateConsoleBuffer (void)
 {
+	if (win_headless)
+		return;
 #ifdef DEDICATED_ONLY
 	if (global_Service)
 		return;
@@ -618,18 +655,28 @@ void Sys_UpdateConsoleBuffer (void)
 	else
 	{
 		int len, sel[2];
+		char localcopy[sizeof(console_buff)];
+		int copylen;
 
+		/* Copy console buffer and clear under consoleCrit, then release BEFORE RichEdit SendMessage */
 		Sys_AcquireConsoleMutex();
+		copylen = console_buffer.cursize;
+		if (copylen >= (int)sizeof(localcopy))
+			copylen = (int)sizeof(localcopy) - 1;
+		if (copylen > 0)
+			memcpy (localcopy, console_buffer.data, (size_t)copylen);
+		localcopy[copylen] = 0;
+		SZ_Clear(&console_buffer);
+		Sys_ReleaseConsoleMutex();
+
+		if (!copylen)
+			return;
 
 		// MH: get current selection
 		SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_GETSEL, (WPARAM)&sel[0], (LPARAM)&sel[1]);
 
 		SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-		SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_REPLACESEL, 0, (LPARAM)console_buffer.data);
-
-		SZ_Clear(&console_buffer);
-
-		Sys_ReleaseConsoleMutex();
+		SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_REPLACESEL, 0, (LPARAM)localcopy);
 
 		len = SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_GETLINECOUNT, 0, 0);
 		if (len > 1000)
@@ -826,7 +873,7 @@ void Sys_Init (void)
 
 	(void)_setmaxstdio (2048);
 
-	timeBeginPeriod( 1 );
+	Sys_SetIdleTimerMode (false);
 
 	//initializes base time
 	Sys_Milliseconds ();
@@ -867,7 +914,11 @@ void Sys_Init (void)
 
 		for (i = 1; i < argc; i++)
 		{
-			if (!strcmp (argv[i], "-hideconsole"))
+			if (!strcmp (argv[i], "-headless"))
+			{
+				win_headless = true;
+			}
+			else if (!strcmp (argv[i], "-hideconsole"))
 			{
 				hide = TRUE;
 			}
@@ -887,7 +938,12 @@ void Sys_Init (void)
 			}
 		}
 
-		if (oldStyleConsole)
+		if (win_headless)
+		{
+			SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+			houtput = GetStdHandle (STD_OUTPUT_HANDLE);
+		}
+		else if (oldStyleConsole)
 		{
 			if (!AllocConsole ())
 				Sys_Error ("Couldn't create dedicated server console");
@@ -978,6 +1034,12 @@ void Sys_Init (void)
 	win_priority->changed (win_priority, "0", win_priority->string);
 	win_disableexceptionhandler = Cvar_Get ("win_disableexceptionhandler", "0", 0);
 	win_silentexceptionhandler = Cvar_Get ("win_silentexceptionhandler", "0", 0);
+	if (win_headless || win_silentexceptionhandler->intvalue
+#ifdef DEDICATED_ONLY
+		|| global_Service
+#endif
+		)
+		SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 #endif
 }
 
@@ -993,6 +1055,9 @@ char *Sys_ConsoleInput (void)
 	return NULL;
 #endif
 
+	if (win_headless)
+		return NULL;
+
 	Sys_UpdateConsoleBuffer ();
 
 	if (!oldStyleConsole)
@@ -1004,8 +1069,13 @@ char *Sys_ConsoleInput (void)
 		INPUT_RECORD	recs[1024];
 		int		dummy;
 		int		ch, numread, numevents;
+		DWORD	mode;
 
 		if (!dedicated || !dedicated->intvalue)
+			return NULL;
+
+		/* Gracefully skip console input if stdin is redirected / not a console handle */
+		if (!hinput || hinput == INVALID_HANDLE_VALUE || !GetConsoleMode (hinput, &mode))
 			return NULL;
 
 		for ( ;; )
@@ -1153,6 +1223,31 @@ void Sys_ConsoleOutput (const char *string)
 	if (global_Service)
 		return;
 #endif
+
+	if (win_headless)
+	{
+		if (houtput && houtput != INVALID_HANDLE_VALUE)
+		{
+			DWORD dummy;
+			p = string;
+			s = text;
+			while (p[0])
+			{
+				*s = (p[0]) & 127;
+				if (s[0] >= 32 || s[0] == '\n' || s[0] == '\t')
+					s++;
+				p++;
+				if ((s - text) >= (ptrdiff_t)sizeof(text) - 2)
+				{
+					*s++ = '\n';
+					break;
+				}
+			}
+			s[0] = '\0';
+			WriteFile (houtput, text, (DWORD)(s - text), &dummy, NULL);
+		}
+		return;
+	}
 
 	//r1: no output for services, non dedicated and not before buffer is initialized.
 	if (!console_buffer.maxsize)
@@ -1548,6 +1643,11 @@ void FixWorkingDirectory (void)
 
 	for (i = 1; i < argc; i++)
 	{
+		if (!strcmp (argv[i], "-headless"))
+		{
+			win_headless = true;
+			SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+		}
 		if (!strcmp (argv[i], "-nopathcheck"))
 			goto skipPathCheck;
 
@@ -2531,22 +2631,31 @@ HINSTANCE	global_hInstance;
 
 static DWORD WINAPI MainLoopThread(void *p)
 {
-	unsigned int	time, oldtime, newtime;
+	int64			old_us, now_us, delta_us, rem_us = 0;
+	unsigned int	time;
 
-	oldtime = Sys_Milliseconds ();
+	(void)p;
+	old_us = Sys_Microseconds ();
 	while (!exitmainloop)
 	{
 		Sys_AcquireConsoleMutex();
 
-		newtime = Sys_Milliseconds ();
-		time = newtime - oldtime;
+		now_us = Sys_Microseconds ();
+		delta_us = (now_us - old_us) + rem_us;
+		if (delta_us < 0)
+			delta_us = 0;
+		time = (unsigned int)(delta_us / 1000LL);
+		rem_us = delta_us - (int64)time * 1000LL;
+		old_us = now_us;
+		curtime = (unsigned int)(now_us / 1000LL);
 
-		Sys_SetFPU (sys_fpu_bits->intvalue);
+#ifdef _M_IX86
+		if (((Sys_GetFPUStatus () >> 8) & 0x0f) != (sys_fpu_bits->intvalue & 0x0f))
+			Sys_SetFPU ((byte)sys_fpu_bits->intvalue);
+#endif
 		Qcommon_Frame (time);
 
 		Sys_ReleaseConsoleMutex();
-
-		oldtime = newtime;
 	}
 	return 0;
 }
@@ -2592,9 +2701,15 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 
 	Qcommon_Init (argc, argv);
 
-	// MH: there is no console when running as a service so no need for a separate thread
+	// MH: there is no console when running as a service or headless so no need for a separate thread
 #ifdef DEDICATED_ONLY
-	if (global_Service)
+	if (global_Service || win_headless)
+	{
+		MainLoopThread(NULL);
+		return 0;
+	}
+#else
+	if (win_headless)
 	{
 		MainLoopThread(NULL);
 		return 0;
@@ -2609,11 +2724,15 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 
 	if (oldStyleConsole)
 	{
+		DWORD mode;
+		qboolean has_console_input = (hinput && hinput != INVALID_HANDLE_VALUE && GetConsoleMode (hinput, &mode));
 		HANDLE h[2] = { hinput, console_bufferevent };
 		for (;;)
 		{
-			DWORD r = WaitForMultipleObjects(2, h, FALSE, INFINITE);
-			if (r == WAIT_OBJECT_0)
+			DWORD r = has_console_input
+				? WaitForMultipleObjects(2, h, FALSE, INFINITE)
+				: (WaitForSingleObject(console_bufferevent, 250) == WAIT_OBJECT_0 ? WAIT_OBJECT_0 + 1 : WAIT_TIMEOUT);
+			if (has_console_input && r == WAIT_OBJECT_0)
 			{
 				INPUT_RECORD	recs[1024];
 				int		dummy;

@@ -1325,6 +1325,11 @@ retryframe:
 			if (sv_compress->intvalue > 0 && client->compress)
 			{
 				int unreliable_size = frame.cursize;
+				int cfps = (int)client->settings[CLSET_FPS];
+				if (cfps <= 0)
+					cfps = (sv_fps->intvalue > 0 && client->framediv > 0) ? (sv_fps->intvalue / client->framediv) : 10;
+				if (cfps < 1)
+					cfps = 10;
 				message = client->msgListStart;
 				for (;;)
 				{
@@ -1335,7 +1340,7 @@ retryframe:
 						unreliable_size += message->cursize;
 				}
 recheck:
-				if (unreliable_size > msg.maxsize || unreliable_size + msg.buffsize - msg.maxsize > client->rate / 10)
+				if (unreliable_size > msg.maxsize || unreliable_size + msg.buffsize - msg.maxsize > client->rate / cfps)
 				{
 					int framesize = frame.cursize;
 					// first try compressing the reliable message
@@ -1649,8 +1654,11 @@ doneframe:
 	{
 		// MH: limit duplicates according to client's rate
 		int packetdup = client->netchan.packetdup;
-		if (packetdup && client->message_total * (1 + packetdup) > client->rate)
-			client->netchan.packetdup = client->rate / client->message_total - 1;
+		if (packetdup && client->message_total > 0 && client->message_total * (1 + packetdup) > client->rate)
+		{
+			int allowed = client->rate / client->message_total - 1;
+			client->netchan.packetdup = allowed > 0 ? allowed : 0;
+		}
 
 		// send the datagram
 		ret = Netchan_Transmit (&client->netchan, msg.cursize, msg.data);
@@ -1666,7 +1674,33 @@ doneframe:
 		client->netchan.packetdup = packetdup;
 	}
 
-	// record the size for rate estimation
+	// debit wall-clock token bucket and update rolling 1-second byte rate
+	{
+		int64 now_us = Sys_Microseconds ();
+		double dt;
+
+		client->rate_tokens -= (double)msg.cursize;
+
+		if (!client->rate_ewma_us)
+		{
+			client->rate_ewma_us = now_us;
+			client->rate_bps_ewma = (double)msg.cursize;
+		}
+		else
+		{
+			dt = (double)(now_us - client->rate_ewma_us) * 1e-6;
+			if (dt < 0.0)
+				dt = 0.0;
+			if (dt >= 1.0)
+				client->rate_bps_ewma = (double)msg.cursize;
+			else
+				client->rate_bps_ewma = client->rate_bps_ewma * (1.0 - dt) + (double)msg.cursize;
+			client->rate_ewma_us = now_us;
+		}
+		client->message_total = (int)client->rate_bps_ewma;
+	}
+
+	// keep legacy slot updated for diagnostics
 	client->message_size[sv.framenum % RATE_MESSAGES] = msg.cursize;
 
 	return true;
@@ -1693,33 +1727,66 @@ static void SV_DemoCompleted (void)
 =======================
 SV_RateDrop
 
-Returns true if the client is over its current
-bandwidth estimation and should not be sent another packet
+Wall-clock token-bucket rate limiter (sv_fps-independent) with proportional
+burst clamp(rate / 5, 1400, 4096). Returns true if the client is over budget
+and this snapshot should be suppressed.
 =======================
 */
 static qboolean SV_RateDrop (client_t *c)
 {
-	int		total;
-	int		i;
+	int64	now_us;
+	int64	dt_us;
+	int		rate;
+	int		burst;
 
 	// never drop over the loopback
 	if (NET_IsLocalHost (&c->netchan.remote_address))
 		return false;
 
-	total = 0;
+	rate = c->rate;
+	if (rate < 1000)
+		rate = 1000;
 
-	for (i = 0 ; i < RATE_MESSAGES ; i++)
+	burst = rate / 5;
+	if (burst < 1400)
+		burst = 1400;
+	else if (burst > 4096)
+		burst = 4096;
+
+	now_us = Sys_Microseconds ();
+	if (!c->rate_last_us || (now_us - c->rate_last_us) > 10000000LL)
 	{
-		total += c->message_size[i];
+		c->rate_last_us = now_us;
+		c->rate_tokens = (double)burst;
+		c->rate_ewma_us = now_us;
+		c->rate_bps_ewma = 0.0;
+		c->message_total = 0;
+		return false;
 	}
 
-	// MH: retain total for packetdup check
-	c->message_total = total;
+	dt_us = now_us - c->rate_last_us;
+	if (dt_us > 0)
+	{
+		c->rate_tokens += (double)rate * ((double)dt_us * 1e-6);
+		if (c->rate_tokens > (double)burst)
+			c->rate_tokens = (double)burst;
+		c->rate_last_us = now_us;
+	}
 
-	if (total > c->rate)
+	if (c->rate_ewma_us)
+	{
+		double dt = (double)(now_us - c->rate_ewma_us) * 1e-6;
+		if (dt >= 1.0)
+			c->rate_bps_ewma = 0.0;
+		else if (dt > 0.0)
+			c->rate_bps_ewma *= (1.0 - dt);
+		c->rate_ewma_us = now_us;
+		c->message_total = (int)c->rate_bps_ewma;
+	}
+
+	if (c->rate_tokens < 0.0)
 	{
 		c->surpressCount++;
-		c->message_size[sv.framenum % RATE_MESSAGES] = 0;
 		return true;
 	}
 
@@ -1822,7 +1889,8 @@ void SV_SendClientMessages (void)
 		}
 	}
 
-	// send a message to each connected client
+	// send a message to each connected client (batched via sendmmsg on Linux)
+	NET_BeginSendBatch ();
 	for (i=0, c = svs.clients ; i<maxclients->intvalue; i++, c++)
 	{
 		if (c->state == cs_free)
@@ -1880,5 +1948,6 @@ void SV_SendClientMessages (void)
 				Netchan_Transmit (&c->netchan, 0, NULL);
 		}
 	}
+	NET_FlushSendBatch ();
 }
 

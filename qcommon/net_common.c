@@ -17,6 +17,9 @@ idnewt:28000
 
 void NET_OpenIP (int flags);
 int NET_IPSocket (char *net_interface, int port);
+static void NET_PlatformAttachSocket (netsrc_t sock);
+static void NET_PlatformCloseSocket (netsrc_t sock);
+static qboolean NET_PlatformSleepUs (int64 usec);
 
 #ifndef _WIN32
 #define closesocket close
@@ -225,14 +228,18 @@ int	NET_Config (int toOpen)
 
 	if (toOpen == NET_NONE)
 	{
+		NET_FlushSendBatch ();
+
 		if (ip_sockets[NS_CLIENT])
 		{
+			NET_PlatformCloseSocket (NS_CLIENT);
 			closesocket (ip_sockets[NS_CLIENT]);
 			ip_sockets[NS_CLIENT] = 0;
 		}
 
 		if (ip_sockets[NS_SERVER])
 		{
+			NET_PlatformCloseSocket (NS_SERVER);
 			closesocket (ip_sockets[NS_SERVER]);
 			ip_sockets[NS_SERVER] = 0;
 		}
@@ -241,6 +248,7 @@ int	NET_Config (int toOpen)
 		// MH: close Gamespy request socket
 		if (ip_sockets[NS_SERVER_GS])
 		{
+			NET_PlatformCloseSocket (NS_SERVER_GS);
 			closesocket (ip_sockets[NS_SERVER_GS]);
 			ip_sockets[NS_SERVER_GS] = 0;
 		}
@@ -300,6 +308,8 @@ void NET_OpenIP (int flags)
 			ip_sockets[NS_SERVER] = NET_IPSocket (ip->string, port);
 			if (!ip_sockets[NS_SERVER] && dedicated)
 				Com_Error (ERR_FATAL, "Couldn't allocate dedicated server IP port on %s:%d. Another application is probably using it.", ip->string, port);
+			if (ip_sockets[NS_SERVER])
+				NET_PlatformAttachSocket (NS_SERVER);
 
 #if KINGPIN
 			// MH: create Gamespy request socket
@@ -308,6 +318,7 @@ void NET_OpenIP (int flags)
 				ip_sockets[NS_SERVER_GS] = NET_IPSocket (ip->string, port - 10);
 				if (!ip_sockets[NS_SERVER_GS])
 					Com_Error (ERR_FATAL, "Couldn't allocate dedicated server IP port for Gamespy requests on %s:%d. Another application is probably using it.", ip->string, port);
+				NET_PlatformAttachSocket (NS_SERVER_GS);
 			}
 #endif
 		}
@@ -342,62 +353,73 @@ void NET_OpenIP (int flags)
 #endif
 }
 
-// sleeps msec or until net socket is ready
+// sleeps usec or until net socket / wake handle is ready (zero busy-spin when sv_spin_us == 0)
 #ifndef NO_SERVER
-void NET_Sleep(int msec)
+void NET_SleepUs (int64 usec)
 {
-	// MH: use poll on Linux (stick with select on Windows because poll isn't available before Vista)
-#if __linux__
-	struct pollfd fdset[3];
-	int	nfds;
-#else
-	struct timeval timeout;
-	fd_set	fdset;
-#endif
 	extern cvar_t *dedicated;
-#if __linux__
-	extern qboolean stdin_active;
-	extern cvar_t *nostdin;
-#endif
+	extern cvar_t *sv_spin_us;
+	static cvar_t *g_idle_cvar = NULL;
+	static qboolean was_idle_mode = false;
+	qboolean is_idle = false;
+	int64 spin_us = 0;
+
+	NET_FlushSendBatch ();
 
 	if (!ip_sockets[NS_SERVER] || !dedicated->intvalue)
 		return; // we're not a server, just run full speed
 
-	//Com_Printf ("NET_Sleep (%d)\n", LOG_GENERAL, msec);
+	if (!g_idle_cvar && q2_initialized)
+		g_idle_cvar = Cvar_FindVar ("g_idle");
+	if (g_idle_cvar && g_idle_cvar->intvalue)
+		is_idle = true;
 
-#if __linux__
-	fdset[0].fd = ip_sockets[NS_SERVER]; // network socket
-	fdset[0].events = POLLIN;
-	nfds = 1;
-#if KINGPIN
-	// MH: include Gamespy request socket
-	if (ip_sockets[NS_SERVER_GS])
+	if (is_idle != was_idle_mode)
 	{
-		fdset[nfds].fd = ip_sockets[NS_SERVER_GS];
-		fdset[nfds].events = POLLIN;
-		nfds++;
+		was_idle_mode = is_idle;
+		Sys_SetIdleTimerMode (is_idle);
+		if (is_idle)
+			CM_PurgeVisCache ();
 	}
-#endif
-	// MH: include stdin on Linux to avoid console input delays
-	if (stdin_active && !nostdin->intvalue)
+
+	if (usec <= 0)
+		return;
+
+	if (!is_idle && sv_spin_us && sv_spin_us->intvalue > 0)
 	{
-		fdset[nfds].fd = 0;
-		fdset[nfds].events = POLLIN;
-		nfds++;
+		spin_us = (int64)sv_spin_us->intvalue;
+		if (spin_us > 2000)
+			spin_us = 2000;
 	}
-	poll(fdset, nfds, msec);
-#else
-	FD_ZERO(&fdset);
-	FD_SET(ip_sockets[NS_SERVER], &fdset); // network socket
-#if KINGPIN
-	// MH: include Gamespy request socket
-	if (ip_sockets[NS_SERVER_GS])
-		FD_SET(ip_sockets[NS_SERVER_GS], &fdset);
+
+	if (spin_us > 0)
+	{
+		int64 deadline_us = Sys_Microseconds () + usec;
+		if (usec > spin_us)
+		{
+			if (NET_PlatformSleepUs (usec - spin_us))
+				return; /* woke on incoming packet/interrupt */
+		}
+		while (Sys_Microseconds () < deadline_us)
+		{
+#ifdef _WIN32
+			YieldProcessor ();
+#elif defined(__i386__) || defined(__x86_64__)
+			__asm__ __volatile__ ("pause" ::: "memory");
 #endif
-	timeout.tv_sec = msec/1000;
-	timeout.tv_usec = (msec%1000)*1000;
-	select (0, &fdset, NULL, NULL, &timeout); // MH: Windows ignores 1st param
-#endif
+		}
+	}
+	else
+	{
+		(void)NET_PlatformSleepUs (usec);
+	}
+}
+
+void NET_Sleep (int msec)
+{
+	if (msec <= 0)
+		return;
+	NET_SleepUs ((int64)msec * 1000LL);
 }
 #endif
 

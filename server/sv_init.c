@@ -22,6 +22,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef _WIN32
 #include <process.h>
+#else
+#include <unistd.h>
 #endif
 
 extern	time_t	server_start_time;
@@ -496,6 +498,10 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 		svs.clients[i].vis_leafnum = -1;
 		svs.clients[i].num_dirty_ents = 0;
 		svs.clients[i].msg_ring_cursor = 1;
+		svs.clients[i].rate_last_us = 0;
+		svs.clients[i].rate_tokens = 0.0;
+		svs.clients[i].rate_ewma_us = 0;
+		svs.clients[i].rate_bps_ewma = 0.0;
 		memset(svs.clients[i].awh_last_corner, 0, sizeof(svs.clients[i].awh_last_corner));
 	}
 	AntiLag_ResetAll();
@@ -793,6 +799,20 @@ void SV_InitGame (void)
 	// init network stuff
 	if (maxclients->intvalue > 1)
 		NET_Config (NET_SERVER);
+
+	// Stagger initial tick phase by PID hash so co-located VPS servers do not wake in lockstep
+	if (dedicated->intvalue)
+	{
+		uint32 pid =
+#ifdef _WIN32
+			(uint32)_getpid ();
+#else
+			(uint32)getpid ();
+#endif
+		int64 phase_us = SV_TickClock_PidPhaseUs (sv_fps->intvalue > 0 ? sv_fps->intvalue : 10, pid);
+		if (phase_us > 0)
+			NET_SleepUs (phase_us);
+	}
 
 	// init game
 	SV_InitGameProgs ();

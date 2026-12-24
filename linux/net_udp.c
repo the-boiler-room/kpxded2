@@ -1,8 +1,12 @@
-// net_wins.c
+// net_udp.c
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
 #include "../qcommon/qcommon.h"
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
@@ -13,6 +17,7 @@
 #include <sys/uio.h>
 #include <errno.h>
 #include <poll.h>
+#include <time.h>
 #include <linux/types.h>
 #include <linux/errqueue.h>
 
@@ -39,9 +44,143 @@ static int			ip_sockets[2];
 char *NET_ErrorString (void);
 
 cvar_t	*net_no_recverr;
+static cvar_t	*net_rcvbuf;
+static cvar_t	*net_sndbuf;
+
+static int net_wake_pipe[2] = { -1, -1 };
+
+#define NET_RECV_BATCH	16
+#define NET_SEND_BATCH	32
+
+static struct mmsghdr		rx_msgs[NET_RECV_BATCH];
+static struct iovec			rx_iov[NET_RECV_BATCH];
+static struct sockaddr_in	rx_addrs[NET_RECV_BATCH];
+static byte					rx_bufs[NET_RECV_BATCH][MAX_MSGLEN];
+static int					rx_pos = 0;
+static int					rx_count = 0;
+
+static struct mmsghdr		tx_msgs[NET_SEND_BATCH];
+static struct iovec			tx_iov[NET_SEND_BATCH];
+static struct sockaddr_in	tx_addrs[NET_SEND_BATCH];
+static byte					tx_bufs[NET_SEND_BATCH][MAX_MSGLEN];
+static int					tx_count = 0;
+static qboolean				tx_batching = false;
 
 //Aiee...
 #include "../qcommon/net_common.c"
+
+static void NET_PlatformAttachSocket (netsrc_t sock)
+{
+	if (sock == NS_SERVER)
+		rx_pos = rx_count = 0;
+}
+
+static void NET_PlatformCloseSocket (netsrc_t sock)
+{
+	if (sock == NS_SERVER)
+	{
+		NET_FlushSendBatch ();
+		rx_pos = rx_count = 0;
+	}
+}
+
+void NET_InterruptSleep (void)
+{
+	if (net_wake_pipe[1] >= 0)
+	{
+		byte b = 1;
+		ssize_t r = write (net_wake_pipe[1], &b, 1);
+		(void)r;
+	}
+}
+
+static qboolean NET_PlatformSleepUs (int64 usec)
+{
+	struct pollfd	fdset[4];
+	int				nfds = 0;
+	int				wake_idx = -1;
+	struct timespec	ts;
+	int				rc;
+	extern qboolean	stdin_active;
+	extern cvar_t	*nostdin;
+
+	if (rx_pos < rx_count)
+		return true;
+
+	fdset[nfds].fd = ip_sockets[NS_SERVER];
+	fdset[nfds].events = POLLIN;
+	nfds++;
+
+#if KINGPIN
+	if (ip_sockets[NS_SERVER_GS])
+	{
+		fdset[nfds].fd = ip_sockets[NS_SERVER_GS];
+		fdset[nfds].events = POLLIN;
+		nfds++;
+	}
+#endif
+
+	if (net_wake_pipe[0] >= 0)
+	{
+		wake_idx = nfds;
+		fdset[nfds].fd = net_wake_pipe[0];
+		fdset[nfds].events = POLLIN;
+		nfds++;
+	}
+
+	if (stdin_active && (!nostdin || !nostdin->intvalue))
+	{
+		fdset[nfds].fd = 0;
+		fdset[nfds].events = POLLIN;
+		nfds++;
+	}
+
+	if (usec > 0x7fffffffLL * 1000LL)
+		usec = 0x7fffffffLL * 1000LL;
+	ts.tv_sec = (time_t)(usec / 1000000LL);
+	ts.tv_nsec = (long)((usec % 1000000LL) * 1000LL);
+
+	rc = ppoll (fdset, nfds, &ts, NULL);
+
+	if (wake_idx >= 0 && rc > 0 && (fdset[wake_idx].revents & POLLIN))
+	{
+		byte drain[64];
+		while (read (net_wake_pipe[0], drain, sizeof(drain)) > 0)
+			;
+	}
+
+	return rc > 0;
+}
+
+void NET_BeginSendBatch (void)
+{
+	tx_batching = true;
+}
+
+void NET_FlushSendBatch (void)
+{
+	int sock = ip_sockets[NS_SERVER];
+	int off = 0;
+
+	if (tx_count > 0 && sock)
+	{
+		while (off < tx_count)
+		{
+			int sent = sendmmsg (sock, &tx_msgs[off], (unsigned int)(tx_count - off), 0);
+			if (sent <= 0)
+			{
+				if (errno == EINTR)
+					continue;
+				Com_Printf ("NET_FlushSendBatch: sendmmsg ERROR: %s\n", LOG_NET, NET_ErrorString ());
+				off++; /* skip failing datagram so remaining clients still receive updates */
+				continue;
+			}
+			off += sent;
+		}
+	}
+	tx_count = 0;
+	tx_batching = false;
+}
 
 /*
 =============
@@ -184,10 +323,67 @@ int	NET_GetPacket (netsrc_t sock, netadr_t *net_from, sizebuf_t *net_message)
 	if (!net_socket)
 		return 0;
 
-	fromlen = sizeof(from);
+	/* Batched recvmmsg path for NS_SERVER */
+	if (sock == NS_SERVER && net_message->maxsize == MAX_MSGLEN)
+	{
+		for (;;)
+		{
+			if (rx_pos < rx_count)
+			{
+				int idx = rx_pos++;
+				int len = (int)rx_msgs[idx].msg_len;
 
-	ret = recvfrom (net_socket, net_message->data, net_message->maxsize
-		, 0, (struct sockaddr *)&from, &fromlen);
+				net_packets_in++;
+				net_total_in += len;
+
+				SockadrToNetadr (&rx_addrs[idx], net_from);
+
+				if (len >= net_message->maxsize || (rx_msgs[idx].msg_hdr.msg_flags & MSG_TRUNC))
+				{
+					Com_Printf ("Oversize packet from %s\n", LOG_NET, NET_AdrToString (net_from));
+					continue;
+				}
+
+				memcpy (net_message->data, rx_bufs[idx], (size_t)len);
+				net_message->cursize = len;
+				return 1;
+			}
+
+			{
+				int k, n;
+				rx_pos = rx_count = 0;
+				for (k = 0; k < NET_RECV_BATCH; k++)
+				{
+					rx_iov[k].iov_base = rx_bufs[k];
+					rx_iov[k].iov_len = sizeof(rx_bufs[k]);
+					memset (&rx_msgs[k].msg_hdr, 0, sizeof(rx_msgs[k].msg_hdr));
+					rx_msgs[k].msg_hdr.msg_name = &rx_addrs[k];
+					rx_msgs[k].msg_hdr.msg_namelen = sizeof(rx_addrs[k]);
+					rx_msgs[k].msg_hdr.msg_iov = &rx_iov[k];
+					rx_msgs[k].msg_hdr.msg_iovlen = 1;
+					rx_msgs[k].msg_len = 0;
+				}
+
+				n = recvmmsg (net_socket, rx_msgs, NET_RECV_BATCH, MSG_DONTWAIT, NULL);
+				if (n > 0)
+				{
+					rx_count = n;
+					continue;
+				}
+				if (n == 0)
+					return 0;
+
+				ret = -1;
+				break;
+			}
+		}
+	}
+	else
+	{
+		fromlen = sizeof(from);
+		ret = recvfrom (net_socket, net_message->data, net_message->maxsize
+			, 0, (struct sockaddr *)&from, &fromlen);
+	}
 
 	if (ret == -1)
 	{
@@ -202,6 +398,8 @@ int	NET_GetPacket (netsrc_t sock, netadr_t *net_from, sizebuf_t *net_message)
 		struct sock_extended_err *e;
 
 		err = errno;
+		if (err == EWOULDBLOCK || err == EAGAIN)
+			return 0;
 
 		memset (&rcvbuf, 0, sizeof(rcvbuf));
 
@@ -368,6 +566,31 @@ int NET_SendPacket (netsrc_t sock, int length, const void *data, netadr_t *to)
 		return 0;
 	}
 
+	if (tx_batching && sock == NS_SERVER && to->type == NA_IP && length > 0 && length <= MAX_MSGLEN)
+	{
+		int idx = tx_count++;
+		NetadrToSockadr (to, &tx_addrs[idx]);
+		memcpy (tx_bufs[idx], data, (size_t)length);
+		tx_iov[idx].iov_base = tx_bufs[idx];
+		tx_iov[idx].iov_len = (size_t)length;
+		memset (&tx_msgs[idx].msg_hdr, 0, sizeof(tx_msgs[idx].msg_hdr));
+		tx_msgs[idx].msg_hdr.msg_name = &tx_addrs[idx];
+		tx_msgs[idx].msg_hdr.msg_namelen = sizeof(tx_addrs[idx]);
+		tx_msgs[idx].msg_hdr.msg_iov = &tx_iov[idx];
+		tx_msgs[idx].msg_hdr.msg_iovlen = 1;
+		tx_msgs[idx].msg_len = 0;
+
+		net_packets_out++;
+		net_total_out += length;
+
+		if (tx_count == NET_SEND_BATCH)
+		{
+			NET_FlushSendBatch ();
+			tx_batching = true;
+		}
+		return 1;
+	}
+
 	NetadrToSockadr (to, &addr);
 
 	ret = sendto (net_socket, data, length, 0, (struct sockaddr *)&addr, sizeof(addr) );
@@ -393,6 +616,23 @@ void NET_Init (void)
 {
 	NET_Common_Init ();
 	net_no_recverr = Cvar_Get ("net_no_recverr", "0", 0);
+	net_rcvbuf = Cvar_Get ("net_rcvbuf", "512", 0);
+	net_sndbuf = Cvar_Get ("net_sndbuf", "512", 0);
+
+	if (net_wake_pipe[0] < 0)
+	{
+		if (pipe (net_wake_pipe) == 0)
+		{
+			fcntl (net_wake_pipe[0], F_SETFL, fcntl (net_wake_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+			fcntl (net_wake_pipe[1], F_SETFL, fcntl (net_wake_pipe[1], F_GETFL, 0) | O_NONBLOCK);
+			fcntl (net_wake_pipe[0], F_SETFD, fcntl (net_wake_pipe[0], F_GETFD, 0) | FD_CLOEXEC);
+			fcntl (net_wake_pipe[1], F_SETFD, fcntl (net_wake_pipe[1], F_GETFD, 0) | FD_CLOEXEC);
+		}
+		else
+		{
+			net_wake_pipe[0] = net_wake_pipe[1] = -1;
+		}
+	}
 }
 
 
@@ -407,6 +647,7 @@ int NET_IPSocket (char *net_interface, int port)
 	struct sockaddr_in address;
 	qboolean _true = true;
 	int	i = 1;
+	int bufsize;
 
 	if ((newsocket = socket (PF_INET, SOCK_DGRAM, IPPROTO_UDP)) == -1)
 	{
@@ -414,8 +655,14 @@ int NET_IPSocket (char *net_interface, int port)
 		return 0;
 	}
 
-	if (newsocket >= FD_SETSIZE)
-		Com_Error (ERR_FATAL, "NET_IPSocket: socket is higher than FD_SETSIZE");
+	/* Set 512 KB default UDP socket buffers (configurable via net_rcvbuf/net_sndbuf KB) */
+	bufsize = (net_rcvbuf && net_rcvbuf->intvalue > 0 ? net_rcvbuf->intvalue : 512) * 1024;
+	if (setsockopt (newsocket, SOL_SOCKET, SO_RCVBUF, (char *)&bufsize, sizeof(bufsize)) == -1)
+		Com_DPrintf ("UDP_OpenSocket: setsockopt SO_RCVBUF(%d): %s\n", bufsize, NET_ErrorString ());
+
+	bufsize = (net_sndbuf && net_sndbuf->intvalue > 0 ? net_sndbuf->intvalue : 512) * 1024;
+	if (setsockopt (newsocket, SOL_SOCKET, SO_SNDBUF, (char *)&bufsize, sizeof(bufsize)) == -1)
+		Com_DPrintf ("UDP_OpenSocket: setsockopt SO_SNDBUF(%d): %s\n", bufsize, NET_ErrorString ());
 
 	// make it non-blocking
 	if (ioctl (newsocket, FIONBIO, &_true) == -1)
@@ -482,6 +729,16 @@ NET_Shutdown
 void	NET_Shutdown (void)
 {
 	NET_Config (NET_NONE);	// close sockets
+	if (net_wake_pipe[0] >= 0)
+	{
+		close (net_wake_pipe[0]);
+		net_wake_pipe[0] = -1;
+	}
+	if (net_wake_pipe[1] >= 0)
+	{
+		close (net_wake_pipe[1]);
+		net_wake_pipe[1] = -1;
+	}
 }
 
 

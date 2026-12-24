@@ -449,6 +449,10 @@ typedef struct client_s
 	uint16			dirty_ents[64];
 	int				num_dirty_ents;
 	int				msg_ring_cursor;
+	int64			rate_last_us;
+	double			rate_tokens;
+	int64			rate_ewma_us;
+	double			rate_bps_ewma;
 } client_t;
 
 // a client can leave the server in one of four ways:

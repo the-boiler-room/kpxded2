@@ -81,6 +81,7 @@ cvar_t	*dedicated = &uninitialized_cvar;
 #endif
 
 cvar_t	*sys_loopstyle = &uninitialized_cvar;
+cvar_t	*sv_spin_us = &uninitialized_cvar;
 
 //r1: unload DLLs on crash?
 cvar_t	*dbg_unload = &uninitialized_cvar;
@@ -2719,6 +2720,8 @@ void Qcommon_Init (int argc, char **argv)
 #endif
 
 	sys_loopstyle = Cvar_Get ("sys_loopstyle", "1", 0);
+	sv_spin_us = Cvar_Get ("sv_spin_us", "0", 0);
+	sv_spin_us->help = "Optional busy-spin window (microseconds) before tick deadline. Default 0 (zero spin, VPS-friendly).\n";
 	
 	err_fatal = Cvar_Get ("err_fatal", "0", 0);
 
@@ -2971,40 +2974,48 @@ int ZLibDecompress (byte *in, int inlen, byte *out, int outlen, int wbits)
 
 int ZLibCompressChunk(byte *in, int len_in, byte *out, int len_out, int method, int wbits)
 {
-	z_stream zs;
+	static z_stream	zs;
+	static qboolean	zs_initialized = false;
+	static int		zs_method = 0;
+	static int		zs_wbits = 0;
 	int result;
+
+	if (!zs_initialized || zs_method != method || zs_wbits != wbits)
+	{
+		if (zs_initialized)
+		{
+			deflateEnd (&zs);
+			zs_initialized = false;
+		}
+		memset (&zs, 0, sizeof(zs));
+		result = deflateInit2 (&zs, method, Z_DEFLATED, wbits, 9, Z_DEFAULT_STRATEGY);
+		if (result != Z_OK)
+			return -1;
+		zs_initialized = true;
+		zs_method = method;
+		zs_wbits = wbits;
+	}
+	else
+	{
+		result = deflateReset (&zs);
+		if (result != Z_OK)
+		{
+			deflateEnd (&zs);
+			zs_initialized = false;
+			return -1;
+		}
+	}
 
 	zs.next_in = in;
 	zs.avail_in = len_in;
-	zs.total_in = 0;
-
 	zs.next_out = out;
 	zs.avail_out = len_out;
-	zs.total_out = 0;
-
-	zs.msg = NULL;
-	zs.state = NULL;
-	zs.zalloc = Z_NULL;
-	zs.zfree = Z_NULL;
-	zs.opaque = NULL;
-
-	zs.data_type = Z_BINARY;
-	zs.adler = 0;
-	zs.reserved = 0;
-
-	result = deflateInit2 (&zs, method, Z_DEFLATED, wbits, 9, Z_DEFAULT_STRATEGY);
-	if (result != Z_OK)
-		return -1;
 
 	result = deflate(&zs, Z_FINISH);
 	if (result != Z_STREAM_END)
 		return -1;
 
-	result = deflateEnd(&zs);
-	if (result != Z_OK)
-		return -1;
-
-	return zs.total_out;
+	return (int)zs.total_out;
 }
 #endif
 #endif
