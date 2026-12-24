@@ -1714,6 +1714,28 @@ int main (int argc, char **argv)
 		_rmdir (tmp_gdir);
 	}
 
+	/* 17. Crash v2.3.4 safeguards: joybots_crash detection, sv_antilag excluded in Crash, votemap fallthrough when sv_allow_vote=0 */
+	{
+		CHECK (KP_Vote_IsCrashGamedir ("crash") == 1, "v2.3.4: crash detected as Crash");
+		CHECK (KP_Vote_IsCrashGamedir ("crash_xmas") == 1, "v2.3.4: crash_xmas detected as Crash");
+		CHECK (KP_Vote_IsCrashGamedir ("joybots_crash") == 1, "v2.3.4: joybots_crash detected as Crash");
+		CHECK (KP_Vote_IsCrashGamedir ("main") == 0, "v2.3.4: main is not Crash");
+
+		SetupWorld ("joybots_crash", 4, 0, 2, false);
+		Cvar_Set ("sv_antilag", "0");
+		Mock_ResetCaptures ();
+		SendCmd (&mock_clients[0], "voteset sv_antilag 1");
+		CHECK (cap_broadcast[0] == 0 && strstr (cap_client_print, "Use 'antilag'") != NULL,
+			"v2.3.4: sv_antilag vote explicitly rejected in Crash (prevents double-rewind with Crash antilag)");
+
+		Cvar_Set ("sv_allow_vote", "0");
+		Mock_ResetCaptures ();
+		CHECK (SendCmd (&mock_clients[0], "votemap bom_dust_cz_b7") == false,
+			"v2.3.4: votemap falls through to Crash DLL when sv_allow_vote=0");
+		Cvar_Set ("sv_allow_vote", "1");
+		SV_Vote_Reset ();
+	}
+
 	if (dump)
 	{
 		Mock_ResetCaptures ();

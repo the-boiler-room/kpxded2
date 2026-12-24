@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "server.h"
 #include "sv_antilag_ext.h"
+#include "../qcommon/cl_votecore.h"
 #include "sv_dlpolicy.h"
 #include "sv_httpdl.h"
 #include <limits.h>
@@ -3755,10 +3756,10 @@ void SV_ExecuteUserCommand (char *s)
 	}
 
 #if KINGPIN
-	// Forward -activate for Crash, sv_stealth_doors, OR sv_pull_doors
+	// Forward -activate for Crash (including joybots_crash / crash_xmas), sv_stealth_doors, OR sv_pull_doors
 	if (!strcmp(Cmd_Argv(0), "-activate")
-		&& Q_strncasecmp(Cvar_VariableString("game"), "crash", 5) != 0
-		&& Q_strncasecmp(Cvar_VariableString("gamedir"), "crash", 5) != 0)
+		&& !KP_Vote_IsCrashGamedir(Cvar_VariableString("game"))
+		&& !KP_Vote_IsCrashGamedir(Cvar_VariableString("gamedir")))
 	{
 		cvar_t *sd = Cvar_FindVar ("sv_stealth_doors");
 		cvar_t *pd = Cvar_FindVar ("sv_pull_doors");

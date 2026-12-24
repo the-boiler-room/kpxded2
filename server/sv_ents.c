@@ -18,6 +18,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 */
 #include "server.h"
+#include "../qcommon/cl_votecore.h"
 
 /*
 =============================================================================
@@ -2048,7 +2049,8 @@ void SV_PrepareTickEntities (void)
 		sv_tick_ents_cap = newcap;
 	}
 
-	is_crash_srv = (Q_strncasecmp (Cvar_VariableString ("game"), "crash", 5) == 0) ? true : false;
+	is_crash_srv = (KP_Vote_IsCrashGamedir (Cvar_VariableString ("game"))
+		|| KP_Vote_IsCrashGamedir (Cvar_VariableString ("gamedir"))) ? true : false;
 	sv_tick_team_outline_pvs = is_crash_srv
 		? (Cvar_VariableValue ("crash_team_outline") != 0.0f)
 		: (Cvar_VariableValue ("sv_team_outline") != 0.0f);

@@ -397,6 +397,16 @@ static void test_step7_killer_stats (void)
 	CHECK (strcmp (out, "Joyeuse had 12 health\n") == 0,
 		"legacy MH plain-English health-only exact");
 
+	/* Armor-only KPX token line (sv_killer_health 0 + sv_killer_armor 1) */
+	CHECK (stock->format_killer_stats (&cl_legacy, PRINT_MEDIUM,
+		"SaintRat had HH 50  LB 100  HL 25\n", 0, 0, 0, false, false, out, sizeof(out)) == true,
+		"legacy stock translates armor-only KPX token string");
+	CHECK (strcmp (out, "SaintRat had Armor: Head 50H, Body 100L, Legs 25H\n") == 0,
+		"legacy stock plain-English armor-only formatting exact");
+	CHECK (stock->format_killer_stats (&cl_legacy, PRINT_MEDIUM,
+		"Joe had a nice coat\n", 0, 0, 0, false, false, out, sizeof(out)) == false,
+		"legacy stock does not misparse normal sentences containing 'had'");
+
 	/* Case B: 3rd-party / JoyBots plain obituary enriched in PRINT_MEDIUM; ignores >= 2000 invuln flash */
 	CHECK (stock->format_killer_stats (&cl_legacy, PRINT_MEDIUM,
 		"+BotKiller had 60 health\n", 1024 + 80, 45, 2023, true, true, out, sizeof(out)) == true,

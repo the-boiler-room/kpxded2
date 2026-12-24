@@ -99,8 +99,11 @@ qboolean SV_Codec_ParseKillerPlainMsg (const char *msg, char *killer_out, size_t
 /*
  * Translate KPX-token killer obituary lines emitted by KPX-aware Game DLLs:
  *   "<killer> had + <hp>  HH <v>  LB <v>  HL <v>\n"
+ * or armor-only lines when sv_killer_health is 0 and sv_killer_armor is 1:
+ *   "<killer> had HH <v>  LB <v>  HL <v>\n"
  * into clean plain English for legacy PRINT_MEDIUM clients:
  *   "<killer> had <hp> health (Armor: Head <v>H, Body <v>L, Legs <v>H)\n"
+ *   "<killer> had Armor: Head <v>H, Body <v>L, Legs <v>H\n"
  * Never uses svc_centerprint.
  */
 qboolean SV_Codec_TranslateKPXKillerToPlain (const char *msg, char *out, size_t out_size)
@@ -110,6 +113,7 @@ qboolean SV_Codec_TranslateKPXKillerToPlain (const char *msg, char *out, size_t 
 	char		armor_parts[160];
 	size_t		klen, apos = 0;
 	int			hp = 0, neg = 0, digits = 0, part_count = 0;
+	qboolean	has_hp = false;
 	qboolean	had_nl = false;
 
 	if (!msg || !msg[0] || !out || out_size < 32)
@@ -121,8 +125,25 @@ qboolean SV_Codec_TranslateKPXKillerToPlain (const char *msg, char *out, size_t 
 		had = scan;
 		scan += 7;
 	}
-	if (!had || had == msg)
-		return false;
+	if (had && had != msg)
+	{
+		has_hp = true;
+		p = had + 7;
+	}
+	else
+	{
+		/* Armor-only fallback ("<killer> had HH 50  LB 100") when sv_killer_health=0, sv_killer_armor=1 */
+		had = NULL;
+		scan = msg;
+		while ((scan = strstr (scan, " had ")) != NULL)
+		{
+			had = scan;
+			scan += 5;
+		}
+		if (!had || had == msg)
+			return false;
+		p = had + 5;
+	}
 
 	klen = (size_t)(had - msg);
 	if (klen == 0 || klen >= sizeof(killer_name))
@@ -130,22 +151,24 @@ qboolean SV_Codec_TranslateKPXKillerToPlain (const char *msg, char *out, size_t 
 	memcpy (killer_name, msg, klen);
 	killer_name[klen] = 0;
 
-	p = had + 7;
-	if (*p == '-')
+	if (has_hp)
 	{
-		neg = 1;
-		p++;
+		if (*p == '-')
+		{
+			neg = 1;
+			p++;
+		}
+		while (*p >= '0' && *p <= '9')
+		{
+			hp = hp * 10 + (*p - '0');
+			digits++;
+			p++;
+		}
+		if (digits == 0)
+			return false;
+		if (neg)
+			hp = -hp;
 	}
-	while (*p >= '0' && *p <= '9')
-	{
-		hp = hp * 10 + (*p - '0');
-		digits++;
-		p++;
-	}
-	if (digits == 0)
-		return false;
-	if (neg)
-		hp = -hp;
 
 	armor_parts[0] = 0;
 	while (*p)
@@ -200,6 +223,15 @@ qboolean SV_Codec_TranslateKPXKillerToPlain (const char *msg, char *out, size_t 
 			/* Unknown trailing token; leave untouched so non-killer messages are never mangled */
 			return false;
 		}
+	}
+
+	if (!has_hp)
+	{
+		if (part_count == 0)
+			return false;
+		Com_sprintf (out, (int)out_size, "%s had Armor: %s%s",
+			killer_name, armor_parts, had_nl ? "\n" : "");
+		return true;
 	}
 
 	if (part_count > 0)

@@ -1897,6 +1897,12 @@ static void SV_Vote_Call (client_t *caller, int kind, const char *arg, const cha
 			SV_ClientPrintf (caller, PRINT_HIGH, "Server setting '%s' cannot be changed by vote.\n", arg ? arg : "");
 			return;
 		}
+		if (Q_stricmp (arg, "sv_antilag") == 0
+			&& (KP_Vote_IsCrashGamedir (FS_Gamedir ()) || Cvar_IntValue ("teamplay") == 4))
+		{
+			SV_ClientPrintf (caller, PRINT_HIGH, "Use 'antilag' instead of 'sv_antilag' in Crash mode.\n");
+			return;
+		}
 		cv = Cvar_FindVar (arg);
 		if (cv && ((cv->flags & CVAR_NOSET) || ((cv->flags & CVAR_LATCH) && Q_stricmp (arg, "dm_realmode") != 0)))
 		{
@@ -2127,7 +2133,7 @@ static const sv_vote_setting_t s_sv_vote_settings[] = {
 	{ "sv_dm_spawn_fix",       "DM Spawn Fix",      SV_VSET_TOGGLE,  "1",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_NONCRASH },
 	/* Mod, MonkeyMod, kpded2 & map-entity options */
 	{ "antilag",               "Mod Anti-Lag",      SV_VSET_TOGGLE,  "1",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_ALL },
-	{ "sv_antilag",            "Server Anti-Lag",   SV_VSET_TOGGLE,  "1",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_ALL },
+	{ "sv_antilag",            "Server Anti-Lag",   SV_VSET_TOGGLE,  "1",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_NONCRASH },
 	{ "dm_realmode",           "Realmode/Rocket",   SV_VSET_CHOICES, "0",   "",  1, 3, { "Off", "Realmode", "Rocket", NULL, NULL },                   { "0", "1", "2", NULL, NULL },         SV_VMODE_NONCRASH },
 	{ "props",                 "MonkeyMod Props",   SV_VSET_CHOICES, "2",   "",  1, 3, { "Off", "Basic", "All", NULL, NULL },                         { "0", "1", "2", NULL, NULL },         SV_VMODE_NONCRASH },
 	{ "bonus",                 "Bonus Hits",        SV_VSET_NUMERIC, "0",   "",  1, 5, { "Off (0)", "5 Frags", "10 Frags", "15 Frags", "20 Frags" },   { "0", "5", "10", "15", "20" },        SV_VMODE_DM | SV_VMODE_TDM },
@@ -4301,6 +4307,12 @@ qboolean SV_Vote_HandleClientCmd (client_t *cl)
 
 	if (Q_stricmp (cmd, "votemap") == 0)
 	{
+		if ((!sv_allow_vote || !sv_allow_vote->intvalue)
+			&& (KP_Vote_IsCrashGamedir (FS_Gamedir ())
+				|| KP_Vote_IsCrashGamedir (Cvar_VariableString ("game"))))
+		{
+			return false; /* Let Crash's native Cmd_ChangeMap_f handle votemap when engine voting is disabled */
+		}
 		SV_Vote_TextMenuClose (cl, true);
 		if (Cmd_Argc () < 2)
 		{

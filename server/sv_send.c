@@ -846,7 +846,7 @@ qboolean SV_IsKPXPatchMsg (const byte *data, int len)
 {
 	if (!data || len < 4)
 		return false;
-	if (data[0] == svc_stufftext && data[1] == 0x7f && data[2] == 'p' && data[3] == ' ')
+	if (data[0] == svc_stufftext && data[1] == 0x7f && (data[2] == 'p' || data[2] == 'P') && data[3] == ' ')
 	{
 		if (len >= 8 && data[4] == 'i' && data[5] == 't' && data[6] == 'm'
 			&& (data[7] == ' ' || (len >= 9 && data[7] == 'c'

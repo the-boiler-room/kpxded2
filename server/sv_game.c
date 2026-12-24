@@ -1140,7 +1140,7 @@ void SV_GetClientPmoveEx (const edict_t *ent, int out_origin[3], int out_velocit
 		out_velocity[0] = out_velocity[1] = out_velocity[2] = 0;
 		return;
 	}
-	if (svs.kpx_game_ex && svs.kpx_client_pmove_ex_offset > 0)
+	if (sv.kpx_active && svs.kpx_game_ex && svs.kpx_client_pmove_ex_offset > 0)
 	{
 		const kpx_pmove_coords_t *coords = (const kpx_pmove_coords_t *)((const byte *)ent->client + svs.kpx_client_pmove_ex_offset);
 		out_origin[0] = coords->origin[0];
