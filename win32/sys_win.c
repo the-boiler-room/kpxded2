@@ -964,9 +964,6 @@ void Sys_Init (void)
 			}
 		}
 
-		if (WD_WorkerIsActive ())
-			win_headless = true;
-
 		if (win_headless)
 		{
 			SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
@@ -2737,6 +2734,7 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 
 	global_hInstance = hInstance;
 
+	if (hInstance)
 	{
 		int wd_rc = 0;
 		if (WD_MaybeRunSupervisor (0, NULL, &wd_rc))
@@ -2918,6 +2916,7 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 
 	global_hInstance = hInstance;
 
+	if (hInstance)
 	{
 		int wd_rc = 0;
 		if (WD_MaybeRunSupervisor (0, NULL, &wd_rc))

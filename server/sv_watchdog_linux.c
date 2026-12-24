@@ -532,11 +532,14 @@ wd_plat_proc_t *WD_Plat_SpawnWorker (const char *exe_path, const wd_server_cfg_t
 		else if (cfg->priority < 0)
 			setpriority (PRIO_PROCESS, 0, 5);
 
-		devnull = open ("/dev/null", O_RDONLY);
-		if (devnull >= 0)
+		if (cfg->headless || !isatty (STDIN_FILENO))
 		{
-			dup2 (devnull, STDIN_FILENO);
-			close (devnull);
+			devnull = open ("/dev/null", O_RDONLY);
+			if (devnull >= 0)
+			{
+				dup2 (devnull, STDIN_FILENO);
+				close (devnull);
+			}
 		}
 
 		argv[argc++] = (char *)exe_path;
@@ -548,9 +551,12 @@ wd_plat_proc_t *WD_Plat_SpawnWorker (const char *exe_path, const wd_server_cfg_t
 		argv[argc++] = (char *)cfg->crash_dir;
 		argv[argc++] = "--wd-fallback-map";
 		argv[argc++] = (char *)cfg->fallback_map;
-		argv[argc++] = "+set";
-		argv[argc++] = "nostdin";
-		argv[argc++] = "1";
+		if (cfg->headless || !isatty (STDIN_FILENO))
+		{
+			argv[argc++] = "+set";
+			argv[argc++] = "nostdin";
+			argv[argc++] = "1";
+		}
 
 		if (cfg->gamedir[0] && argc + 3 < 120)
 		{
@@ -949,6 +955,11 @@ static void WD_LinuxCrashHandler (int sig, siginfo_t *si, void *uctx)
 
 	/* Tier C: exit immediately -> supervisor respawns pristine process */
 	_exit (128 + (sig & 0x7f));
+}
+
+qboolean WD_Plat_IsLaunchedHidden (void)
+{
+	return !isatty (STDIN_FILENO) ? true : false;
 }
 
 void WD_Plat_WorkerPrepareSilent (void)

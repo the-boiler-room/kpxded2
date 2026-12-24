@@ -1,6 +1,7 @@
 // kpxded2.cfg.example -- Annotated single-server configuration for kpxded2
 // Copy to main/kpxded2.cfg (or your mod directory) and launch with:
-//   kpxded2 --watchdog +set ip 0.0.0.0 +set port 31510 +exec kpxded2.cfg +map kpdm1
+//   kpxded2 +set ip 0.0.0.0 +set port 31510 +exec kpxded2.cfg +map kpdm1
+// (Single-server watchdog supervision is ON by default; add --nowatchdog to opt out, or -headless for silent background.)
 
 // --- Identity & Visibility --------------------------------------------------
 set hostname "Boiler Room KPX Server"

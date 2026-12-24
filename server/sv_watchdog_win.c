@@ -439,8 +439,10 @@ wd_plat_proc_t *WD_Plat_SpawnWorker (const char *exe_path, const wd_server_cfg_t
 	WD_BuildArgsWithMap (cfg->args, override_map, args_buf, sizeof(args_buf));
 
 	pos += (size_t)snprintf (cmdline + pos, sizeof(cmdline) - pos,
-		"\"%s\" -nocwdcheck -headless --worker-ipc %s --wd-id \"%s\" --wd-crash-dir \"%s\" --wd-fallback-map \"%s\" +set win_disableexceptionhandler 2 +set win_silentexceptionhandler 1",
-		exe_path, shm_name, cfg->id, cfg->crash_dir, cfg->fallback_map);
+		"\"%s\" -nocwdcheck%s --worker-ipc %s --wd-id \"%s\" --wd-crash-dir \"%s\" --wd-fallback-map \"%s\" +set win_disableexceptionhandler 2 +set win_silentexceptionhandler 1",
+		exe_path,
+		(cfg->headless && !strstr (args_buf, "-headless")) ? " -headless" : "",
+		shm_name, cfg->id, cfg->crash_dir, cfg->fallback_map);
 
 	if (cfg->gamedir[0] && pos + 32 < sizeof(cmdline))
 	{
@@ -465,11 +467,19 @@ wd_plat_proc_t *WD_Plat_SpawnWorker (const char *exe_path, const wd_server_cfg_t
 
 	memset (&si, 0, sizeof(si));
 	si.cb = sizeof(si);
-	si.dwFlags = STARTF_USESHOWWINDOW;
-	si.wShowWindow = SW_HIDE;
+	if (cfg->headless)
+	{
+		si.dwFlags = STARTF_USESHOWWINDOW;
+		si.wShowWindow = SW_HIDE;
+		flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+	}
+	else
+	{
+		/* Interactive desktop launch: let the supervised server show its normal GUI / -oldconsole window */
+		flags = CREATE_SUSPENDED;
+	}
 
 	memset (&pi, 0, sizeof(pi));
-	flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
 
 	if (!CreateProcessA (exe_path, cmdline, NULL, NULL, FALSE, flags, NULL,
 		cfg->basedir[0] ? cfg->basedir : NULL, &si, &pi))
@@ -741,6 +751,16 @@ static LONG WINAPI WD_WorkerCrashFilter (EXCEPTION_POINTERS *ep)
 	/* Tier C: NEVER continue corrupted state, NEVER show MessageBox/WER dialog */
 	TerminateProcess (GetCurrentProcess (), code);
 	return EXCEPTION_EXECUTE_HANDLER;
+}
+
+qboolean WD_Plat_IsLaunchedHidden (void)
+{
+	STARTUPINFOA si;
+
+	memset (&si, 0, sizeof(si));
+	si.cb = sizeof(si);
+	GetStartupInfoA (&si);
+	return ((si.dwFlags & STARTF_USESHOWWINDOW) && si.wShowWindow == SW_HIDE) ? true : false;
 }
 
 void WD_Plat_WorkerPrepareSilent (void)

@@ -87,6 +87,7 @@ void WD_DefaultServerCfg (wd_server_cfg_t *cfg, const char *id)
 	cfg->hot_reload_policy = WD_RELOAD_WHEN_EMPTY;
 	cfg->cpu_affinity = 0;
 	cfg->priority = 0;
+	cfg->headless = true;
 }
 
 static void WD_ApplyKV (wd_server_cfg_t *cfg, const char *key, const char *val)
@@ -330,7 +331,7 @@ qboolean WD_ServerCfgChanged (const wd_server_cfg_t *a, const wd_server_cfg_t *b
 		a->udp_probe_s != b->udp_probe_s || a->max_rss_mb != b->max_rss_mb ||
 		a->soft_rss_mb != b->soft_rss_mb || a->max_crash_dumps != b->max_crash_dumps ||
 		a->hot_reload_policy != b->hot_reload_policy || a->cpu_affinity != b->cpu_affinity ||
-		a->priority != b->priority)
+		a->priority != b->priority || a->headless != b->headless)
 		return true;
 	if (strcmp (a->basedir, b->basedir) || strcmp (a->gamedir, b->gamedir) ||
 		strcmp (a->ip, b->ip) || strcmp (a->args, b->args) ||
@@ -704,6 +705,231 @@ int WD_PruneCrashDumps (const char *crash_dir, const char *prefix, int max_dumps
 	}
 
 	return removed;
+}
+
+static qboolean WD_IsSetCmd (const char *tok)
+{
+	if (!tok)
+		return false;
+	return (!Q_stricmp (tok, "+set") || !Q_stricmp (tok, "+seta") ||
+		!Q_stricmp (tok, "+sets") || !Q_stricmp (tok, "+setu") ||
+		!Q_stricmp (tok, "set")) ? true : false;
+}
+
+static void WD_SanitizeIdToken (const char *src, char *dst, size_t dstlen, const char *fallback)
+{
+	size_t i = 0;
+
+	if (!dst || dstlen == 0)
+		return;
+	if (src)
+	{
+		while (*src && i + 1 < dstlen)
+		{
+			unsigned char c = (unsigned char)*src++;
+			if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') || c == '_' || c == '-')
+				dst[i++] = (char)c;
+			else if (i > 0 && dst[i - 1] != '_')
+				dst[i++] = '_';
+		}
+		while (i > 0 && dst[i - 1] == '_')
+			i--;
+	}
+	dst[i] = '\0';
+	if (!dst[0] && fallback)
+		WD_StrCopy (dst, dstlen, fallback);
+}
+
+/*
+ * Classify startup mode from CLI args.
+ * Single-server watchdog is ON by default unless opted out (--nowatchdog / --no-watchdog),
+ * already running as a worker (--worker-ipc / --wd-worker), running under an external
+ * host/service (-HCHILD/-HPARENT/-HFILE/-service/-install/-uninstall), requesting info
+ * (--help/-h/-?/--version), or attached to a debugger without --force-watchdog.
+ */
+wd_startup_mode_t WD_ClassifyStartupArgs (int argc, char **argv, qboolean is_debugger,
+	const char **out_fleet_path, const char **out_ctl_cmd,
+	const char **out_ctl_pipe, qboolean *out_force_watchdog)
+{
+	int			i;
+	qboolean	direct_bypass = false;
+	qboolean	force_watchdog = false;
+	const char	*fleet_path = NULL;
+	const char	*ctl_cmd = NULL;
+	const char	*ctl_pipe = "kpxded2_fleet";
+
+	for (i = 1; i < argc; i++)
+	{
+		const char *a = argv[i];
+		if (!a)
+			continue;
+
+		if (!strcmp (a, "--ctl") && i + 1 < argc)
+		{
+			ctl_cmd = argv[++i];
+		}
+		else if (!strcmp (a, "--pipe") && i + 1 < argc)
+		{
+			ctl_pipe = argv[++i];
+		}
+		else if (!strcmp (a, "--fleet") && i + 1 < argc)
+		{
+			fleet_path = argv[++i];
+		}
+		else if (!strcmp (a, "--force-watchdog"))
+		{
+			force_watchdog = true;
+		}
+		else if (!strcmp (a, "--watchdog"))
+		{
+			/* Compatible explicit alias for default-on single-server watchdog */
+		}
+		else if (!strcmp (a, "--nowatchdog") || !strcmp (a, "--no-watchdog") ||
+			!strcmp (a, "--worker-ipc") || !strcmp (a, "--wd-worker") ||
+			!Q_stricmp (a, "-HCHILD") || !Q_stricmp (a, "-HPARENT") || !Q_stricmp (a, "-HFILE") ||
+			!Q_stricmp (a, "-service") || !Q_stricmp (a, "--service") ||
+			!Q_stricmp (a, "-install") || !Q_stricmp (a, "--install") ||
+			!Q_stricmp (a, "-uninstall") || !Q_stricmp (a, "--uninstall") ||
+			!Q_stricmp (a, "--help") || !Q_stricmp (a, "-h") || !strcmp (a, "-?") ||
+			!Q_stricmp (a, "--version"))
+		{
+			direct_bypass = true;
+		}
+	}
+
+	if (out_fleet_path)
+		*out_fleet_path = fleet_path;
+	if (out_ctl_cmd)
+		*out_ctl_cmd = ctl_cmd;
+	if (out_ctl_pipe)
+		*out_ctl_pipe = ctl_pipe;
+	if (out_force_watchdog)
+		*out_force_watchdog = force_watchdog;
+
+	if (ctl_cmd)
+		return WD_STARTUP_CTL;
+	if (direct_bypass)
+		return WD_STARTUP_DIRECT;
+	if (is_debugger && !force_watchdog)
+		return WD_STARTUP_DIRECT;
+	if (fleet_path)
+		return WD_STARTUP_FLEET;
+	return WD_STARTUP_WATCHDOG;
+}
+
+/*
+ * Build single-server watchdog configuration and unique default --wd-id / --pipe
+ * from CLI arguments. Auto-derives wd-id from (game, port) or PID fallback so
+ * multiple default-watched instances never collide on crash dumps, SHM, or pipes.
+ */
+void WD_BuildSingleServerCfg (int argc, char **argv, uint32 self_pid,
+	wd_server_cfg_t *out_cfg, char *out_ctl_pipe, size_t pipe_len)
+{
+	int			i;
+	qboolean	explicit_id = false;
+	qboolean	explicit_pipe = false;
+	qboolean	has_headless = false;
+	char		parsed_game[32];
+
+	if (!out_cfg)
+		return;
+
+	WD_DefaultServerCfg (out_cfg, "server0");
+	out_cfg->ip[0] = '\0';
+	out_cfg->headless = false;
+	parsed_game[0] = '\0';
+	if (out_ctl_pipe && pipe_len > 0)
+		out_ctl_pipe[0] = '\0';
+
+	for (i = 1; i < argc; i++)
+	{
+		const char *a = argv[i];
+		if (!a)
+			continue;
+
+		if (!strcmp (a, "--watchdog") || !strcmp (a, "--force-watchdog"))
+			continue;
+		if (!strcmp (a, "--wd-id") && i + 1 < argc)
+		{
+			WD_StrCopy (out_cfg->id, sizeof(out_cfg->id), argv[++i]);
+			explicit_id = true;
+		}
+		else if (!strcmp (a, "--wd-hang-timeout") && i + 1 < argc)
+			out_cfg->hang_timeout_s = atoi (argv[++i]);
+		else if (!strcmp (a, "--wd-load-timeout") && i + 1 < argc)
+			out_cfg->load_timeout_s = atoi (argv[++i]);
+		else if (!strcmp (a, "--wd-fallback-map") && i + 1 < argc)
+			WD_StrCopy (out_cfg->fallback_map, sizeof(out_cfg->fallback_map), argv[++i]);
+		else if (!strcmp (a, "--wd-crash-dir") && i + 1 < argc)
+			WD_StrCopy (out_cfg->crash_dir, sizeof(out_cfg->crash_dir), argv[++i]);
+		else if (!strcmp (a, "--wd-max-dumps") && i + 1 < argc)
+			out_cfg->max_crash_dumps = atoi (argv[++i]);
+		else if (!strcmp (a, "--wd-udp-probe") && i + 1 < argc)
+			out_cfg->udp_probe_s = atoi (argv[++i]);
+		else if (!strcmp (a, "--wd-max-rss-mb") && i + 1 < argc)
+			out_cfg->max_rss_mb = atoi (argv[++i]);
+		else if (!strcmp (a, "--pipe") && i + 1 < argc)
+		{
+			if (out_ctl_pipe && pipe_len > 0)
+				WD_StrCopy (out_ctl_pipe, pipe_len, argv[++i]);
+			else
+				++i;
+			explicit_pipe = true;
+		}
+		else
+		{
+			size_t curlen = strlen (out_cfg->args);
+			qboolean need_quote = (strchr (a, ' ') != NULL || strchr (a, '\t') != NULL);
+
+			if (!strcmp (a, "-headless"))
+				has_headless = true;
+
+			if (i > 1 && WD_IsSetCmd (argv[i - 1]) && i + 1 < argc)
+			{
+				if (!Q_stricmp (a, "port"))
+					out_cfg->port = atoi (argv[i + 1]);
+				else if (!Q_stricmp (a, "ip"))
+					WD_StrCopy (out_cfg->ip, sizeof(out_cfg->ip), argv[i + 1]);
+				else if (!Q_stricmp (a, "game"))
+					WD_SanitizeIdToken (argv[i + 1], parsed_game, sizeof(parsed_game), "main");
+			}
+			else if (!strcmp (a, "port") && i + 1 < argc)
+			{
+				out_cfg->port = atoi (argv[i + 1]);
+			}
+			else if (!strcmp (a, "ip") && i + 1 < argc)
+			{
+				WD_StrCopy (out_cfg->ip, sizeof(out_cfg->ip), argv[i + 1]);
+			}
+
+			if (curlen > 0 && curlen + 1 < sizeof(out_cfg->args))
+				strcat (out_cfg->args, " ");
+			if (need_quote)
+				snprintf (out_cfg->args + strlen (out_cfg->args), sizeof(out_cfg->args) - strlen (out_cfg->args), "\"%s\"", a);
+			else
+				snprintf (out_cfg->args + strlen (out_cfg->args), sizeof(out_cfg->args) - strlen (out_cfg->args), "%s", a);
+		}
+	}
+
+	out_cfg->headless = has_headless;
+
+	if (!explicit_id)
+	{
+		const char *g = parsed_game[0] ? parsed_game : "main";
+		if (out_cfg->port > 0)
+			snprintf (out_cfg->id, sizeof(out_cfg->id), "%s_%d", g, out_cfg->port);
+		else
+			snprintf (out_cfg->id, sizeof(out_cfg->id), "%s_p%u", g, (unsigned)self_pid);
+	}
+
+	if (!explicit_pipe && out_ctl_pipe && pipe_len > 0)
+	{
+		if (out_cfg->port > 0)
+			snprintf (out_ctl_pipe, pipe_len, "kpxded2_%s_%u", out_cfg->id, (unsigned)self_pid);
+		else
+			snprintf (out_ctl_pipe, pipe_len, "kpxded2_%s", out_cfg->id);
+	}
 }
 
 #ifndef WD_UNIT_TEST_ONLY
@@ -1475,17 +1701,16 @@ static int WD_RunSupervisorLoop (wd_fleet_cfg_t *fleet, const char *fleet_ini_pa
 }
 
 /*
- * Check CLI for --watchdog, --fleet, or --ctl before starting normal server.
+ * Check CLI for default-on single-server watchdog, --fleet, or --ctl before starting server.
  * Returns true if supervisor/ctl mode ran (caller should return *out_exit_code).
  */
 qboolean WD_MaybeRunSupervisor (int argc, char **argv, int *out_exit_code)
 {
-	int			i;
-	qboolean	want_watchdog = false;
-	qboolean	force_watchdog = false;
+	wd_startup_mode_t mode;
 	const char	*fleet_path = NULL;
 	const char	*ctl_cmd = NULL;
 	const char	*ctl_pipe = "kpxded2_fleet";
+	qboolean	force_watchdog = false;
 	wd_fleet_cfg_t fleet;
 	wd_server_cfg_t single;
 	char		err[256];
@@ -1495,23 +1720,14 @@ qboolean WD_MaybeRunSupervisor (int argc, char **argv, int *out_exit_code)
 
 	WD_Plat_GetCleanArgs (&argc, &argv);
 
-	for (i = 1; i < argc; i++)
-	{
-		if (!strcmp (argv[i], "--no-watchdog") || !strcmp (argv[i], "--worker-ipc"))
-			return false;
-		if (!strcmp (argv[i], "--watchdog"))
-			want_watchdog = true;
-		else if (!strcmp (argv[i], "--force-watchdog"))
-			force_watchdog = true;
-		else if (!strcmp (argv[i], "--fleet") && i + 1 < argc)
-			fleet_path = argv[++i];
-		else if (!strcmp (argv[i], "--ctl") && i + 1 < argc)
-			ctl_cmd = argv[++i];
-		else if (!strcmp (argv[i], "--pipe") && i + 1 < argc)
-			ctl_pipe = argv[++i];
-	}
+	mode = WD_ClassifyStartupArgs (argc, argv, WD_Plat_IsDebuggerAttached (),
+		&fleet_path, &ctl_cmd, &ctl_pipe, &force_watchdog);
+	(void)force_watchdog;
 
-	if (ctl_cmd)
+	if (mode == WD_STARTUP_DIRECT)
+		return false;
+
+	if (mode == WD_STARTUP_CTL)
 	{
 		qboolean ok = WD_Plat_SendControl (ctl_pipe, ctl_cmd);
 		if (out_exit_code)
@@ -1519,13 +1735,7 @@ qboolean WD_MaybeRunSupervisor (int argc, char **argv, int *out_exit_code)
 		return true;
 	}
 
-	if (!want_watchdog && !fleet_path)
-		return false;
-
-	if (!force_watchdog && WD_Plat_IsDebuggerAttached ())
-		return false;
-
-	if (fleet_path)
+	if (mode == WD_STARTUP_FLEET)
 	{
 		if (!WD_ParseFleetINIFile (fleet_path, &fleet, err, sizeof(err)))
 		{
@@ -1539,53 +1749,12 @@ qboolean WD_MaybeRunSupervisor (int argc, char **argv, int *out_exit_code)
 		return true;
 	}
 
-	/* Single-server --watchdog mode */
+	/* Single-server watchdog mode (default-on unless --nowatchdog / bypass) */
 	memset (&fleet, 0, sizeof(fleet));
-	WD_StrCopy (fleet.ctl_pipe, sizeof(fleet.ctl_pipe), "kpxded2_single");
-	WD_DefaultServerCfg (&single, "server0");
-	single.ip[0] = '\0';
-
-	for (i = 1; i < argc; i++)
-	{
-		const char *a = argv[i];
-		if (!strcmp (a, "--watchdog") || !strcmp (a, "--force-watchdog"))
-			continue;
-		if (!strcmp (a, "--wd-id") && i + 1 < argc)
-			WD_StrCopy (single.id, sizeof(single.id), argv[++i]);
-		else if (!strcmp (a, "--wd-hang-timeout") && i + 1 < argc)
-			single.hang_timeout_s = atoi (argv[++i]);
-		else if (!strcmp (a, "--wd-load-timeout") && i + 1 < argc)
-			single.load_timeout_s = atoi (argv[++i]);
-		else if (!strcmp (a, "--wd-fallback-map") && i + 1 < argc)
-			WD_StrCopy (single.fallback_map, sizeof(single.fallback_map), argv[++i]);
-		else if (!strcmp (a, "--wd-crash-dir") && i + 1 < argc)
-			WD_StrCopy (single.crash_dir, sizeof(single.crash_dir), argv[++i]);
-		else if (!strcmp (a, "--wd-max-dumps") && i + 1 < argc)
-			single.max_crash_dumps = atoi (argv[++i]);
-		else if (!strcmp (a, "--wd-udp-probe") && i + 1 < argc)
-			single.udp_probe_s = atoi (argv[++i]);
-		else if (!strcmp (a, "--wd-max-rss-mb") && i + 1 < argc)
-			single.max_rss_mb = atoi (argv[++i]);
-		else if (!strcmp (a, "--pipe") && i + 1 < argc)
-			WD_StrCopy (fleet.ctl_pipe, sizeof(fleet.ctl_pipe), argv[++i]);
-		else
-		{
-			size_t curlen = strlen (single.args);
-			qboolean need_quote = (strchr (a, ' ') != NULL || strchr (a, '\t') != NULL);
-
-			if (!strcmp (a, "port") && i + 1 < argc)
-				single.port = atoi (argv[i + 1]);
-			else if (!strcmp (a, "ip") && i + 1 < argc)
-				WD_StrCopy (single.ip, sizeof(single.ip), argv[i + 1]);
-
-			if (curlen > 0 && curlen + 1 < sizeof(single.args))
-				strcat (single.args, " ");
-			if (need_quote)
-				snprintf (single.args + strlen (single.args), sizeof(single.args) - strlen (single.args), "\"%s\"", a);
-			else
-				snprintf (single.args + strlen (single.args), sizeof(single.args) - strlen (single.args), "%s", a);
-		}
-	}
+	WD_BuildSingleServerCfg (argc, argv, WD_Plat_GetSelfPid (), &single,
+		fleet.ctl_pipe, sizeof(fleet.ctl_pipe));
+	if (!single.headless && WD_Plat_IsLaunchedHidden ())
+		single.headless = true;
 
 	fleet.count = 1;
 	fleet.servers[0] = single;

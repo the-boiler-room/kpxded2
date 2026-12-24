@@ -405,6 +405,111 @@ static void test_dump_retention_cap (void)
 	WD_RMDIR (dir);
 }
 
+static void test_default_watchdog_dispatch_and_ids (void)
+{
+	const char *fleet_path = NULL;
+	const char *ctl_cmd = NULL;
+	const char *ctl_pipe = NULL;
+	qboolean force_wd = false;
+	wd_server_cfg_t cfg1, cfg2;
+	char pipe1[128], pipe2[128];
+
+	/* Default-on watchdog with no explicit --watchdog flag */
+	{
+		char *argv[] = { "kpxded2", "-headless", "+set", "port", "31520", "+map", "kpdm1" };
+		CHECK (WD_ClassifyStartupArgs (7, argv, false, &fleet_path, &ctl_cmd, &ctl_pipe, &force_wd) == WD_STARTUP_WATCHDOG,
+			"default launch (no --watchdog) selects WD_STARTUP_WATCHDOG");
+	}
+	/* Explicit --watchdog remains compatible alias */
+	{
+		char *argv[] = { "kpxded2", "--watchdog", "+set", "port", "31520" };
+		CHECK (WD_ClassifyStartupArgs (5, argv, false, &fleet_path, &ctl_cmd, &ctl_pipe, &force_wd) == WD_STARTUP_WATCHDOG,
+			"explicit --watchdog alias selects WD_STARTUP_WATCHDOG");
+	}
+	/* --nowatchdog and --no-watchdog opt-outs */
+	{
+		char *argv1[] = { "kpxded2", "--nowatchdog", "+set", "port", "31520" };
+		char *argv2[] = { "kpxded2", "--no-watchdog", "--watchdog", "+set", "port", "31520" };
+		CHECK (WD_ClassifyStartupArgs (5, argv1, false, &fleet_path, &ctl_cmd, &ctl_pipe, &force_wd) == WD_STARTUP_DIRECT,
+			"--nowatchdog bypasses supervisor");
+		CHECK (WD_ClassifyStartupArgs (6, argv2, false, &fleet_path, &ctl_cmd, &ctl_pipe, &force_wd) == WD_STARTUP_DIRECT,
+			"--no-watchdog overrides --watchdog alias");
+	}
+	/* Worker / GameHost / Service / Info bypasses */
+	{
+		char *a_ipc[] = { "kpxded2", "--worker-ipc", "kpxded2_wd_1_0" };
+		char *a_wkr[] = { "kpxded2", "--wd-worker", "+map", "kpdm1" };
+		char *a_hc[]  = { "kpxded2", "-HCHILD", "1234" };
+		char *a_hp[]  = { "kpxded2", "-hparent", "1234" };
+		char *a_hf[]  = { "kpxded2", "-HFILE", "5678" };
+		char *a_svc[] = { "kpxded2", "-service", "srv1" };
+		char *a_ins[] = { "kpxded2", "-install", "srv1" };
+		char *a_uni[] = { "kpxded2", "-uninstall", "srv1" };
+		char *a_hlp[] = { "kpxded2", "--help" };
+		char *a_h[]   = { "kpxded2", "-h" };
+		char *a_ver[] = { "kpxded2", "--version" };
+		CHECK (WD_ClassifyStartupArgs (3, a_ipc, false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "--worker-ipc -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (4, a_wkr, false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "--wd-worker -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (3, a_hc,  false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "-HCHILD -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (3, a_hp,  false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "-hparent -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (3, a_hf,  false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "-HFILE -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (3, a_svc, false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "-service -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (3, a_ins, false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "-install -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (3, a_uni, false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "-uninstall -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (2, a_hlp, false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "--help -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (2, a_h,   false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "-h -> DIRECT");
+		CHECK (WD_ClassifyStartupArgs (2, a_ver, false, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT, "--version -> DIRECT");
+	}
+	/* Debugger suppression & --force-watchdog override */
+	{
+		char *a_plain[] = { "kpxded2", "+set", "port", "31520" };
+		char *a_force[] = { "kpxded2", "--force-watchdog", "+set", "port", "31520" };
+		CHECK (WD_ClassifyStartupArgs (4, a_plain, true, NULL, NULL, NULL, NULL) == WD_STARTUP_DIRECT,
+			"debugger attached bypasses default watchdog");
+		CHECK (WD_ClassifyStartupArgs (5, a_force, true, NULL, NULL, NULL, &force_wd) == WD_STARTUP_WATCHDOG && force_wd,
+			"--force-watchdog overrides debugger check");
+	}
+	/* --fleet and --ctl dispatch */
+	{
+		char *a_fleet[] = { "kpxded2", "--fleet", "fleet.ini" };
+		char *a_ctl[]   = { "kpxded2", "--ctl", "reload", "--pipe", "myfleet" };
+		CHECK (WD_ClassifyStartupArgs (3, a_fleet, false, &fleet_path, &ctl_cmd, &ctl_pipe, NULL) == WD_STARTUP_FLEET
+			&& fleet_path && strcmp (fleet_path, "fleet.ini") == 0, "--fleet selects WD_STARTUP_FLEET");
+		CHECK (WD_ClassifyStartupArgs (5, a_ctl, false, &fleet_path, &ctl_cmd, &ctl_pipe, NULL) == WD_STARTUP_CTL
+			&& ctl_cmd && strcmp (ctl_cmd, "reload") == 0 && ctl_pipe && strcmp (ctl_pipe, "myfleet") == 0,
+			"--ctl selects WD_STARTUP_CTL with custom pipe");
+	}
+	/* Unique auto-derived wd-id and ctl_pipe across ports, games, and PIDs + interactive vs headless */
+	{
+		char *a1[] = { "kpxded2", "+set", "game", "kpxtest", "+set", "port", "31520", "+map", "kpdm1" };
+		char *a2[] = { "kpxded2", "-headless", "+set", "game", "kpxtest", "+set", "port", "31522", "+map", "kpdm1" };
+		char *a3[] = { "kpxded2", "+set", "game", "../bad/mod", "+exec", "server.cfg" };
+		char *a4[] = { "kpxded2", "--wd-id", "custom_id", "--pipe", "custom_pipe", "+set", "port", "31530" };
+
+		WD_BuildSingleServerCfg (9, a1, 4001u, &cfg1, pipe1, sizeof(pipe1));
+		WD_BuildSingleServerCfg (10, a2, 4002u, &cfg2, pipe2, sizeof(pipe2));
+		CHECK (strcmp (cfg1.id, "kpxtest_31520") == 0, "auto wd-id derives game_port (31520)");
+		CHECK (strcmp (cfg2.id, "kpxtest_31522") == 0, "auto wd-id derives game_port (31522)");
+		CHECK (strcmp (cfg1.id, cfg2.id) != 0 && strcmp (pipe1, pipe2) != 0,
+			"different ports produce distinct auto wd-id and ctl_pipe");
+		CHECK (!cfg1.headless, "interactive launch without -headless keeps cfg.headless == false");
+		CHECK (cfg2.headless, "launch with -headless sets cfg.headless == true");
+		CHECK (cfg1.port == 31520 && cfg2.port == 31522, "ports parsed cleanly");
+
+		/* Sanitized game + PID fallback when no CLI port */
+		WD_BuildSingleServerCfg (6, a3, 5001u, &cfg1, pipe1, sizeof(pipe1));
+		WD_BuildSingleServerCfg (6, a3, 5002u, &cfg2, pipe2, sizeof(pipe2));
+		CHECK (strcmp (cfg1.id, "bad_mod_p5001") == 0, "sanitized game + PID fallback id (5001)");
+		CHECK (strcmp (cfg2.id, "bad_mod_p5002") == 0, "sanitized game + PID fallback id (5002)");
+		CHECK (strcmp (pipe1, pipe2) != 0, "PID fallback yields unique ctl_pipe");
+
+		/* Explicit --wd-id and --pipe preserved */
+		WD_BuildSingleServerCfg (8, a4, 6001u, &cfg1, pipe1, sizeof(pipe1));
+		CHECK (strcmp (cfg1.id, "custom_id") == 0 && strcmp (pipe1, "custom_pipe") == 0,
+			"explicit --wd-id and --pipe override auto defaults");
+	}
+}
+
 int main (void)
 {
 	test_backoff_and_health ();
@@ -413,6 +518,7 @@ int main (void)
 	test_fleet_ini_parser ();
 	test_rss_and_reload_policy ();
 	test_dump_retention_cap ();
+	test_default_watchdog_dispatch_and_ids ();
 
 	printf ("test_watchdog: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;

@@ -30,7 +30,8 @@ This repository maintains two complementary branches:
 - Integrated `libkpnp` (`kp-community/kp-network-protocol`, RFC 0003 v1) transport codec (`sv_kpnp 1`, `sv_kpnp_status`) coexisting on the same UDP socket with P32/P33 clients, strictly lazy-allocated (`0` bytes when idle or unused).
 
 ### Single-binary self-supervising watchdog and fleet manager
-- Run one server under supervision (`--watchdog`) or a 12+ server VPS fleet from a single supervisor process (`--fleet fleet.ini`), with zero external wrapper scripts.
+- Single-server supervision is **on by default** whenever you launch `kpxded2` (pass `--nowatchdog` to run directly without supervision; `--watchdog` remains accepted as a compatible alias), or run a 12+ server VPS fleet from one supervisor process (`--fleet fleet.ini`) with zero external wrapper scripts.
+- Unique per-instance watchdog IDs and control pipes/sockets are auto-derived from `game` + `port` (or PID fallback), so launching multiple default-watched servers on different ports never collides. On Windows, interactive desktop launches keep the normal server console window (or `-oldconsole`) visible while the lightweight supervisor stays hidden; pass `-headless` (or use `--fleet`) for silent background operation.
 - **Tier A** clean in-process recovery for `ERR_DROP` faults (including corrupt or missing voted maps), and **Tier C** out-of-process crash dumps (Win32 `MiniDumpWriteDump` / Linux async-signal-safe `sigaltstack` backtrace, capped at 20 dumps per server) followed by `< 1 s` pristine respawn.
 - 5-minute `WD_STATE_IDLE` heartbeat window prevents false hang kills without waking idle servers; 2 consecutive crashes on the same map fall back to `fallback_map`; `hot_reload_policy = when_empty` defers restarts while human players are connected.
 - Zero orphan processes via Win32 Job Objects (`KILL_ON_JOB_CLOSE`) and Linux `PR_SET_PDEATHSIG` + zero-dependency `systemd` `Type=notify` (`NOTIFY_SOCKET`).
@@ -51,14 +52,14 @@ Headless 3-way benchmarks comparing upstream `kpded2` (`2.2.0.12`), `kpded2-opti
 
 ## Quick start
 
-Single supervised server:
+Single server (self-supervised by default; pass `--nowatchdog` to disable):
 
 ```bash
 # Linux
-./kpxded2 --watchdog +set port 31510 +exec kpxded2.cfg +map kpdm1
+./kpxded2 +set port 31510 +exec kpxded2.cfg +map kpdm1
 
-# Windows
-kpxded2.exe --watchdog +set port 31510 +exec kpxded2.cfg +map kpdm1
+# Windows (interactive console; add -headless for silent background)
+kpxded2.exe +set port 31510 +exec kpxded2.cfg +map kpdm1
 ```
 
 Multi-server VPS fleet (see `fleet.ini.example` and `kpxded2-fleet.service`):

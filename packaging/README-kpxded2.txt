@@ -56,8 +56,10 @@ Highlights
      simulation—allowing a 12-server VPS fleet to sit at near-0% CPU while idle.
 
 3. Single-binary self-supervising watchdog & fleet manager:
-   - Single server:
-       kpxded2 --watchdog +set port 31510 +exec kpxded2.cfg +map kpdm1
+   - Single server (watchdog is ON by default; pass --nowatchdog to opt out;
+     --watchdog remains accepted as a compatible alias; on Windows the normal
+     console GUI stays visible unless -headless is passed):
+       kpxded2 +set port 31510 +exec kpxded2.cfg +map kpdm1
    - Multi-server fleet (12+ servers from one supervisor):
        kpxded2 --fleet fleet.ini
    - Runtime control (graceful reload or stop with 0 orphan processes):
@@ -103,9 +105,9 @@ Highlights
 Quick start
 -----------
 
-Single server (supervised):
-  Linux:   ./kpxded2 --watchdog +set port 31510 +exec kpxded2.cfg +map kpdm1
-  Windows: kpxded2.exe --watchdog +set port 31510 +exec kpxded2.cfg +map kpdm1
+Single server (self-supervised by default; pass --nowatchdog to disable):
+  Linux:   ./kpxded2 +set port 31510 +exec kpxded2.cfg +map kpdm1
+  Windows: kpxded2.exe +set port 31510 +exec kpxded2.cfg +map kpdm1
 
 12-server VPS fleet:
   1. Copy fleet.ini.example to fleet.ini and adjust basedir, ip, ports, and

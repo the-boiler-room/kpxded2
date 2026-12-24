@@ -70,6 +70,14 @@ typedef enum
 	WD_RSS_HARD_EXCEEDED = 2
 } wd_rss_status_t;
 
+typedef enum
+{
+	WD_STARTUP_DIRECT = 0,		/* run server directly without supervisor */
+	WD_STARTUP_WATCHDOG = 1,	/* single-server self-supervising watchdog (default) */
+	WD_STARTUP_FLEET = 2,		/* --fleet <ini> multi-server supervisor */
+	WD_STARTUP_CTL = 3			/* --ctl <cmd> control client */
+} wd_startup_mode_t;
+
 /*
  * Shared-memory heartbeat & crash breadcrumb block (1 per supervised worker).
  * Worker writes heartbeat/log fields; supervisor reads them and writes ctl_cmd.
@@ -133,6 +141,7 @@ typedef struct wd_server_cfg_s
 	wd_reload_policy_t	hot_reload_policy;
 	uint32				cpu_affinity;
 	int					priority;			/* -1 low, 0 normal, 1 high */
+	qboolean			headless;			/* true: -headless / CREATE_NO_WINDOW / nostdin */
 } wd_server_cfg_t;
 
 typedef struct wd_fleet_cfg_s
@@ -174,7 +183,12 @@ void			WD_LogicOnExit (wd_instance_logic_t *logic, int exit_code, const char *cu
 qboolean		WD_CheckHang (const wd_heartbeat_t *hb, const wd_server_cfg_t *cfg, uint64 start_ms, uint64 now_ms);
 wd_rss_status_t	WD_CheckRSS (uint32 rss_kb, const wd_server_cfg_t *cfg);
 qboolean		WD_ShouldReloadNow (wd_reload_policy_t policy, int human_players);
-void			WD_BuildArgsWithMap (const char *base_args, const char *override_map, char *out, size_t outlen);
+void				WD_BuildArgsWithMap (const char *base_args, const char *override_map, char *out, size_t outlen);
+wd_startup_mode_t	WD_ClassifyStartupArgs (int argc, char **argv, qboolean is_debugger,
+						const char **out_fleet_path, const char **out_ctl_cmd,
+						const char **out_ctl_pipe, qboolean *out_force_watchdog);
+void				WD_BuildSingleServerCfg (int argc, char **argv, uint32 self_pid,
+						wd_server_cfg_t *out_cfg, char *out_ctl_pipe, size_t pipe_len);
 
 /* Crash dump retention (prunes oldest matching files beyond max_dumps) */
 int				WD_PruneCrashDumps (const char *crash_dir, const char *prefix, int max_dumps);
@@ -211,6 +225,7 @@ qboolean		WD_Plat_GetSelfExePath (char *out, size_t outlen);
 qboolean		WD_Plat_GetFileMtime (const char *path, int64 *out_mtime);
 void			WD_Plat_EnsureDir (const char *path);
 qboolean		WD_Plat_IsDebuggerAttached (void);
+qboolean		WD_Plat_IsLaunchedHidden (void);
 
 wd_plat_shm_t	*WD_Plat_ShmCreate (const char *name, wd_heartbeat_t **out_ptr);
 wd_plat_shm_t	*WD_Plat_ShmOpen (const char *name, wd_heartbeat_t **out_ptr);

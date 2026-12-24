@@ -317,7 +317,7 @@ def run_all_tests(binary, run_dir, base_port):
     pipe_1 = f"wd_t1_{uid}"
     port_1 = base_port
     proc = popen_silent([
-        binary, "--watchdog",
+        binary, "--watchdog", "-headless",
         "--wd-id", "t1",
         "--wd-hang-timeout", "8",
         "--wd-fallback-map", "kpdm1",
@@ -383,7 +383,7 @@ def run_all_tests(binary, run_dir, base_port):
     pipe_3 = f"wd_t3_{uid}"
     port_3 = base_port + 2
     proc = popen_silent([
-        binary, "--watchdog",
+        binary, "--watchdog", "-headless",
         "--wd-id", "t3",
         "--wd-hang-timeout", "3",
         "--wd-crash-dir", crash_dir_3,
@@ -425,7 +425,7 @@ def run_all_tests(binary, run_dir, base_port):
     pipe_4 = f"wd_t4_{uid}"
     port_4 = base_port + 4
     proc = popen_silent([
-        binary, "--watchdog",
+        binary, "--watchdog", "-headless",
         "--wd-id", "t4",
         "--wd-fallback-map", "kpdm1",
         "--wd-crash-dir", crash_dir_4,
@@ -476,7 +476,7 @@ def run_all_tests(binary, run_dir, base_port):
     pipe_5 = f"wd_t5_{uid}"
     port_5 = base_port + 6
     proc = popen_silent([
-        binary, "--watchdog",
+        binary, "--watchdog", "-headless",
         "--wd-id", "t5",
         "--wd-hang-timeout", "3",
         "--wd-crash-dir", crash_dir_5,
@@ -617,7 +617,7 @@ def run_all_tests(binary, run_dir, base_port):
         # Valid IBSP + version 38 header followed by truncated/corrupt lump table
         f.write(b"IBSP" + struct.pack("<I", 38) + b"\xff" * 64)
     proc = popen_silent([
-        binary, "--watchdog",
+        binary, "--watchdog", "-headless",
         "--wd-id", "t7",
         "--wd-hang-timeout", "5",
         "--wd-fallback-map", "kpdm1",
@@ -671,6 +671,141 @@ def run_all_tests(binary, run_dir, base_port):
             proc.kill()
             proc.wait(timeout=5)
 
+    # ------------------------------------------------------------------
+    # TEST 8: Default-on watchdog with NO --watchdog / --wd-id / --pipe flags
+    #         automatically supervises, captures SEGV dump, respawns <1s,
+    #         and exits 0 cleanly on rcon quit!
+    # ------------------------------------------------------------------
+    crash_dir_8 = os.path.join(run_dir, "crashes_t8")
+    port_8 = base_port + 14
+    auto_id_8 = f"main_{port_8}"
+    proc = popen_silent([
+        binary, "-headless",
+        "--wd-crash-dir", crash_dir_8,
+        "+set", "ip", "127.0.0.1",
+        "+set", "public", "0",
+        "+set", "port", str(port_8),
+        "+set", "rcon_password", RCON_PW,
+        "+set", "wd_allow_test_fault", "1",
+        "+map", "kpdm1",
+    ], cwd=run_dir)
+    logs = LogCollector(proc)
+    try:
+        pid1 = wait_spawn_index(logs, auto_id_8, 1)
+        assert pid1 != proc.pid, f"expected separate worker PID under default watchdog (sup={proc.pid}, worker={pid1})"
+        assert wait_ping(port_8), f"t8 default-on watchdog failed initial ping\n{logs.dump_tail()}"
+
+        t0 = time.monotonic()
+        send_rcon(port_8, "wd_test_fault segv", timeout=0.3)
+        pid2 = wait_spawn_index(logs, auto_id_8, 2, timeout=8.0)
+        assert wait_ping(port_8, timeout=8.0), f"t8 failed ping after SEGV\n{logs.dump_tail()}"
+        dt_ms = (time.monotonic() - t0) * 1000.0
+        assert pid2 != pid1 and dt_ms < 2000.0, f"bad default-on respawn: {pid1}->{pid2} in {dt_ms:.0f}ms"
+        dumps = os.listdir(crash_dir_8) if os.path.isdir(crash_dir_8) else []
+        assert any(f.startswith(f"kpxded2-{auto_id_8}-") and f.endswith(".txt") for f in dumps), \
+            f"missing auto-id crash report for {auto_id_8} in {crash_dir_8}: {dumps}"
+
+        send_rcon(port_8, "quit", timeout=0.4)
+        rc = proc.wait(timeout=10)
+        assert rc == 0, f"default-on watchdog exited {rc} instead of 0 on rcon quit\n{logs.dump_tail()}"
+        assert wait_pid_dead(pid2), f"orphan worker pid {pid2} alive after quit!"
+        print(f"[PASS] Test 8: Default-on watchdog (NO --watchdog flag, auto-id={auto_id_8}) SEGV dump + respawn {pid1}->{pid2} in {dt_ms:.0f}ms + clean quit 0")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # ------------------------------------------------------------------
+    # TEST 9: --nowatchdog runs directly as 1 process (0 parent supervisor)
+    # ------------------------------------------------------------------
+    port_9 = base_port + 16
+    proc = popen_silent([
+        binary, "--nowatchdog", "-nocwdcheck", "-headless",
+        "+set", "ip", "127.0.0.1",
+        "+set", "public", "0",
+        "+set", "port", str(port_9),
+        "+set", "rcon_password", RCON_PW,
+        "+map", "kpdm1",
+    ], cwd=run_dir)
+    logs = LogCollector(proc)
+    try:
+        assert wait_ping(port_9), f"t9 --nowatchdog failed ping\n{logs.dump_tail()}"
+        st9 = query_status(port_9)
+        assert st9 and b"kpdm1" in st9, f"t9 bad status: {st9!r}"
+        with logs.lock:
+            assert not logs.spawns, f"--nowatchdog unexpectedly spawned watchdog workers: {logs.spawns}"
+        send_rcon(port_9, "quit", timeout=0.4)
+        rc = proc.wait(timeout=10)
+        assert rc == 0, f"--nowatchdog server exited {rc} instead of 0"
+        print(f"[PASS] Test 9: --nowatchdog ran directly as single process (pid={proc.pid}, 0 supervisor, clean quit 0)")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # ------------------------------------------------------------------
+    # TEST 10: Two simultaneous default-watched instances on different ports
+    #          have zero SHM/pipe/id collision and independent recovery
+    # ------------------------------------------------------------------
+    crash_dir_10 = os.path.join(run_dir, "crashes_t10")
+    port_10a = base_port + 18
+    port_10b = base_port + 20
+    id_10a = f"main_{port_10a}"
+    id_10b = f"main_{port_10b}"
+    proc_a = popen_silent([
+        binary, "-headless",
+        "--wd-crash-dir", crash_dir_10,
+        "+set", "ip", "127.0.0.1",
+        "+set", "public", "0",
+        "+set", "port", str(port_10a),
+        "+set", "hostname", "DualAutoA",
+        "+set", "rcon_password", RCON_PW,
+        "+set", "wd_allow_test_fault", "1",
+        "+map", "kpdm1",
+    ], cwd=run_dir)
+    proc_b = popen_silent([
+        binary, "-headless",
+        "--wd-crash-dir", crash_dir_10,
+        "+set", "ip", "127.0.0.1",
+        "+set", "public", "0",
+        "+set", "port", str(port_10b),
+        "+set", "hostname", "DualAutoB",
+        "+set", "rcon_password", RCON_PW,
+        "+set", "wd_allow_test_fault", "1",
+        "+map", "kpdm2",
+    ], cwd=run_dir)
+    logs_a = LogCollector(proc_a)
+    logs_b = LogCollector(proc_b)
+    try:
+        pid_a1 = wait_spawn_index(logs_a, id_10a, 1)
+        pid_b1 = wait_spawn_index(logs_b, id_10b, 1)
+        assert wait_ping(port_10a), f"t10a failed ping\n{logs_a.dump_tail()}"
+        assert wait_ping(port_10b), f"t10b failed ping\n{logs_b.dump_tail()}"
+        st_a = query_status(port_10a)
+        st_b = query_status(port_10b)
+        assert st_a and b"DualAutoA" in st_a and st_b and b"DualAutoB" in st_b, \
+            f"dual default-watched status mismatch: A={st_a!r} B={st_b!r}"
+
+        # Crash ONLY instance A -> A respawns cleanly while B stays on pid_b1 untouched!
+        send_rcon(port_10a, "wd_test_fault segv", timeout=0.3)
+        pid_a2 = wait_spawn_index(logs_a, id_10a, 2, timeout=8.0)
+        assert wait_ping(port_10a, timeout=8.0), f"t10a failed ping after SEGV\n{logs_a.dump_tail()}"
+        assert pid_a2 != pid_a1
+        assert len(logs_b.get_spawns(id_10b)) == 1 and logs_b.latest_pid(id_10b) == pid_b1, \
+            f"instance B was disturbed by instance A crash! spawns_b={logs_b.get_spawns(id_10b)}"
+        assert wait_ping(port_10b, timeout=4.0), "t10b stopped responding!"
+
+        send_rcon(port_10a, "quit", timeout=0.4)
+        send_rcon(port_10b, "quit", timeout=0.4)
+        assert proc_a.wait(timeout=10) == 0 and proc_b.wait(timeout=10) == 0
+        assert wait_pid_dead(pid_a2) and wait_pid_dead(pid_b1)
+        print(f"[PASS] Test 10: Dual default-watched instances ({id_10a} {pid_a1}->{pid_a2}, {id_10b} {pid_b1} undisturbed) zero IPC collision, clean exit 0")
+    finally:
+        for p in (proc_a, proc_b):
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+
 
 def main():
     ap = argparse.ArgumentParser(description="Live loopback integration tests for kpxded2 --watchdog / --fleet")
@@ -688,7 +823,7 @@ def main():
     try:
         stage_assets(run_dir, os.path.abspath(args.assets_dir), args.game_so)
         run_all_tests(binary, run_dir, args.base_port)
-        print("ALL WATCHDOG INTEGRATION TESTS PASSED (7/7)")
+        print("ALL WATCHDOG INTEGRATION TESTS PASSED (10/10)")
     finally:
         if not args.keep_temp:
             shutil.rmtree(run_dir, ignore_errors=True)
