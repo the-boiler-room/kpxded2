@@ -32,12 +32,38 @@ unsigned long r1q2DeltaOptimizedBytes = 0;
 #endif
 
 #if KINGPIN
+/* Wire-only packing of model_lighting (3x10-bit indices, ignores server-only vecs/orgs). */
+Q_INLINE int32 SV_PackModelLighting (const model_lighting_t *ml)
+{
+	int32 c = 0;
+	int a, n = ml->num_dir_lights;
+	if (n > MAX_MODEL_DIR_LIGHTS)
+		n = MAX_MODEL_DIR_LIGHTS;
+	for (a = 0; a < n; a++)
+		c += (ml->light_indexes[a] + 1) << (a * 10);
+	return c;
+}
+
+/* Wire-only comparison of model_part_t (ignores server-only object_bounds/filename/hitpoints). */
+Q_INLINE qboolean SV_ModelPartDiff (const model_part_t *a, const model_part_t *b)
+{
+	return (a->modelindex != b->modelindex
+		|| a->invisible_objects != b->invisible_objects
+		|| memcmp (a->skinnum, b->skinnum, sizeof(a->skinnum)) != 0);
+}
+#endif
+
+#if KINGPIN
 void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, qboolean force, qboolean newentity, qboolean deltaorigin, int protocol_version)
 #else
 void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, qboolean force, qboolean newentity, int cl_protocol, int protocol_version)
 #endif
 {
 	int		bits;
+#if KINGPIN
+	int		part_mask = 0;
+	int32	to_lightbits = 0;
+#endif
 
 	if (to == NULL)
 	{
@@ -185,10 +211,10 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 #if KINGPIN
 	if ( to->renderfx != from->renderfx || to->renderfx2 != from->renderfx2 )
 	{
-		int v = to->renderfx2 > to->renderfx ? to->renderfx2 : to->renderfx;
-		if (v < 256)
+		uint32 v = (uint32)to->renderfx | (uint32)to->renderfx2;
+		if (v < 256U)
 			bits |= U_RENDERFX8;
-		else if (v < 0x8000)
+		else if (v < 0x8000U)
 			bits |= U_RENDERFX16;
 		else
 			bits |= U_RENDERFX8|U_RENDERFX16;
@@ -196,9 +222,10 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 #else
 	if ( to->renderfx != from->renderfx )
 	{
-		if (to->renderfx < 256)
+		uint32 v = (uint32)to->renderfx;
+		if (v < 256U)
 			bits |= U_RENDERFX8;
-		else if (to->renderfx < 0x8000)
+		else if (v < 0x8000U)
 			bits |= U_RENDERFX16;
 		else
 			bits |= U_RENDERFX8|U_RENDERFX16;
@@ -226,9 +253,15 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 #if KINGPIN
 	if (to->modelindex != 255 || protocol_version < 114)
 	{
+		int a;
 		if (to->num_parts != from->num_parts)
 			bits |= U_NUMPARTS;
-		if (memcmp(to->model_parts, from->model_parts, sizeof(to->model_parts)))
+		for (a = 0; a < MAX_MODEL_PARTS; a++)
+		{
+			if (SV_ModelPartDiff (&to->model_parts[a], &from->model_parts[a]))
+				part_mask |= (1 << a);
+		}
+		if (part_mask)
 			bits |= U_MODELPARTS;
 	}
 	else
@@ -292,7 +325,8 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 	}
 
 #if KINGPIN
-	if (memcmp(&from->model_lighting, &to->model_lighting, sizeof(from->model_lighting)))
+	to_lightbits = SV_PackModelLighting (&to->model_lighting);
+	if (to_lightbits != SV_PackModelLighting (&from->model_lighting))
 		bits |= U_MODELLIGHT;
 
 	if (to->scale != from->scale)
@@ -359,14 +393,11 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 		MSG_WriteByte (to->num_parts);
 	if (bits & U_MODELPARTS)
 	{
-		int a, c = 0;
-		for (a=0; a<MAX_MODEL_PARTS; a++)
-			if (memcmp(&to->model_parts[a], &from->model_parts[a], sizeof(to->model_parts[a])))
-				c |= 1 << a;
-		MSG_WriteByte (c);
+		int a;
+		MSG_WriteByte (part_mask);
 		for (a=0; a<MAX_MODEL_PARTS; a++)
 		{
-			if (c&(1<<a))
+			if (part_mask & (1<<a))
 			{
 				int c2 = 0;
 				if (to->model_parts[a].modelindex != from->model_parts[a].modelindex)
@@ -492,12 +523,7 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 		MSG_WriteByte ((int)((to->scale + 1) * 127));
 
 	if (bits & U_MODELLIGHT)
-	{
-		int c=0, a;
-		for (a=0; a<to->model_lighting.num_dir_lights; a++)
-			c += (to->model_lighting.light_indexes[a] + 1) << (a * 10);
-		MSG_WriteLong(c);
-	}
+		MSG_WriteLong(to_lightbits);
 #endif
 }
 
@@ -506,14 +532,15 @@ static void SV_CleanFrameEntities(client_t *client, client_frame_t *frame)
 {
 	entity_state_t *state;
 	int i, j;
+	uint32 entmask = client->num_entities - 1;
 
 	for (j = i = 0; i < frame->num_entities; i++)
 	{
-		state = &client->entities[(frame->first_entity + i) % client->num_entities];
+		state = &client->entities[(frame->first_entity + i) & entmask];
 		if (!state->number)
 			continue;
 		if (i != j)
-			client->entities[(frame->first_entity + j) % client->num_entities] = *state;
+			client->entities[(frame->first_entity + j) & entmask] = *state;
 		j++;
 	}
 
@@ -565,6 +592,8 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 	newindex = 0;
 	oldindex = 0;
 
+	uint32			entmask = cl->num_entities - 1;
+
 	newent = NULL;
 	oldent = NULL;
 
@@ -574,7 +603,7 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 			newnum = 9999;
 		else
 		{
-			newent = &cl->entities[(to->first_entity + newindex) % cl->num_entities];
+			newent = &cl->entities[(to->first_entity + newindex) & entmask];
 			newnum = newent->number;
 		}
 
@@ -583,7 +612,7 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 		else
 		{
 			//Com_Printf ("server: its in old entities!\n");
-			oldent = &cl->entities[(from->first_entity + oldindex) % cl->num_entities];
+			oldent = &cl->entities[(from->first_entity + oldindex) & entmask];
 			oldnum = oldent->number;
 		}
 
@@ -673,6 +702,9 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 	static player_state_t		null_playerstate;
 	int							statbits;
 	int							extraflags;
+#if KINGPIN
+	int							ps_part_mask = 0;
+#endif
 	qboolean					enhanced;
 	player_state_t			*ps;
 	const player_state_t		*ops;
@@ -976,17 +1008,13 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 #endif
 
 #if KINGPIN
-	if (ps->gunindex != ops->gunindex)
-		pflags |= PS_WEAPONINDEX;
-	else
+	for (i = 0; i < MAX_MODEL_PARTS; i++)
 	{
-		for (i=0; i<MAX_MODEL_PARTS; i++)
-			if (memcmp(&ps->model_parts[i], &ops->model_parts[i], sizeof(ps->model_parts[i])))
-			{
-				pflags |= PS_WEAPONINDEX;
-				break;
-			}
+		if (SV_ModelPartDiff (&ps->model_parts[i], &ops->model_parts[i]))
+			ps_part_mask |= (1 << i);
 	}
+	if (ps->gunindex != ops->gunindex || ps_part_mask)
+		pflags |= PS_WEAPONINDEX;
 #else
 	if (ps->gunindex != ops->gunindex)
 	{
@@ -1112,14 +1140,11 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 		MSG_WriteByte (ps->gunindex);
 #if KINGPIN
 		{
-			int i, c = 0;
-			for (i=0; i<MAX_MODEL_PARTS; i++)
-				if (memcmp(&ps->model_parts[i], &ops->model_parts[i], sizeof(ps->model_parts[i])))
-					c |= 1 << i;
-			MSG_WriteByte (c);
+			int i;
+			MSG_WriteByte (ps_part_mask);
 			for (i=0; i<MAX_MODEL_PARTS; i++)
 			{
-				if (c&(1<<i))
+				if (ps_part_mask & (1<<i))
 				{
 					int c2 = 0;
 					if (ps->model_parts[i].modelindex != ops->model_parts[i].modelindex)
@@ -1136,13 +1161,13 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 					if (c2 & 4)
 					{
 						int i2, c3 = 0;
-						for (i2=0; i2<MAX_MODEL_PARTS; i2++)
+						for (i2=0; i2<MAX_MODELPART_OBJECTS; i2++)
 						{
 							if (ps->model_parts[i].skinnum[i2]!=ops->model_parts[i].skinnum[i2])
 								c3 |= 1 << i2;
 						}
 						MSG_WriteByte (c3);
-						for (i2=0; i2<MAX_MODEL_PARTS; i2++)
+						for (i2=0; i2<MAX_MODELPART_OBJECTS; i2++)
 							if (c3 & (1 << i2))
 								MSG_WriteByte (ps->model_parts[i].skinnum[i2]);
 					}
@@ -1318,7 +1343,7 @@ void SV_SendPlayerUpdates (int msec_to_next_frame)
 
 			for (i = 0; i < frame->num_entities; i++)
 			{
-				ent = &cl->entities[(frame->first_entity + i) % cl->num_entities];
+				ent = &cl->entities[(frame->first_entity + i) & (cl->num_entities - 1)];
 				if (ent->number <= maxclients->intvalue)
 				{
 					target = svs.clients + ent->number - 1;
@@ -1571,14 +1596,80 @@ static float SV_PredictClientPosition(const edict_t *ent, float time, vec3_t out
 	return VectorLength(start);
 }
 
-// MH: don't bother predict the entity's position now that its hidden position is retained and restored when visible
-static qboolean SV_CheckPlayerVisible(vec3_t start, const edict_t *ent, qboolean fullCheck)
+/* Per-tick symmetric eye-to-eye positive visibility cache (A->B clear implies B->A clear). */
+#define SV_EYE_CACHE_MAX	64
+static int		vis_eye_cache_frame = -1;
+static byte		vis_eye_cache[SV_EYE_CACHE_MAX][SV_EYE_CACHE_MAX];
+
+static qboolean SV_TraceCornerVisible (vec3_t start, vec3_t end)
 {
-	int		i, j;
+	trace_t	trace;
+#if KINGPIN
+	int		j;
+#endif
+
+	trace = SV_TraceSolidLine (start, end, NULL);
+	if (trace.fraction == 1.0f)
+		return true;
+
+#if KINGPIN
+	// MH: handle see-thru obstacles
+	j = 0;
+	while ((trace.contents & CONTENTS_ALPHA) || (trace.ent && (trace.ent->s.renderfx2 & RF2_SURF_ALPHA)))
+	{
+		trace = SV_TraceSolidLine (trace.endpos, end, trace.ent);
+		if (trace.fraction == 1.0f)
+			return true;
+		if (!trace.fraction || ++j == 8)
+			break;
+	}
+#endif
+	return false;
+}
+
+// MH: don't bother predict the entity's position now that its hidden position is retained and restored when visible
+static qboolean SV_CheckPlayerVisible(client_t *viewer, vec3_t start, const edict_t *ent, qboolean fullCheck)
+{
+	int		i;
 	vec3_t	ends[9];
 	vec3_t	entOrigin;
-	trace_t	trace;
 	int		num;
+	int		hint = 0;
+	int		viewer_idx = -1, target_idx = -1;
+	qboolean use_eye_cache = false;
+
+	if (fullCheck && viewer && ent->client && !AntiLag_IsActive ())
+	{
+		viewer_idx = (int)(viewer - svs.clients);
+		target_idx = ent->s.number - 1;
+		if (viewer_idx >= 0 && viewer_idx < SV_EYE_CACHE_MAX
+			&& target_idx >= 0 && target_idx < SV_EYE_CACHE_MAX
+			&& viewer_idx != target_idx)
+		{
+			use_eye_cache = true;
+			if (vis_eye_cache_frame != sv.framenum)
+			{
+				memset (vis_eye_cache, 0, sizeof(vis_eye_cache));
+				vis_eye_cache_frame = sv.framenum;
+			}
+			if (vis_eye_cache[viewer_idx][target_idx])
+				return true;
+		}
+	}
+
+	// symmetric eye-to-eye fast test: if clear, cache both (A,B) and (B,A) for this tick
+	if (use_eye_cache)
+	{
+		vec3_t target_eye;
+		for (i = 0; i < 3; i++)
+			target_eye[i] = ent->client->ps.pmove.origin[i] * 0.125f + ent->client->ps.viewoffset[i];
+		if (SV_TraceCornerVisible (start, target_eye))
+		{
+			vis_eye_cache[viewer_idx][target_idx] = 1;
+			vis_eye_cache[target_idx][viewer_idx] = 1;
+			return true;
+		}
+	}
 
 	FastVectorCopy (ent->s.origin, entOrigin);
 	FastVectorCopy (entOrigin, ends[0]);
@@ -1631,25 +1722,29 @@ static qboolean SV_CheckPlayerVisible(vec3_t start, const edict_t *ent, qboolean
 		num = 2;
 	}
 
+	// temporal coherence: test the last-visible corner first
+	if (viewer && fullCheck)
+	{
+		hint = viewer->awh_last_corner[ent->s.number & 63];
+		if (hint > 0 && hint < num)
+		{
+			if (SV_TraceCornerVisible (start, ends[hint]))
+				return true;
+		}
+		else
+			hint = 0;
+	}
+
 	for (i = 0; i < num; i++)
 	{
-		trace = SV_Trace(start, NULL, NULL, ends[i], NULL, CONTENTS_SOLID);
-
-		if (trace.fraction == 1)
-			return true;
-
-#if KINGPIN
-		// MH: handle see-thru obstacles
-		j = 0;
-		while ((trace.contents & CONTENTS_ALPHA) || (trace.ent->s.renderfx2 & RF2_SURF_ALPHA))
+		if (hint && i == hint)
+			continue;
+		if (SV_TraceCornerVisible (start, ends[i]))
 		{
-			trace = SV_Trace(trace.endpos, NULL, NULL, ends[i], trace.ent, CONTENTS_SOLID);
-			if (trace.fraction == 1)
-				return true;
-			if (!trace.fraction || ++j == 8)
-				break;
+			if (viewer && fullCheck)
+				viewer->awh_last_corner[ent->s.number & 63] = (byte)i;
+			return true;
 		}
-#endif
 	}
 
 	return false;
@@ -1689,10 +1784,14 @@ void SV_BuildClientFrame (client_t *client)
 
 	// MH: was hidden in the last frame?
 	byte					was_hidden;
+	uint32					entmask;
+	uint64					prev_vis[(MAX_EDICTS + 63) / 64];
 
 	clent = client->edict;
 	if (!clent->client)
 		return;		// not in game yet
+
+	entmask = client->num_entities - 1;
 
 	// this is the frame we are creating
 
@@ -1700,6 +1799,18 @@ void SV_BuildClientFrame (client_t *client)
 	framenum += sv.framenum / client->framediv; // MH: use client's framenum divisor
 
 	frame = &client->frames[framenum & UPDATE_MASK];
+
+	// O(1) lookup bitset for entities visible in the previous frame
+	memset (prev_vis, 0, sizeof(prev_vis));
+	{
+		client_frame_t *oldframe = &client->frames[(framenum - 1) & UPDATE_MASK];
+		for (i = 0; i < oldframe->num_entities; i++)
+		{
+			int oldnum = client->entities[(oldframe->first_entity + i) & entmask].number;
+			if ((unsigned)oldnum < MAX_EDICTS)
+				prev_vis[oldnum >> 6] |= (uint64)1ULL << (oldnum & 63);
+		}
+	}
 
 	frame->senttime = curtime; // save it for ping calc later (MH: using wall clock (not server time))
 
@@ -1852,7 +1963,7 @@ void SV_BuildClientFrame (client_t *client)
 		{
 			// *********** NiceAss Start ************
 			FastVectorCopy (org, start);
-			visible = SV_CheckPlayerVisible (start, ent, true);
+			visible = SV_CheckPlayerVisible (client, start, ent, true);
 		
 			if (!visible)
 			{
@@ -1864,8 +1975,12 @@ void SV_BuildClientFrame (client_t *client)
 				// MH: calculate client's predicted position only once and don't recheck if they haven't moved
 				if (!got_pred)
 				{
+					int cfps = (int)client->settings[CLSET_FPS];
+					float lookahead;
+					if (cfps <= 0)
+						cfps = sv_fps->intvalue > 0 ? sv_fps->intvalue : 10;
 					// MH: look ahead the number of frames nearest their ping (rounded up)
-					float lookahead = ceil(clent->client->ping / 1000.f * client->settings[CLSET_FPS]) / client->settings[CLSET_FPS];
+					lookahead = (float)ceil(clent->client->ping / 1000.f * cfps) / cfps;
 					if (SV_PredictClientPosition(clent, lookahead, pred_start) >= 1)
 					{
 						VectorAdd(pred_start, clent->client->ps.viewoffset, pred_start);
@@ -1874,23 +1989,15 @@ void SV_BuildClientFrame (client_t *client)
 						got_pred = -1;
 				}
 				if (got_pred > 0)
-					visible = SV_CheckPlayerVisible(pred_start, ent, false);
+					visible = SV_CheckPlayerVisible(client, pred_start, ent, false);
 
 				// MH: keep the entity for an extra frame while they move out of view
 				if (!visible && !was_hidden)
 				{
-					client_frame_t *oldframe = &client->frames[(framenum - 1) & UPDATE_MASK];
-					for (i=0; i<oldframe->num_entities; i++)
+					if (prev_vis[e >> 6] & ((uint64)1ULL << (e & 63)))
 					{
-						state = &client->entities[(oldframe->first_entity + i) % client->num_entities];
-						if (state->number == e)
-						{
-							visible = true;
-							client->entity_state[e].hidden = 1; // not really hidden but prevents another frame after this one
-							break;
-						}
-						if (state->number > e)
-							break;
+						visible = true;
+						client->entity_state[e].hidden = 1; // not really hidden but prevents another frame after this one
 					}
 				}
 			}
@@ -1907,7 +2014,7 @@ void SV_BuildClientFrame (client_t *client)
 		// ***********  NiceAss End  ************
 
 		// add it to the circular client_entities array
-		state = &client->entities[client->next_entities % client->num_entities];
+		state = &client->entities[client->next_entities & entmask];
 
 		if (ent->s.number != e)
 		{
@@ -1943,15 +2050,8 @@ void SV_BuildClientFrame (client_t *client)
 				// don't use another entity if they were visible and using the flamethrower, to avoid a break in the flames
 				if ((ent->s.renderfx2 & RF2_FLAMETHROWER) && was_hidden != 2)
 				{
-					client_frame_t *oldframe = &client->frames[(framenum - 1) & UPDATE_MASK];
-					for (i = 0; i < oldframe->num_entities; i++)
-					{
-						state = &client->entities[(oldframe->first_entity + i) % client->num_entities];
-						if (state->number == e)
-							goto hidemodel;
-						if (state->number > e)
-							break;
-					}
+					if (prev_vis[e >> 6] & ((uint64)1ULL << (e & 63)))
+						goto hidemodel;
 				}
 #endif
 
@@ -2013,10 +2113,14 @@ hidemodel:
 		if (client->protocol_version <= 121 && client->patched < 4 && (state->effects & EF_COLOR_SHELL) && (state->renderfx2 & RF2_MONEYBAG))
 			state->renderfx2 &= ~RF2_MONEYBAG;
 
-		// MH: underwater sound
+		// MH: underwater sound (cached index per map)
 		if (sv_underwater_sound->intvalue && (ent == clent || ((svs.game_features & GMF_CLIENTNUM) && e == clent->client->clientNum + 1))
 			 && (clent->client->ps.rdflags & RDF_UNDERWATER) && state->sound != sv.snd_fry)
-			state->sound = SV_SoundIndex("world/watr_un.wav");
+		{
+			if (!sv.snd_underwater)
+				sv.snd_underwater = SV_SoundIndex("world/watr_un.wav");
+			state->sound = sv.snd_underwater;
+		}
 #endif
 
 		client->next_entities++;
@@ -2033,7 +2137,7 @@ hidemodel:
 		{
 			e = client->hidden_entities[i].entnum;
 			ent = EDICT_NUM(e);
-			state = &client->entities[client->next_entities % client->num_entities];
+			state = &client->entities[client->next_entities & entmask];
 			memset(state, 0, sizeof(*state));
 			state->number = ge->max_edicts - MAX_HIDDEN_ENTITIES + i;
 			FastVectorCopy(ent->s.origin, state->origin);
@@ -2051,8 +2155,13 @@ hidemodel:
 			client->next_entities++;
 			frame->num_entities++;
 			// transfer any muzzleflash to the new entity
-			client->entity_state[state->number].muzzleflash = client->entity_state[e].muzzleflash;
-			client->entity_state[e].muzzleflash = 0;
+			if (client->entity_state[e].muzzleflash)
+			{
+				if (!client->entity_state[state->number].muzzleflash && !client->entity_state[state->number].event)
+					SV_MarkDirtyEntityState (client, state->number);
+				client->entity_state[state->number].muzzleflash = client->entity_state[e].muzzleflash;
+				client->entity_state[e].muzzleflash = 0;
+			}
 		}
 	}
 
@@ -2075,11 +2184,15 @@ hidemodel:
 		for (k = i = 0; i < frame->num_entities; i++)
 		{
 			float d, dp;
-			state = &client->entities[(frame->first_entity + i) % client->num_entities];
+			state = &client->entities[(frame->first_entity + i) & entmask];
 			ent = EDICT_NUM(state->number);
-			// keep players
-			if (ent->client)
+			// keep players, projectiles, flamethrowers, and active event emitters
+			if (ent->client || (state->effects & (EF_ROCKET | EF_GRENADE)) || state->event)
 				continue;
+#if KINGPIN
+			if (state->renderfx2 & RF2_FLAMETHROWER)
+				continue;
+#endif
 			if (!ent->inuse) // a hidden entity
 				VectorSubtract(state->origin, org, v);
 			else
@@ -2109,7 +2222,7 @@ hidemodel:
 		}
 		// mark the chosen entities for removal
 		for (i = 0; i < k; i++)
-			client->entities[(frame->first_entity + sorted[i].index) % client->num_entities].number = 0;
+			client->entities[(frame->first_entity + sorted[i].index) & entmask].number = 0;
 		// remove them
 		SV_CleanFrameEntities(client, frame);
 	}
@@ -2118,18 +2231,40 @@ hidemodel:
 	if ((svs.game_features & GMF_CLIENTNUM) && clent->client->clientNum >= 0 && sv_antilag->intvalue && sv_antilagspec->intvalue)
 		AntiLag_Finish(NULL);
 
-	// MH: send muzzleflashes and clear buffered events
-	for (e = 0; e < ge->max_edicts; e++)
+	// MH: send muzzleflashes and clear buffered events (dirty-list fast path)
+	if (client->num_dirty_ents <= SV_DIRTY_ENT_LIST_MAX)
 	{
-		if (client->entity_state[e].muzzleflash)
+		for (i = 0; i < client->num_dirty_ents; i++)
 		{
-			MSG_BeginWriting(svc_muzzleflash);
-			MSG_WriteShort(e);
-			MSG_WriteByte(client->entity_state[e].muzzleflash - 1);
-			SV_AddMessage(client, false);
+			e = client->dirty_ents[i];
+			if (e < ge->max_edicts)
+			{
+				if (client->entity_state[e].muzzleflash)
+				{
+					MSG_BeginWriting(svc_muzzleflash);
+					MSG_WriteShort(e);
+					MSG_WriteByte(client->entity_state[e].muzzleflash - 1);
+					SV_AddMessage(client, false);
+				}
+				client->entity_state[e].muzzleflash = client->entity_state[e].event = 0;
+			}
 		}
-		client->entity_state[e].muzzleflash = client->entity_state[e].event = 0;
 	}
+	else
+	{
+		for (e = 0; e < ge->max_edicts; e++)
+		{
+			if (client->entity_state[e].muzzleflash)
+			{
+				MSG_BeginWriting(svc_muzzleflash);
+				MSG_WriteShort(e);
+				MSG_WriteByte(client->entity_state[e].muzzleflash - 1);
+				SV_AddMessage(client, false);
+			}
+			client->entity_state[e].muzzleflash = client->entity_state[e].event = 0;
+		}
+	}
+	client->num_dirty_ents = 0;
 }
 
 

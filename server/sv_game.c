@@ -804,23 +804,27 @@ Also checks portalareas so that doors block sight
 */
 qboolean EXPORT  PF_inPVS (vec3_t p1, vec3_t p2)
 {
-	int		leafnum;
-	int		cluster;
+	int		leafnum1, leafnum2;
+	int		cluster1, cluster2;
 	int		area1, area2;
 	byte	*mask;
 
-	leafnum = CM_PointLeafnum (p1);
-	cluster = CM_LeafCluster (leafnum);
-	area1 = CM_LeafArea (leafnum);
-	mask = CM_ClusterPVS (cluster);
+	leafnum1 = CM_PointLeafnum (p1);
+	area1 = CM_LeafArea (leafnum1);
+	leafnum2 = CM_PointLeafnum (p2);
+	area2 = CM_LeafArea (leafnum2);
 
-	leafnum = CM_PointLeafnum (p2);
-	cluster = CM_LeafCluster (leafnum);
-	area2 = CM_LeafArea (leafnum);
-	if ( mask && (!(mask[cluster>>3] & (1<<(cluster&7)) ) ) )
-		return false;
 	if (!CM_AreasConnected (area1, area2))
 		return false;		// a door blocks sight
+
+	cluster1 = CM_LeafCluster (leafnum1);
+	cluster2 = CM_LeafCluster (leafnum2);
+	if (cluster1 < 0 || cluster2 < 0)
+		return false;
+
+	mask = CM_ClusterPVS (cluster1);
+	if ( mask && (!(mask[cluster2>>3] & (1<<(cluster2&7)) ) ) )
+		return false;
 	return true;
 }
 
@@ -834,24 +838,27 @@ Also checks portalareas so that doors block sound
 */
 qboolean EXPORT PF_inPHS (vec3_t p1, vec3_t p2)
 {
-	int		leafnum;
-	int		cluster;
+	int		leafnum1, leafnum2;
+	int		cluster1, cluster2;
 	int		area1, area2;
 	byte	*mask;
 
-	leafnum = CM_PointLeafnum (p1);
-	cluster = CM_LeafCluster (leafnum);
-	area1 = CM_LeafArea (leafnum);
-	mask = CM_ClusterPHS (cluster);
+	leafnum1 = CM_PointLeafnum (p1);
+	area1 = CM_LeafArea (leafnum1);
+	leafnum2 = CM_PointLeafnum (p2);
+	area2 = CM_LeafArea (leafnum2);
 
-	leafnum = CM_PointLeafnum (p2);
-	cluster = CM_LeafCluster (leafnum);
-	area2 = CM_LeafArea (leafnum);
-
-	if ( mask && (!(mask[cluster>>3] & (1<<(cluster&7)) ) ) )
-		return false;		// more than one bounce away
 	if (!CM_AreasConnected (area1, area2))
 		return false;		// a door blocks hearing
+
+	cluster1 = CM_LeafCluster (leafnum1);
+	cluster2 = CM_LeafCluster (leafnum2);
+	if (cluster1 < 0 || cluster2 < 0)
+		return false;
+
+	mask = CM_ClusterPHS (cluster1);
+	if ( mask && (!(mask[cluster2>>3] & (1<<(cluster2&7)) ) ) )
+		return false;		// more than one bounce away
 
 	return true;
 }

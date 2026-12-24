@@ -477,6 +477,10 @@ void EXPORT SV_LinkEdict (edict_t *ent)
 	}
 	ent->linkcount++;
 
+	// invalidate cached client (leafnum, cluster, area)
+	if (edict_number >= 1 && edict_number <= maxclients->intvalue && svs.clients)
+		svs.clients[edict_number - 1].vis_leafnum = -1;
+
 	if (ent->solid == SOLID_NOT)
 		return;
 
@@ -961,5 +965,66 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	if (antilag)
 		AntiLag_Finish(&clip.trace);
 
+	return clip.trace;
+}
+
+/*
+==================
+SV_TraceSolidLine
+
+Fast world-only-first point trace against CONTENTS_SOLID for antiwallhack.
+When an opaque world brush blocks the ray, skips SV_AreaEdicts and entity clipping.
+==================
+*/
+trace_t SV_TraceSolidLine (vec3_t start, vec3_t end, edict_t *passedict)
+{
+	int			i;
+	moveclip_t	clip;
+
+	memset (&clip, 0, sizeof(clip));
+
+	// test world BSP first
+	clip.trace = CM_BoxTrace (start, end, vec3_origin, vec3_origin, 0, CONTENTS_SOLID);
+	clip.trace.ent = ge->edicts;
+
+	if (clip.trace.fraction < 1.0f)
+	{
+#if KINGPIN
+		// opaque world brush blocks line of sight even if an alpha bmodel is closer
+		if (!(clip.trace.contents & CONTENTS_ALPHA))
+			return clip.trace;
+#else
+		return clip.trace;
+#endif
+	}
+
+	if (FLOAT_EQ_ZERO (clip.trace.fraction))
+		return clip.trace;
+
+	clip.contentmask = CONTENTS_SOLID;
+	clip.start = start;
+	clip.end = end;
+	clip.mins = vec3_origin;
+	clip.maxs = vec3_origin;
+	clip.passedict = passedict;
+
+	VectorClear (clip.mins2);
+	VectorClear (clip.maxs2);
+
+	for (i = 0; i < 3; i++)
+	{
+		if (end[i] > start[i])
+		{
+			clip.boxmins[i] = start[i] - 1.0f;
+			clip.boxmaxs[i] = end[i] + 1.0f;
+		}
+		else
+		{
+			clip.boxmins[i] = end[i] - 1.0f;
+			clip.boxmaxs[i] = start[i] + 1.0f;
+		}
+	}
+
+	SV_ClipMoveToEntities (&clip);
 	return clip.trace;
 }

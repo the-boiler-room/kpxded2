@@ -106,6 +106,8 @@ static	cvar_t		*map_noareas;
 
 void	CM_InitBoxHull (void);
 void	FloodAreaConnections (void);
+void	CM_PurgeVisCache (void);
+static void CM_InitVisCache (void);
 
 #ifndef DEDICATED_ONLY
 int		c_pointcontents;
@@ -606,10 +608,12 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 			memset (portalopen, 0, sizeof(portalopen));
 			FloodAreaConnections ();
 		}
+		CM_InitVisCache ();
 		return &map_cmodels[0];		// still have the right version
 	}
 
 	// free old stuff
+	CM_PurgeVisCache ();
 	numplanes = 0;
 	numnodes = 0;
 	numleafs = 0;
@@ -825,6 +829,7 @@ cmodel_t *CM_LoadMap (const char *name, qboolean clientload, uint32 *checksum)
 	Z_Free (buf);
 
 	CM_InitBoxHull ();
+	CM_InitVisCache ();
 
 	memset (portalopen, 0, sizeof(portalopen));
 	FloodAreaConnections ();
@@ -1247,31 +1252,38 @@ void CM_ClipBoxToBrush (vec3_t mins, vec3_t maxs, vec3_t p1, vec3_t p2,
 		side = &map_brushsides[brush->firstbrushside+i];
 		plane = side->plane;
 
-		// FIXME: special case for axial
-
-		if (!trace_ispoint)
-		{	// general box case
-
-			// push the plane out apropriately for mins/maxs
-
-			// FIXME: use signbits into 8 way lookup for each mins/maxs
-			for (j=0 ; j<3 ; j++)
-			{
-				if (FLOAT_LT_ZERO(plane->normal[j]))
-					ofs[j] = maxs[j];
-				else
-					ofs[j] = mins[j];
-			}
-			dist = DotProduct (ofs, plane->normal);
-			dist = plane->dist - dist;
+		if (plane->type < 3)
+		{	// fast axial positive plane case (normal[type] == +1)
+			dist = trace_ispoint ? plane->dist : (plane->dist - mins[plane->type]);
+			d1 = p1[plane->type] - dist;
+			d2 = p2[plane->type] - dist;
 		}
 		else
-		{	// special point case
-			dist = plane->dist;
-		}
+		{
+			if (!trace_ispoint)
+			{	// general box case
 
-		d1 = DotProduct (p1, plane->normal) - dist;
-		d2 = DotProduct (p2, plane->normal) - dist;
+				// push the plane out apropriately for mins/maxs
+
+				// FIXME: use signbits into 8 way lookup for each mins/maxs
+				for (j=0 ; j<3 ; j++)
+				{
+					if (FLOAT_LT_ZERO(plane->normal[j]))
+						ofs[j] = maxs[j];
+					else
+						ofs[j] = mins[j];
+				}
+				dist = DotProduct (ofs, plane->normal);
+				dist = plane->dist - dist;
+			}
+			else
+			{	// special point case
+				dist = plane->dist;
+			}
+
+			d1 = DotProduct (p1, plane->normal) - dist;
+			d2 = DotProduct (p2, plane->normal) - dist;
+		}
 
 		if (d2 > 0)
 			getout = true;	// endpoint is not in solid
@@ -1831,21 +1843,205 @@ void CM_DecompressVis (byte *in, byte *out)
 byte	pvsrow[MAX_MAP_LEAFS/8];
 byte	phsrow[MAX_MAP_LEAFS/8];
 
+/*
+ * Adaptive <= 512 KB PVS/PHS decompression cache:
+ * - Classic maps (numclusters <= 1536 and both tables <= 512 KB): flat pre-decompressed
+ *   arrays built once at CM_LoadMap (zero runtime RLE decompression).
+ * - Larger maps: direct-mapped slot cache capped strictly at <= 512 KB total.
+ * - CM_PurgeVisCache() frees transient memory on idle or map change; rebuilt lazily if needed.
+ */
+#define CM_VIS_CACHE_BUDGET_BYTES	(512 * 1024)
+#define CM_VIS_FLAT_MAX_CLUSTERS	1536
+#define CM_VIS_DM_DEFAULT_SLOTS		128
+
+static byte		vis_emptyrow[MAX_MAP_LEAFS/8];
+static byte		*vis_pvs_cache = NULL;
+static byte		*vis_phs_cache = NULL;
+static int		*vis_pvs_tags = NULL;
+static int		*vis_phs_tags = NULL;
+static int		vis_cache_slots = 0;
+static int		vis_cache_mask = 0;
+static int		vis_rowbytes = 0;
+static int		vis_rowstride = 0;
+static qboolean	vis_cache_flat = false;
+static qboolean	vis_cache_ready = false;
+
+void CM_PurgeVisCache (void)
+{
+	if (vis_pvs_cache)
+	{
+		free (vis_pvs_cache);
+		vis_pvs_cache = NULL;
+	}
+	if (vis_phs_cache)
+	{
+		free (vis_phs_cache);
+		vis_phs_cache = NULL;
+	}
+	if (vis_pvs_tags)
+	{
+		free (vis_pvs_tags);
+		vis_pvs_tags = NULL;
+	}
+	if (vis_phs_tags)
+	{
+		free (vis_phs_tags);
+		vis_phs_tags = NULL;
+	}
+	vis_cache_slots = 0;
+	vis_cache_mask = 0;
+	vis_rowbytes = 0;
+	vis_rowstride = 0;
+	vis_cache_flat = false;
+	vis_cache_ready = false;
+}
+
+static void CM_DecompressClusterRow (int cluster, int which, byte *dst)
+{
+	if (vis_rowstride > vis_rowbytes)
+		memset (dst + vis_rowbytes, 0, (size_t)(vis_rowstride - vis_rowbytes));
+
+	if (!numvisibility || cluster < 0 || cluster >= map_vis->numclusters)
+	{
+		CM_DecompressVis (NULL, dst);
+		return;
+	}
+
+	{
+		int ofs = map_vis->bitofs[cluster][which];
+		if (ofs < 0 || ofs >= numvisibility)
+			CM_DecompressVis (NULL, dst);
+		else
+			CM_DecompressVis (map_visibility + ofs, dst);
+	}
+}
+
+static void CM_InitVisCache (void)
+{
+	int rowbytes, rowstride;
+	size_t flat_bytes;
+
+	if (vis_cache_ready)
+		return;
+
+	CM_PurgeVisCache ();
+
+	if (numclusters <= 0 || numclusters > MAX_MAP_LEAFS)
+		return;
+
+	rowbytes = (numclusters + 7) >> 3;
+	/* SV_FatPVS reads 32-bit longs ((numclusters + 31) >> 5), so pad stride to 4 bytes */
+	rowstride = ((numclusters + 31) >> 5) << 2;
+	if (rowstride < 4)
+		rowstride = 4;
+
+	vis_rowbytes = rowbytes;
+	vis_rowstride = rowstride;
+
+	flat_bytes = (size_t)numclusters * (size_t)rowstride;
+	if (numclusters <= CM_VIS_FLAT_MAX_CLUSTERS && flat_bytes * 2 <= CM_VIS_CACHE_BUDGET_BYTES)
+	{
+		int c;
+		vis_pvs_cache = (byte *)malloc (flat_bytes);
+		vis_phs_cache = (byte *)malloc (flat_bytes);
+		if (!vis_pvs_cache || !vis_phs_cache)
+		{
+			CM_PurgeVisCache ();
+			return;
+		}
+		for (c = 0; c < numclusters; c++)
+		{
+			CM_DecompressClusterRow (c, DVIS_PVS, vis_pvs_cache + (size_t)c * (size_t)rowstride);
+			CM_DecompressClusterRow (c, DVIS_PHS, vis_phs_cache + (size_t)c * (size_t)rowstride);
+		}
+		vis_cache_slots = numclusters;
+		vis_cache_flat = true;
+		vis_cache_ready = true;
+	}
+	else
+	{
+		int slots = CM_VIS_DM_DEFAULT_SLOTS;
+		int i;
+		/* Keep total cache (PVS + PHS data + tags) strictly <= 512 KB */
+		while (slots > 1 && (size_t)slots * ((size_t)rowstride + sizeof(int)) * 2 > CM_VIS_CACHE_BUDGET_BYTES)
+			slots >>= 1;
+
+		vis_pvs_cache = (byte *)malloc ((size_t)slots * (size_t)rowstride);
+		vis_phs_cache = (byte *)malloc ((size_t)slots * (size_t)rowstride);
+		vis_pvs_tags = (int *)malloc ((size_t)slots * sizeof(int));
+		vis_phs_tags = (int *)malloc ((size_t)slots * sizeof(int));
+		if (!vis_pvs_cache || !vis_phs_cache || !vis_pvs_tags || !vis_phs_tags)
+		{
+			CM_PurgeVisCache ();
+			return;
+		}
+		for (i = 0; i < slots; i++)
+		{
+			vis_pvs_tags[i] = -1;
+			vis_phs_tags[i] = -1;
+		}
+		vis_cache_slots = slots;
+		vis_cache_mask = slots - 1;
+		vis_cache_flat = false;
+		vis_cache_ready = true;
+	}
+}
+
 byte	*CM_ClusterPVS (int cluster)
 {
-	if (cluster == -1)
-		memset (pvsrow, 0, (numclusters+7)>>3);
-	else
-		CM_DecompressVis (map_visibility + map_vis->bitofs[cluster][DVIS_PVS], pvsrow);
+	if (cluster < 0 || cluster >= numclusters)
+		return vis_emptyrow;
+
+	if (!vis_cache_ready)
+		CM_InitVisCache ();
+
+	if (vis_cache_ready)
+	{
+		if (vis_cache_flat)
+			return vis_pvs_cache + (size_t)cluster * (size_t)vis_rowstride;
+
+		{
+			int slot = cluster & vis_cache_mask;
+			byte *row = vis_pvs_cache + (size_t)slot * (size_t)vis_rowstride;
+			if (vis_pvs_tags[slot] != cluster)
+			{
+				CM_DecompressClusterRow (cluster, DVIS_PVS, row);
+				vis_pvs_tags[slot] = cluster;
+			}
+			return row;
+		}
+	}
+
+	CM_DecompressVis (numvisibility ? (map_visibility + map_vis->bitofs[cluster][DVIS_PVS]) : NULL, pvsrow);
 	return pvsrow;
 }
 
 byte	*CM_ClusterPHS (int cluster)
 {
-	if (cluster == -1)
-		memset (phsrow, 0, (numclusters+7)>>3);
-	else
-		CM_DecompressVis (map_visibility + map_vis->bitofs[cluster][DVIS_PHS], phsrow);
+	if (cluster < 0 || cluster >= numclusters)
+		return vis_emptyrow;
+
+	if (!vis_cache_ready)
+		CM_InitVisCache ();
+
+	if (vis_cache_ready)
+	{
+		if (vis_cache_flat)
+			return vis_phs_cache + (size_t)cluster * (size_t)vis_rowstride;
+
+		{
+			int slot = cluster & vis_cache_mask;
+			byte *row = vis_phs_cache + (size_t)slot * (size_t)vis_rowstride;
+			if (vis_phs_tags[slot] != cluster)
+			{
+				CM_DecompressClusterRow (cluster, DVIS_PHS, row);
+				vis_phs_tags[slot] = cluster;
+			}
+			return row;
+		}
+	}
+
+	CM_DecompressVis (numvisibility ? (map_visibility + map_vis->bitofs[cluster][DVIS_PHS]) : NULL, phsrow);
 	return phsrow;
 }
 

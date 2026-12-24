@@ -258,9 +258,10 @@ static messagelist_t * SV_DeleteMessage (client_t *cl, messagelist_t *message, m
 	if (message == cl->msgListEnd)
 		cl->msgListEnd = last;
 
-#ifdef _DEBUG
-	memset (message, 0xCC, sizeof(*message));
-#endif
+	// mark slot free for circular reuse
+	message->data = NULL;
+	message->next = NULL;
+	message->cursize = 0;
 
 	return last;
 }
@@ -281,6 +282,7 @@ void SV_ClearMessageList (client_t *client)
 
 		message = SV_DeleteMessage (client, message, last);
 	}
+	client->msg_ring_cursor = 1;
 }
 
 static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
@@ -337,13 +339,33 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 			cl->layout_unreliable = 0;
 	}
 
-	//get next message position
-	index = (int)((cl->msgListEnd - cl->msgListStart)) + 1;
+	//get next free message slot via circular cursor (slot 0 is sentinel msgListStart)
+	{
+		int start_idx = cl->msg_ring_cursor;
+		int idx, tries;
+
+		if (start_idx < 1 || start_idx >= MAX_MESSAGES_PER_LIST)
+			start_idx = 1;
+
+		index = -1;
+		idx = start_idx;
+		for (tries = 0; tries < MAX_MESSAGES_PER_LIST - 1; tries++)
+		{
+			if (!cl->messageListData[idx].data)
+			{
+				index = idx;
+				cl->msg_ring_cursor = (idx + 1 < MAX_MESSAGES_PER_LIST) ? (idx + 1) : 1;
+				break;
+			}
+			if (++idx >= MAX_MESSAGES_PER_LIST)
+				idx = 1;
+		}
+	}
 
 	//have they overflown?
-	if (index >= MAX_MESSAGES_PER_LIST-1)
+	if (index < 0)
 	{
-		Com_Printf ("WARNING: Index overflow (%d) for %s.\n", LOG_SERVER|LOG_WARNING, index, cl->name);
+		Com_Printf ("WARNING: Message list overflow (%d pending) for %s.\n", LOG_SERVER|LOG_WARNING, MAX_MESSAGES_PER_LIST - 1, cl->name);
 
 		//clear the buffer for overflow print and malloc cleanup
 		SV_ClearMessageList (cl);
@@ -573,10 +595,11 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 {
 	client_t		*client;
 	byte			*mask;
-	int				leafnum, cluster;
+	int				leafnum, src_cluster, cluster;
 	int				j;
 	qboolean		reliable;
 	int				area1, area2;
+	byte			msgtype;
 
 	reliable = false;
 
@@ -590,11 +613,13 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 			return;
 		}
 		leafnum = CM_PointLeafnum (origin);
+		src_cluster = CM_LeafCluster (leafnum);
 		area1 = CM_LeafArea (leafnum);
 	}
 	else
 	{
 		leafnum = 0;	// just to avoid compiler warnings
+		src_cluster = -1;
 		area1 = 0;
 	}
 
@@ -619,24 +644,19 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 	case MULTICAST_ALL_R:
 		reliable = true;	// intentional fallthrough
 	case MULTICAST_ALL:
-		leafnum = 0;
 		mask = NULL;
 		break;
 
 	case MULTICAST_PHS_R:
 		reliable = true;	// intentional fallthrough
 	case MULTICAST_PHS:
-		leafnum = CM_PointLeafnum (origin);
-		cluster = CM_LeafCluster (leafnum);
-		mask = CM_ClusterPHS (cluster);
+		mask = CM_ClusterPHS (src_cluster);
 		break;
 
 	case MULTICAST_PVS_R:
 		reliable = true;	// intentional fallthrough
 	case MULTICAST_PVS:
-		leafnum = CM_PointLeafnum (origin);
-		cluster = CM_LeafCluster (leafnum);
-		mask = CM_ClusterPVS (cluster);
+		mask = CM_ClusterPVS (src_cluster);
 		break;
 
 	default:
@@ -646,6 +666,8 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 			Sys_DebugBreak ();
 		return;
 	}
+
+	msgtype = MSG_GetType ();
 
 	// send the data to all relevent clients
 	for (j = 0, client = svs.clients; j < maxclients->intvalue; j++, client++)
@@ -659,15 +681,15 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 					!reliable ||
 					(
 					//r1: don't send these types to connecting clients, they are pointless even if reliable.
-						MSG_GetType() == svc_muzzleflash ||
-						MSG_GetType() == svc_muzzleflash2 ||
+						msgtype == svc_muzzleflash ||
+						msgtype == svc_muzzleflash2 ||
 #if KINGPIN
-						MSG_GetType() == svc_muzzleflash3 ||
+						msgtype == svc_muzzleflash3 ||
 #endif
-						MSG_GetType() == svc_temp_entity ||
-						MSG_GetType() == svc_print ||
-						MSG_GetType() == svc_sound ||
-						MSG_GetType() == svc_centerprint
+						msgtype == svc_temp_entity ||
+						msgtype == svc_print ||
+						msgtype == svc_sound ||
+						msgtype == svc_centerprint
 					)
 				)
 			)
@@ -675,10 +697,11 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 
 #if KINGPIN
 		// MH: don't send image configstring updates while downloadables are in their place
-		if (client->state != cs_spawned && MSG_GetType() == svc_configstring)
+		if (client->state != cs_spawned && msgtype == svc_configstring)
 		{
 			byte *data = MSG_GetData();
-			short cs = *(short*)(data + 1);
+			int16 cs;
+			memcpy(&cs, data + 1, sizeof(cs));
 			if (cs > CS_IMAGES && cs < CS_IMAGES + MAX_IMAGES)
 				continue;
 		}
@@ -686,32 +709,35 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 		// MH: don't send temp entities when entities are disabled by the game DLL
 		if ((svs.game_features & GMF_CLIENTNOENTS) && client->edict->client->noents)
 		{
-			if (MSG_GetType() == svc_muzzleflash ||
-				MSG_GetType() == svc_muzzleflash2 ||
-				MSG_GetType() == svc_muzzleflash3 ||
-				MSG_GetType() == svc_temp_entity)
+			if (msgtype == svc_muzzleflash ||
+				msgtype == svc_muzzleflash2 ||
+				msgtype == svc_muzzleflash3 ||
+				msgtype == svc_temp_entity)
 				continue;
 		}
 #endif
 
 		if (mask)
 		{
-			leafnum = CM_PointLeafnum (client->edict->s.origin);
-			cluster = CM_LeafCluster (leafnum);
-			area2 = CM_LeafArea (leafnum);
+			SV_GetClientVis (client, &cluster, &area2);
 			if (!CM_AreasConnected (area1, area2))
 				continue;
-			if ( mask && (!(mask[cluster>>3] & (1<<(cluster&7)) ) ) )
+			if (cluster < 0 || !(mask[cluster>>3] & (1<<(cluster&7))))
 				continue;
 		}
 
 		// MH: delay muzzleflashes until visibility checking for sv_antiwallhack
-		if (MSG_GetType() == svc_muzzleflash && sv_antiwallhack->intvalue > 0)
+		if (msgtype == svc_muzzleflash && sv_antiwallhack->intvalue > 0)
 		{
 			byte *data = MSG_GetData();
-			int e = *(unsigned short*)(data + 1);
+			uint16 e;
+			memcpy(&e, data + 1, sizeof(e));
 			if (e < ge->num_edicts)
+			{
+				if (!client->entity_state[e].muzzleflash && !client->entity_state[e].event)
+					SV_MarkDirtyEntityState (client, e);
 				client->entity_state[e].muzzleflash = data[3] + 1;
+			}
 			continue;
 		}
 
@@ -864,132 +890,172 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 		flags |= SND_OFFSET;
 #endif
 
-	for (j = 0, client = svs.clients; j < maxclients->intvalue; j++, client++)
 	{
-		//r1: do we really want to be sending sounds to clients who have no entity state?
-		//if (client->state <= cs_zombie || (client->state != cs_spawned && !(channel & CHAN_RELIABLE)))
-		if (client->state != cs_spawned)
-			continue;
-
-		// MH: use a copy so that changes don't affect other clients
-		clientflags = flags;
-
-		if (use_phs)
-		{
+		int src_area = 0, src_cluster = -1;
+		const byte *src_phs = NULL;
+		const byte *src_pvs = NULL;
 #if KINGPIN
-			// MH: don't send PHS/PVS sounds when entities are disabled by the game DLL
-			if ((svs.game_features & GMF_CLIENTNOENTS) && client->edict->client->noents)
-				continue;
-#endif
-			// MH: send only to clients in PVS
-			if (use_phs == 2)
-			{
-				if (!PF_inPVS (client->edict->s.origin, origin))
-					continue;
-			}
-			else
-			{
-				if (!PF_inPHS (client->edict->s.origin, origin))
-					continue;
-
-				// MH: still check PHS with force_pos
-				if (!force_pos)
-				{
-					if (!PF_inPVS(client->edict->s.origin, origin))
-						clientflags |= SND_POS;
-					else
-						clientflags &= ~SND_POS;
-				}
-			}
-
-			// MH: always send position if entity is hidden because client doesn't know where it is
-			if (client->entity_state[ent].hidden == 2)
-				clientflags |= SND_POS;
-
-			//server side attenuation calculations, used on doors/plats to avoid multicasting over entire map
-			if (calc_attn)
-			{
-				float	distance;
-				float	distance_multiplier;
-				vec3_t	source_vec;
-
-				distance_multiplier = attenuation * 0.001f;
-
-				VectorSubtract (origin, client->edict->s.origin, source_vec);
-
-				distance = VectorNormalize(source_vec);
-				distance -= 80.0f;
-
-				if (distance < 0)
-					distance = 0;
-
-				distance *= distance_multiplier;
-
-				//inaudible, plus 0.5 for lag compensation
-				if (distance > 1.5f)
-				{
-#ifndef NPROFILE
-					svs.r1q2AttnBytes += 3;
-					if (clientflags & SND_VOLUME)
-						svs.r1q2AttnBytes++;
-					if (clientflags & SND_ATTENUATION)
-						svs.r1q2AttnBytes++;
-					if (clientflags & SND_OFFSET)
-						svs.r1q2AttnBytes++;
-					if (clientflags & SND_ENT)
-						svs.r1q2AttnBytes += 2;
-					if (clientflags & SND_POS)
-						svs.r1q2AttnBytes += 6;
-#endif
-					Com_DPrintf ("Dropping out of range sound %s to %s, distance = %g.\n", sv.configstrings[CS_SOUNDS+soundindex], client->name, distance);
-					continue;
-				}
-			}
-		}
-
-#if KINGPIN
-		// MH: drop curse sounds when parental lock is enabled
-		if (client->nocurse)
+		qboolean is_curse_sound = false;
 		{
 			const char *path = sv.configstrings[CS_SOUNDS + soundindex];
-			if (((!strncmp(path, "actors/male/", 12) || !strncmp(path, "actors/female/", 14)) && strchr(path + 14, '/')) || !strncmp(path, "actors/player/male/profanity/", 29))
-				continue;
+			if (((!strncmp(path, "actors/male/", 12) || !strncmp(path, "actors/female/", 14)) && strchr(path + 14, '/'))
+				|| !strncmp(path, "actors/player/male/profanity/", 29))
+				is_curse_sound = true;
 		}
 #endif
 
-		MSG_BeginWriting (svc_sound);
-		MSG_WriteByte (clientflags);
-		MSG_WriteByte (soundindex);
-
-		if (clientflags & SND_VOLUME)
-			MSG_WriteByte ((int)(volume*255));
-
-		if (clientflags & SND_ATTENUATION)
+		// hoist source leaf/cluster/PHS/PVS lookup outside the per-client loop
+		if (use_phs)
 		{
-			if (attenuation >= 4.0f)
+			int src_leaf = CM_PointLeafnum (origin);
+			src_area = CM_LeafArea (src_leaf);
+			src_cluster = CM_LeafCluster (src_leaf);
+			if (src_cluster >= 0)
 			{
-				Com_Printf ("GAME WARNING: Attempt to play sound '%s' with illegal attenuation %f, fixed.\n", LOG_WARNING|LOG_SERVER|LOG_GAMEDEBUG, sv.configstrings[CS_SOUNDS+soundindex], attenuation);
-				if (sv_gamedebug->intvalue >= 2)
-					Sys_DebugBreak ();
-				attenuation = 3.984375f;
+				if (use_phs == 2)
+					src_pvs = CM_ClusterPVS (src_cluster);
+				else
+				{
+					src_phs = CM_ClusterPHS (src_cluster);
+					if (!force_pos)
+						src_pvs = CM_ClusterPVS (src_cluster);
+				}
 			}
-			MSG_WriteByte ((int)(attenuation*64));
 		}
 
-		if (clientflags & SND_OFFSET)
-			MSG_WriteByte ((int)(timeofs*1000));
+		for (j = 0, client = svs.clients; j < maxclients->intvalue; j++, client++)
+		{
+			//r1: do we really want to be sending sounds to clients who have no entity state?
+			//if (client->state <= cs_zombie || (client->state != cs_spawned && !(channel & CHAN_RELIABLE)))
+			if (client->state != cs_spawned)
+				continue;
+
+			// MH: use a copy so that changes don't affect other clients
+			clientflags = flags;
+
+			if (use_phs)
+			{
+				int cl_cluster, cl_area;
 #if KINGPIN
-		else if (clientflags & SND_PITCH)
-			MSG_WriteByte((int)(timeofs * -64));
+				// MH: don't send PHS/PVS sounds when entities are disabled by the game DLL
+				if ((svs.game_features & GMF_CLIENTNOENTS) && client->edict->client->noents)
+					continue;
+#endif
+				if (src_cluster < 0)
+					continue;
+
+				SV_GetClientVis (client, &cl_cluster, &cl_area);
+				if (!CM_AreasConnected (cl_area, src_area))
+					continue;
+				if (cl_cluster < 0)
+					continue;
+
+				// MH: send only to clients in PVS
+				if (use_phs == 2)
+				{
+					if (src_pvs && !(src_pvs[cl_cluster >> 3] & (1 << (cl_cluster & 7))))
+						continue;
+				}
+				else
+				{
+					if (src_phs && !(src_phs[cl_cluster >> 3] & (1 << (cl_cluster & 7))))
+						continue;
+
+					// MH: still check PHS with force_pos
+					if (!force_pos)
+					{
+						if (src_pvs && !(src_pvs[cl_cluster >> 3] & (1 << (cl_cluster & 7))))
+							clientflags |= SND_POS;
+						else
+							clientflags &= ~SND_POS;
+					}
+				}
+
+				// MH: always send position if entity is hidden because client doesn't know where it is
+				if (client->entity_state[ent].hidden == 2)
+					clientflags |= SND_POS;
+
+				//server side attenuation calculations, used on doors/plats to avoid multicasting over entire map
+				if (calc_attn)
+				{
+					float	distance;
+					float	distance_multiplier;
+					vec3_t	source_vec;
+
+					distance_multiplier = attenuation * 0.001f;
+
+					VectorSubtract (origin, client->edict->s.origin, source_vec);
+
+					distance = VectorNormalize(source_vec);
+					distance -= 80.0f;
+
+					if (distance < 0)
+						distance = 0;
+
+					distance *= distance_multiplier;
+
+					//inaudible, plus 0.5 for lag compensation
+					if (distance > 1.5f)
+					{
+#ifndef NPROFILE
+						svs.r1q2AttnBytes += 3;
+						if (clientflags & SND_VOLUME)
+							svs.r1q2AttnBytes++;
+						if (clientflags & SND_ATTENUATION)
+							svs.r1q2AttnBytes++;
+						if (clientflags & SND_OFFSET)
+							svs.r1q2AttnBytes++;
+						if (clientflags & SND_ENT)
+							svs.r1q2AttnBytes += 2;
+						if (clientflags & SND_POS)
+							svs.r1q2AttnBytes += 6;
+#endif
+						Com_DPrintf ("Dropping out of range sound %s to %s, distance = %g.\n", sv.configstrings[CS_SOUNDS+soundindex], client->name, distance);
+						continue;
+					}
+				}
+			}
+
+#if KINGPIN
+			// MH: drop curse sounds when parental lock is enabled
+			if (client->nocurse && is_curse_sound)
+				continue;
 #endif
 
-		if (clientflags & SND_ENT)
-			MSG_WriteShort (sendchan);
+			MSG_BeginWriting (svc_sound);
+			MSG_WriteByte (clientflags);
+			MSG_WriteByte (soundindex);
 
-		if (clientflags & SND_POS)
-			MSG_WritePos (origin);
+			if (clientflags & SND_VOLUME)
+				MSG_WriteByte ((int)(volume*255));
 
-		SV_AddMessage (client, (channel & CHAN_RELIABLE));
+			if (clientflags & SND_ATTENUATION)
+			{
+				if (attenuation >= 4.0f)
+				{
+					Com_Printf ("GAME WARNING: Attempt to play sound '%s' with illegal attenuation %f, fixed.\n", LOG_WARNING|LOG_SERVER|LOG_GAMEDEBUG, sv.configstrings[CS_SOUNDS+soundindex], attenuation);
+					if (sv_gamedebug->intvalue >= 2)
+						Sys_DebugBreak ();
+					attenuation = 3.984375f;
+				}
+				MSG_WriteByte ((int)(attenuation*64));
+			}
+
+			if (clientflags & SND_OFFSET)
+				MSG_WriteByte ((int)(timeofs*1000));
+#if KINGPIN
+			else if (clientflags & SND_PITCH)
+				MSG_WriteByte((int)(timeofs * -64));
+#endif
+
+			if (clientflags & SND_ENT)
+				MSG_WriteShort (sendchan);
+
+			if (clientflags & SND_POS)
+				MSG_WritePos (origin);
+
+			SV_AddMessage (client, (channel & CHAN_RELIABLE));
+		}
 	}
 	// if the sound doesn't attenuate,send it to everyone
 	// (global radio chatter, voiceovers, etc)
@@ -1660,9 +1726,25 @@ static qboolean SV_RateDrop (client_t *c)
 	return false;
 }
 
-static void SV_SetClientEntityEvents (client_t *cl)
+static int SV_CollectActiveEntityEvents (int *event_ents, byte *event_vals)
 {
 	edict_t	*e;
+	int		i, count = 0;
+
+	for (i = 0; i < ge->num_edicts; i++)
+	{
+		e = EDICT_NUM(i);
+		if (!e->inuse || !e->s.event)
+			continue;
+		event_ents[count] = i;
+		event_vals[count] = (byte)e->s.event;
+		count++;
+	}
+	return count;
+}
+
+static void SV_SetClientEntityEvents (client_t *cl, const int *event_ents, const byte *event_vals, int num_events)
+{
 	int		i;
 
 #if KINGPIN
@@ -1671,16 +1753,16 @@ static void SV_SetClientEntityEvents (client_t *cl)
 		return;
 #endif
 
-	for (i = 0; i < ge->num_edicts; i++)
+	for (i = 0; i < num_events; i++)
 	{
-		e = EDICT_NUM(i);
-
-		if (!e->inuse)
-			continue;
-
+		int entnum = event_ents[i];
 		// MH: prioritise teleport events
-		if (cl->entity_state[i].event < e->s.event)
-			cl->entity_state[i].event = e->s.event;
+		if (cl->entity_state[entnum].event < event_vals[i])
+		{
+			if (!cl->entity_state[entnum].event && !cl->entity_state[entnum].muzzleflash)
+				SV_MarkDirtyEntityState (cl, entnum);
+			cl->entity_state[entnum].event = event_vals[i];
+		}
 	}
 }
 
@@ -1696,6 +1778,10 @@ void SV_SendClientMessages (void)
 	int			msglen;
 	byte		msgbuf[MAX_MSGLEN];
 	size_t		r;
+	qboolean	events_collected = false;
+	int			event_ents[MAX_EDICTS];
+	byte		event_vals[MAX_EDICTS];
+	int			num_events = 0;
 
 	msglen = 0;
 
@@ -1745,7 +1831,12 @@ void SV_SendClientMessages (void)
 		// client requested / needs lower frame rate, skip this frame
 		if (c->state == cs_spawned && sv.framenum % c->framediv) // MH: use client's framenum divisor
 		{
-			SV_SetClientEntityEvents (c);
+			if (!events_collected)
+			{
+				num_events = SV_CollectActiveEntityEvents (event_ents, event_vals);
+				events_collected = true;
+			}
+			SV_SetClientEntityEvents (c, event_ents, event_vals, num_events);
 			continue;
 		}
 

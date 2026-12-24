@@ -131,6 +131,11 @@ typedef struct
 	// MH: antilag last trace info
 	int			antilag_lastclient;		// the attacker
 	vec3_t		antilag_lastdelta;		// delta-position of hit
+
+	/* perf fields */
+#if KINGPIN
+	int			snd_underwater;			// cached SV_SoundIndex("world/watr_un.wav")
+#endif
 } server_t;
 
 //qboolean RateLimited (ratelimit_t *limit, int maxCount);
@@ -433,6 +438,17 @@ typedef struct client_s
 	uint32			chat_tokens;
 	uint32			chat_last_ms;
 	uint32			chat_warn_last_ms;
+
+	/* perf fields */
+	int				vis_leafnum;
+	int				vis_cluster;
+	int				vis_area;
+	int				vis_linkcount;
+	vec3_t			vis_origin;
+	byte			awh_last_corner[64];
+	uint16			dirty_ents[64];
+	int				num_dirty_ents;
+	int				msg_ring_cursor;
 } client_t;
 
 // a client can leave the server in one of four ways:

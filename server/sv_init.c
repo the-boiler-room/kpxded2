@@ -489,10 +489,14 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 		// MH: reset command time measurement
 		svs.clients[i].lastcmd_time = 0;
 
-		// clear stale antilag timestamps from previous map
+		// clear stale antilag timestamps and cached perf state from previous map
 		svs.clients[i].antilag_time = 0;
 		svs.clients[i].antilag_head = 0;
 		memset(svs.clients[i].antilag_history, 0, sizeof(svs.clients[i].antilag_history));
+		svs.clients[i].vis_leafnum = -1;
+		svs.clients[i].num_dirty_ents = 0;
+		svs.clients[i].msg_ring_cursor = 1;
+		memset(svs.clients[i].awh_last_corner, 0, sizeof(svs.clients[i].awh_last_corner));
 	}
 	AntiLag_ResetAll();
 
