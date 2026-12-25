@@ -10,7 +10,7 @@ of the License, or (at your option) any later version.
  * tests/test_kpx_contract.c -- Phase B contract verification suite for kpxded2:
  *   1. kpx_sync_opts[] lockstep with KPX client kp_features.c (all 48 KP_SYNC_SERVER_OPT + VR/Xmas/JoyBots)
  *   2. Step 7 vanilla killer health+armor strictly in PRINT_MEDIUM (0 svc_centerprint!) + KPX token translation
- *   3. Step 7 TE_SPLASH(8) -> SPLASH_SPARKS(1) fallback for legacy codecs
+ *   3. Step 7 TE_SPLASH(8) -> SPLASH_SPARKS_P(7) silent sparks fallback for legacy codecs
  *   4. Step 7 RF2 high-bit (16..31) stripping, keep_team_outline gating, and U_SCALE clamp
  *   5. ABI rule: version prefix starts with "kpded "
  *   6. Per-map P32 (2048 edicts) vs P33 (16384 edicts), KPX_P33_CLIENT_ENTITIES=8192 (pow2),
@@ -441,7 +441,7 @@ static void test_step7_killer_stats (void)
 
 /*
 ==============================================================================
-3. STEP 7 TE_SPLASH(8) -> SPLASH_SPARKS(1) FALLBACK
+3. STEP 7 TE_SPLASH(8) -> SPLASH_SPARKS_P(7) SILENT SPARKS FALLBACK
 ==============================================================================
 */
 static void test_step7_te_splash_fallback (void)
@@ -456,11 +456,11 @@ static void test_step7_te_splash_fallback (void)
 
 	memcpy (buf, pkt_armor, sizeof(buf));
 	stock->translate_temp_entity (NULL, buf, (int)sizeof(buf));
-	CHECK (buf[10] == SPLASH_SPARKS, "legacy stock rewrites TE_SPLASH(8) -> SPLASH_SPARKS(1)");
+	CHECK (buf[10] == SPLASH_SPARKS_P, "legacy stock rewrites TE_SPLASH(8) -> SPLASH_SPARKS_P(7) silent sparks");
 
 	memcpy (buf, pkt_armor, sizeof(buf));
 	mh->translate_temp_entity (NULL, buf, (int)sizeof(buf));
-	CHECK (buf[10] == SPLASH_SPARKS, "legacy MH rewrites TE_SPLASH(8) -> SPLASH_SPARKS(1)");
+	CHECK (buf[10] == SPLASH_SPARKS_P, "legacy MH rewrites TE_SPLASH(8) -> SPLASH_SPARKS_P(7) silent sparks");
 
 	memcpy (buf, pkt_blood, sizeof(buf));
 	stock->translate_temp_entity (NULL, buf, (int)sizeof(buf));

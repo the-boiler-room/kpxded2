@@ -1736,6 +1736,37 @@ int main (int argc, char **argv)
 		SV_Vote_Reset ();
 	}
 
+	/* 18. Expanded Server Options: teamplay (latched), cashlimit/dmflags in DM, Team DM (tp=4) != Crash, deathmatch blocked */
+	{
+		cvar_t *cv_tp;
+		SetupWorld ("main", 1, 0, 1, false);
+		cv_tp = Cvar_FindVar ("teamplay");
+		if (cv_tp) cv_tp->flags |= (CVAR_LATCH | CVAR_SERVERINFO);
+		Mock_ResetCaptures ();
+		SendCmd (&mock_clients[0], "votecommands");
+		CHECK (strstr (cap_client_print, "teamplay") != NULL, "expanded opts: teamplay listed in DM");
+		CHECK (strstr (cap_client_print, "cashlimit") != NULL, "expanded opts: cashlimit listed in DM");
+		CHECK (strstr (cap_client_print, "dmflags") != NULL, "expanded opts: dmflags listed in DM");
+		CHECK (strstr (cap_client_print, "timelimit") != NULL, "expanded opts: timelimit listed in DM");
+		CHECK (strstr (cap_client_print, "deathmatch") == NULL, "expanded opts: deathmatch omitted from options");
+
+		Mock_ResetCaptures ();
+		CHECK (SendCmd (&mock_clients[0], "voteset teamplay 1") == true, "expanded opts: teamplay vote accepted");
+		CHECK (cv_tp->latched_string && strcmp (cv_tp->latched_string, "1") == 0, "expanded opts: teamplay latched to 1");
+
+		Mock_ResetCaptures ();
+		SendCmd (&mock_clients[0], "voteset deathmatch 0");
+		CHECK (cap_broadcast[0] == 0, "expanded opts: deathmatch vote rejected");
+
+		/* MonkeyMod Team DM (main + teamplay=4) must NOT be classified as Crash */
+		SetupWorld ("main", 1, 4, 1, false);
+		Mock_ResetCaptures ();
+		SendCmd (&mock_clients[0], "votecommands");
+		CHECK (strstr (cap_client_print, "crash_sniper_hs") == NULL, "expanded opts: main tp=4 is TDM, not Crash");
+		CHECK (strstr (cap_client_print, "teamplay") != NULL, "expanded opts: teamplay listed in TDM");
+		SV_Vote_Reset ();
+	}
+
 	if (dump)
 	{
 		Mock_ResetCaptures ();

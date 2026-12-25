@@ -1520,6 +1520,7 @@ typedef enum
 #define SPLASH_SLIME		4
 #define	SPLASH_LAVA			5
 #define SPLASH_BLOOD		6
+#define SPLASH_SPARKS_P		7		// Stock KP 1.21 silent sparks (no cl_sfx_arc "BZZT")
 
 
 // sound channels

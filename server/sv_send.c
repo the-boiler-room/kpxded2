@@ -532,7 +532,7 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 			}
 		}
 	}
-	// Step 7 codec temp-entity translation (e.g. TE_SPLASH SPLASH_ARMOR 8 -> SPLASH_SPARKS 1 for legacy)
+	// Step 7 codec temp-entity translation (e.g. TE_SPLASH SPLASH_ARMOR 8 -> SPLASH_SPARKS_P 7 silent sparks for legacy)
 	// plus MH antilag shift on TE_BLOOD and KPX armor-hit TE_SPLASH (supporting P32 int16 and P33 int32 coords)
 	else if (next->data[0] == svc_temp_entity)
 	{

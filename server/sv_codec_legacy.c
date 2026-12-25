@@ -357,12 +357,12 @@ static void Legacy_TranslateTempEntity (const client_t *cl, byte *data, int len)
 	 * P32 TE_SPLASH layout:
 	 *   [0] = svc_temp_entity, [1] = TE_SPLASH, [2] = cnt,
 	 *   [3..8] = 3x int16 pos, [9] = dir, [10] = splash_type
-	 * Rewrite KPX SPLASH_ARMOR (8) -> stock SPLASH_SPARKS (1).
+	 * Rewrite KPX SPLASH_ARMOR (8) -> stock SPLASH_SPARKS_P (7) (sparks with no electrical arc sound).
 	 */
 	if (!data || len < 11)
 		return;
 	if (data[0] == svc_temp_entity && data[1] == TE_SPLASH && data[10] == KPX_SPLASH_ARMOR)
-		data[10] = SPLASH_SPARKS;
+		data[10] = SPLASH_SPARKS_P;
 }
 
 qboolean SV_Legacy_ParseStealthDoorPatch (const char *patch_str, int *entnum, int *channel,

@@ -1507,6 +1507,14 @@ static void SV_Vote_MoveAllClients (const char *addr)
 	}
 }
 
+static qboolean SV_Vote_IsAllowedLatchedCvar (const char *name)
+{
+	if (!name || !name[0])
+		return false;
+	return (Q_stricmp (name, "dm_realmode") == 0
+		|| Q_stricmp (name, "teamplay") == 0) ? true : false;
+}
+
 static void SV_Vote_ExecuteAction (void)
 {
 	char cmd[256];
@@ -1563,7 +1571,7 @@ static void SV_Vote_ExecuteAction (void)
 		if (KP_Vote_IsSafeServerCvar (sv_vote.arg, sv_vote.arg2))
 		{
 			cvar_t *cv = Cvar_FindVar (sv_vote.arg);
-			qboolean allow_latch = (Q_stricmp (sv_vote.arg, "dm_realmode") == 0) ? true : false;
+			qboolean allow_latch = SV_Vote_IsAllowedLatchedCvar (sv_vote.arg);
 			if (cv && ((cv->flags & CVAR_NOSET) || ((cv->flags & CVAR_LATCH) && !allow_latch)))
 				break;
 			SV_Vote_EnsureDefaultsCaptured ();
@@ -1898,13 +1906,13 @@ static void SV_Vote_Call (client_t *caller, int kind, const char *arg, const cha
 			return;
 		}
 		if (Q_stricmp (arg, "sv_antilag") == 0
-			&& (KP_Vote_IsCrashGamedir (FS_Gamedir ()) || Cvar_IntValue ("teamplay") == 4))
+			&& KP_Vote_IsCrashGamedir (FS_Gamedir ()))
 		{
 			SV_ClientPrintf (caller, PRINT_HIGH, "Use 'antilag' instead of 'sv_antilag' in Crash mode.\n");
 			return;
 		}
 		cv = Cvar_FindVar (arg);
-		if (cv && ((cv->flags & CVAR_NOSET) || ((cv->flags & CVAR_LATCH) && Q_stricmp (arg, "dm_realmode") != 0)))
+		if (cv && ((cv->flags & CVAR_NOSET) || ((cv->flags & CVAR_LATCH) && !SV_Vote_IsAllowedLatchedCvar (arg))))
 		{
 			SV_ClientPrintf (caller, PRINT_HIGH, "Server setting '%s' is locked on this server.\n", arg);
 			return;
@@ -2070,12 +2078,14 @@ typedef struct
 
 /* Mirrors cl_vote.c s_vote_settings[] so non-KPX text menu & KPX F4 menu stay 100% synced */
 static const sv_vote_setting_t s_sv_vote_settings[] = {
-	/* Match limits & physics */
+	/* Match limits, game mode & physics (deathmatch intentionally omitted) */
 	{ "map_timelimit",         "Map Time Limit",    SV_VSET_NUMERIC, "30",  "m", 1, 5, { "Unlimited (0)", "15 min", "20 min", "30 min", "45 min" },                    { "0", "15", "20", "30", "45" },               SV_VMODE_CRASH },
 	{ "timelimit",             "Round Time Limit",  SV_VSET_NUMERIC, "4",   "m", 1, 5, { "Unlimited (0)", "2 min", "3 min", "4 min", "5 min" },                       { "0", "2", "3", "4", "5" },                   SV_VMODE_CRASH },
 	{ "timelimit",             "Time Limit",        SV_VSET_NUMERIC, "20",  "m", 1, 7, { "Unlimited (0)", "5 min", "7 min", "10 min", "15 min", "20 min", "30 min" }, { "0", "5", "7", "10", "15", "20", "30" },     SV_VMODE_NONCRASH },
-	{ "cashlimit",             "Cash Limit",        SV_VSET_NUMERIC, "0",   "$", 1, 6, { "Unlimited (0)", "$1000", "$2000", "$3000", "$4000", "$5000" },              { "0", "1000", "2000", "3000", "4000", "5000" }, SV_VMODE_BM },
-	{ "fraglimit",             "Frag Limit",        SV_VSET_NUMERIC, "0",   "",  1, 5, { "Unlimited (0)", "25 Frags", "50 Frags", "75 Frags", "100 Frags" },          { "0", "25", "50", "75", "100" },              SV_VMODE_DM | SV_VMODE_TDM },
+	{ "cashlimit",             "Cash Limit",        SV_VSET_NUMERIC, "0",   "$", 1, 6, { "Unlimited (0)", "$1000", "$2000", "$3000", "$4000", "$5000" },              { "0", "1000", "2000", "3000", "4000", "5000" }, SV_VMODE_NONCRASH },
+	{ "fraglimit",             "Frag Limit",        SV_VSET_NUMERIC, "0",   "",  1, 5, { "Unlimited (0)", "25 Frags", "50 Frags", "75 Frags", "100 Frags" },          { "0", "25", "50", "75", "100" },              SV_VMODE_NONCRASH },
+	{ "teamplay",              "Game Mode",         SV_VSET_CHOICES, "0",   "",  1, 3, { "Deathmatch (0)", "Bagman (1)", "Team DM (4)", NULL, NULL },                { "0", "1", "4", NULL, NULL },                 SV_VMODE_NONCRASH },
+	{ "dmflags",               "DM Flags",          SV_VSET_NUMERIC, "788", "",  1, 5, { "KPX DM (788)", "NoFall+Stay (28)", "Inf Ammo (8980)", "Stock (16)", "Classic (0)" }, { "788", "28", "8980", "16", "0" }, SV_VMODE_NONCRASH },
 	{ "sv_gravity",            "Gravity",           SV_VSET_NUMERIC, "800", "",  0, 5, { "200 (Low)", "400", "600", "800 (Default)", "1000" },                        { "200", "400", "600", "800", "1000" },        SV_VMODE_ALL },
 	/* Core team & movement options */
 	{ "sv_auto_balance",       "Auto-Balance",      SV_VSET_CHOICES, "1",   "",  1, 3, { "Off", "Per Map", "Per Round", NULL, NULL },                 { "0", "1", "2", NULL, NULL },         SV_VMODE_TEAM },
@@ -2152,7 +2162,16 @@ static const sv_vote_setting_t s_sv_vote_settings[] = {
 	{ "g_props_model",         "Generic Props",     SV_VSET_TOGGLE,  "1",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_ALL },
 	{ "g_entity_scale",        "Uncapped Scale",    SV_VSET_TOGGLE,  "1",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_ALL },
 	{ "g_unrestricted_keys",   "Unrestricted Keys", SV_VSET_TOGGLE,  "1",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_ALL },
-	{ "g_rat_no_damage",       "Harmless Rats",     SV_VSET_TOGGLE,  "1",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_ALL }
+	{ "g_rat_no_damage",       "Harmless Rats",     SV_VSET_TOGGLE,  "1",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_ALL },
+	/* Additional classic server & physics options (deathmatch intentionally omitted) */
+	{ "sv_maxvelocity",        "Max Velocity",      SV_VSET_NUMERIC, "2000","",  0, 4, { "1000", "2000 (Default)", "3000", "4000", NULL },                           { "1000", "2000", "3000", "4000", NULL },      SV_VMODE_ALL },
+	{ "sv_airaccelerate",      "Air Accelerate",    SV_VSET_NUMERIC, "0",   "",  1, 4, { "0 (Default)", "5", "10", "20", NULL },                                     { "0", "5", "10", "20", NULL },                SV_VMODE_ALL },
+	{ "g_select_empty",        "Select Empty Wpn",  SV_VSET_TOGGLE,  "0",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_ALL },
+	{ "idle_client",           "Idle Kick Timer",   SV_VSET_NUMERIC, "120", "s", 1, 5, { "Off (0)", "60s", "120s", "240s", "300s" },                                 { "0", "60", "120", "240", "300" },            SV_VMODE_NONCRASH },
+	{ "no_spec",               "Disable Specs",     SV_VSET_TOGGLE,  "0",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_NONCRASH },
+	{ "weapon_spawn_delay",    "Weap Spawn Dly",    SV_VSET_NUMERIC, "0",   "s", 1, 5, { "Off (0)", "5s", "10s", "15s", "30s" },                                     { "0", "5", "10", "15", "30" },                SV_VMODE_NONCRASH },
+	{ "g_cashspawndelay",      "Cash Spawn Dly",    SV_VSET_NUMERIC, "5",   "s", 1, 5, { "Off (0)", "5s", "10s", "15s", "30s" },                                     { "0", "5", "10", "15", "30" },                SV_VMODE_NONCRASH },
+	{ "sv_fast_respawn",       "Fast Respawn",      SV_VSET_TOGGLE,  "0",   "",  1, 0, { NULL }, { NULL }, SV_VMODE_NONCRASH }
 };
 #define NUM_SV_VOTE_SETTINGS ((int)(sizeof(s_sv_vote_settings) / sizeof(s_sv_vote_settings[0])))
 
@@ -2221,7 +2240,7 @@ static int SV_Vote_CurrentModeBit (void)
 {
 	int tp = Cvar_IntValue ("teamplay");
 
-	if (KP_Vote_IsCrashGamedir (FS_Gamedir ()) || tp == 4)
+	if (KP_Vote_IsCrashGamedir (FS_Gamedir ()))
 		return SV_VMODE_CRASH;
 	if (tp == 1)
 		return SV_VMODE_BM;
@@ -2345,7 +2364,7 @@ static qboolean SV_Vote_SettingAllowed (const sv_vote_setting_t *s, int mode_bit
 		return false;
 	cv = Cvar_FindVar (s->cvar);
 	if (cv && ((cv->flags & CVAR_NOSET)
-		|| ((cv->flags & CVAR_LATCH) && Q_stricmp (s->cvar, "dm_realmode") != 0)))
+		|| ((cv->flags & CVAR_LATCH) && !SV_Vote_IsAllowedLatchedCvar (s->cvar))))
 		return false;
 	return true;
 }
@@ -3805,7 +3824,7 @@ static qboolean SV_Vote_IsTrackableOptionCvar (const cvar_t *cv)
 		return false;
 	if (cv->flags & CVAR_NOSET)
 		return false;
-	if ((cv->flags & CVAR_LATCH) && Q_stricmp (cv->name, "dm_realmode") != 0)
+	if ((cv->flags & CVAR_LATCH) && !SV_Vote_IsAllowedLatchedCvar (cv->name))
 		return false;
 	return true;
 }
