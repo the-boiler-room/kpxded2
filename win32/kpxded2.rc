@@ -53,8 +53,8 @@ END
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,3,5,0
- PRODUCTVERSION 2,3,5,0
+ FILEVERSION 2,4,0,0
+ PRODUCTVERSION 2,4,0,0
  FILEFLAGSMASK 0x17L
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -71,12 +71,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "The Boiler Room"
             VALUE "FileDescription", "kpxded2 - Kingpin Extended Dedicated Server"
-            VALUE "FileVersion", "2.3.5.0"
+            VALUE "FileVersion", "2.4.0.0"
             VALUE "InternalName", "kpxded2"
             VALUE "LegalCopyright", "GPL v2+ - id Software, R1CH, Monkey Harris, Steve Carratt, The Boiler Room"
             VALUE "OriginalFilename", "kpxded2.exe"
             VALUE "ProductName", "KPXDED2"
-            VALUE "ProductVersion", "2.3.5"
+            VALUE "ProductVersion", "2.4.0"
         END
     END
     BLOCK "VarFileInfo"

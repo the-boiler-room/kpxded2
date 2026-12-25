@@ -8,13 +8,13 @@ Prebuilt Windows (x86) and Linux (32-bit x86) releases are available on the [Rel
 
 ## What kpxded2 does
 
-- **Smoother, more responsive gameplay:** Runs at 40 Hz by default with precise microsecond frame pacing, improved lag compensation (including moving platforms, doors, and animated player hitboxes), and cleaner client/server movement prediction.
-- **Stock 1.21, KPX, and C.R.A.S.H. compatibility:** Standard Kingpin 1.21 and MonkeyMod clients connect normally on standard maps alongside KPX clients, and C.R.A.S.H. servers automatically hand off antilag and mode rules cleanly. When a server loads an extended KPX map, KPX clients get full extended world limits while stock clients get a clear explanation instead of crashing.
+- **Smoother, more responsive netcode for everyone:** Runs at 40 Hz by default with microsecond frame pacing, lerp-aware lag compensation (including moving platforms, doors, and animated player hitboxes), adaptive spaced packet duplication that rescues Wi-Fi/4G packet drops without wasting bandwidth on clean connections, hitch-tolerant movement timing, and peeker-fair anti-wallhack lookahead. KPX clients also automatically negotiate expanded 64-snapshot delta history, sub-tick hit registration, combat-event redundancy, crosshair hit confirmation, and compact binary Crash radar updates.
+- **Stock 1.21, KPX, and C.R.A.S.H. compatibility:** Standard Kingpin 1.21 and MonkeyMod clients connect normally on standard maps alongside KPX clients (including silent armor sparks, automatic stock rate upgrades, and non-KPX text voting), and C.R.A.S.H. servers hand off antilag and mode rules automatically. When a server loads an extended KPX map, KPX clients get full extended world limits while stock clients get a clear explanation instead of crashing.
 - **Built-in crash recovery and multi-server fleet management:** Every `kpxded2` server supervises itself automatically (pass `--nowatchdog` to opt out). If a map fails to load or the server crashes, it saves a crash dump, falls back to a safe map if the same map crashes twice in a row, and restarts in under a second. You can also manage 12 or more servers from a single supervisor process with zero-downtime reloads that wait until active players leave.
 - **Near-zero CPU when empty:** Empty servers automatically drop into deep idle while continuing to answer server browser and status queries immediately, letting a modest VPS host a full lineup of servers without burning CPU while nobody is playing.
 - **Faster downloads without stalling gameplay:** Serves compressed downloads in the background without freezing the server, and supports optional HTTPS FastDL (`sv_downloadurl`) for KPX clients with automatic UDP fallback for stock clients.
 - **Hardened for public hosting:** Protects servers against common crash attempts, connection floods, and unauthorized admin access while keeping generous per-IP limits so LAN parties and players sharing a home router are never blocked.
-- **Built-in KPX extras and plugin support:** Includes server-side map and option voting (`sv_allow_vote`), automatic server demo recording, optional next-generation `libkpnp` transport support (`sv_kpnp 1`, zero memory used when idle), and a server plugin loader with the bundled `ragdoll_srv` plugin.
+- **Built-in KPX extras and plugin support:** Includes server-side map and option voting (`sv_allow_vote`, covering match limits, game mode, DM flags, physics, respawn timers, and mod options for both KPX F4 menus and non-KPX console menus), optional automatic server demo recording (`sv_autorecord`, off by default), optional next-generation `libkpnp` transport support (`sv_kpnp 1`, zero memory used when idle), and a server plugin loader with the bundled `ragdoll_srv` plugin.
 
 ## Release tiers and branches
 
@@ -49,22 +49,25 @@ Annotated configuration templates are included in [`packaging/kpxded2.cfg.exampl
 
 ## Benchmark highlights
 
-Headless 3-way benchmarks comparing stock `kpded2` (`2.2.0.12`), `kpded2-optimized`, and `kpxded2` (full raw tables and multi-sheet workbook in [`docs/benchmarks/`](docs/benchmarks/)):
+Cycle-accurate 292-trial benchmarks (`QueryProcessCycleTime` on Win32, `/proc/<pid>/schedstat` on Linux, paired identical game libraries) comparing stock `kpded2` (`2.2.0.12`), `kpded2-optimized`, `kpxded2` Wave 1 (`v2.3.x`), and `kpxded2` Wave 2 (`v2.4.0`) — full raw tables and 6-sheet workbook in [`docs/benchmarks/`](docs/benchmarks/):
 
-| Workload | Platform and tick rate | Stock `kpded2` | `kpded2-optimized` | `kpxded2` | Change vs stock |
+| Workload | Platform & metric | Stock `kpded2` | `kpded2-optimized` | `kpxded2` v2.4.0 | Change vs stock |
 |---|---|---:|---:|---:|---|
-| Idle (`0` players) | Win32 `40 Hz` wakeups | `45.2 /s` | `67.5 /s` | **`3.0 /s`** (`0.0%` CPU) | **93.4% fewer wakeups** |
-| Idle (`0` players) | Linux `10 Hz` wakeups | `13.8 /s` (`0.2%` CPU) | `13.2 /s` | **`3.1 /s`** (`0.0%` CPU) | **77.5% fewer wakeups**, 0% CPU |
-| 12-server VPS fleet (2 vCPUs) | Win32 `40 Hz` CPU | `10.31%` | `4.21%` | **`4.52%`** | **56.1% lower CPU** |
-| 32-player heavy combat | Win32 `40 Hz` CPU / OOB p95 | `11.39%` / `2.52 ms` | `11.87%` / `1.95 ms` | **`9.06%` / `1.10 ms`** | **20.5% lower CPU**, **56.3% lower OOB p95** |
-| 32-player heavy combat | Win32 `10 Hz` USS | `110.74 MB` | `88.84 MB` | **`92.29 MB`** | **16.7% lower RAM** |
-| 32-player heavy combat | Linux `10 Hz` PSS / RTT p95 | `105.45 MB` / `51.25 ms` | `87.18 MB` / `45.50 ms` | **`90.53 MB` / `44.75 ms`** | **14.1% lower RAM**, **12.7% lower RTT p95** |
-| 12-server VPS fleet (2 vCPUs) | Linux `40 Hz` (`monkey-mod`) | — | — | **`14.39%` CPU / `198.1 MB` PSS** | `25.85 ms` snap p95, `0.44 ms` OOB p95 |
+| Empty idle server (`40 Hz`) | Win32 (`Mcyc/s`) | `10.54` | `30.33` | **`0.75`** | **92.9% less idle CPU** |
+| Empty idle server (`40 Hz`) | Linux (`% core`) | `0.425%` | `1.041%` | **`0.021%`** | **95.1% less idle CPU** |
+| 16-player calm match (`40 Hz`) | Win32 (`Mcyc/s`) | `116.59` | `121.83` | **`114.21`** | **2.0% less CPU** (9.7% less vs v2.3) |
+| 16-player calm match (`10 Hz`) | Linux (`% core`) | `1.275%` | `1.422%` | **`1.243%`** | **2.5% less CPU** (8.3% less vs v2.3) |
+| 32-player heavy combat (`10 Hz`) | Win32 (`Mcyc/s`) | `60.37` | `64.68` | **`57.82`** | **4.2% less CPU** (11.0% less vs v2.3) |
+| 32-player heavy combat (`40 Hz`) | Win32 (`Mcyc/s`) | `184.50` | `185.99` | **`183.56`** | **0.5% less CPU** (8.2% less vs v2.3) |
+| 32-player heavy combat (`10 Hz`) | Linux (`% core`) | `1.927%` | `1.974%` | **`1.869%`** | **3.0% less CPU** (8.4% less vs v2.3) |
+| FastDL (`sv_download_maxrate 4000`, 4 workers) | Win32 & Linux | `3.9–4.0 MB/s` | — | **`15.2–15.8 MB/s`** | **3.9–4.0× faster** (`25–26 ms` snap p95) |
+
+In 113-run 40 Hz network impairment tests (32-player mixed KPX/MH/Stock lobby with live downloaders, AU 250 ms ping, poor Wi-Fi/4G packet loss, and client frame hitches), `kpxded2` v2.4.0 cut server-to-client bandwidth by **18.2%**, clean-connection duplicate waste by **98.5%**, p95 prediction error by **50.6%**, reliable stall p95 by **43.5%** vs stock, and single-tick hitch warps by **81.5%**.
 
 ## Technical notes
 
 - **Watchdog and fleet control:** Per-instance IDs and control pipes/sockets are derived automatically from `game` and `port`, so multiple supervised servers on one host never collide. Recovers in-process from recoverable `ERR_DROP` errors, writes bounded crash dumps (capped at 20 per server) via Win32 `MiniDumpWriteDump` or Linux `sigaltstack` backtraces before respawning, uses a 5-minute idle heartbeat window so empty servers are never falsely killed, and prevents orphan processes via Win32 Job Objects (`KILL_ON_JOB_CLOSE`) and Linux `PR_SET_PDEATHSIG` + `systemd` `Type=notify`.
-- **KPX protocol, C.R.A.S.H., and netcode:** Supports KPX Layer A (QBSP/BSPX, loose BSP overrides, stacked mod/pack directories) and Layer B (`PROTOCOL_KPX` P33 with per-map P32/P33 negotiation, `GetGameAPIEx` / `PmoveEx` Win32 and Linux parity, `GMF_KPX_ANTILAG_SCOPE` fire-scope hitbox rewind, `sv_antilag_maxms` capped at `250` ms by default, opt-in `sv_antilag_cover_grace_ms`, `pm_rules_mask` prediction parity, and `sv_downloadurl` HTTPS FastDL with anti-SSRF validation). Includes full C.R.A.S.H. mod compatibility (automatic antilag handoff, Crash voting safeguards, and `crash` / `joybots_crash` mode detection).
+- **KPX protocol, C.R.A.S.H., and Wave 2 netcode:** Supports KPX Layer A (QBSP/BSPX, loose BSP overrides, stacked mod/pack directories) and Layer B (`PROTOCOL_KPX` P33 with per-map P32/P33 negotiation, `GetGameAPIEx` / `PmoveEx` Win32 and Linux parity, `GMF_KPX_ANTILAG_SCOPE` fire-scope hitbox rewind, lerp-aware `sv_antilag_maxms` default `300` ms, adaptive half-tick spaced `sv_packetdup`, `sv_enforcetime_burst 220`, wall-clipped `sv_antiwallhack` lookahead, global download pacing `sv_download_global_maxrate`, `pm_rules_mask` prediction parity with KPX-only `sv_easy_ladders`, silent legacy `SPLASH_SPARKS_P` armor sparks, and `sv_downloadurl` HTTPS FastDL with anti-SSRF validation). Negotiated `kpxnet` extensions (`0x77`) add 64-slot delta rings, `clc_move_ext` sub-tick fire, `svc_evred` combat-event redundancy, `svc_hitconfirm`, and binary `svc_cradar`. Includes full C.R.A.S.H. mod compatibility (automatic antilag handoff, Crash voting safeguards, and `crash` / `joybots_crash` mode detection).
 - **`libkpnp` coexistence:** Integrates `kp-community/kp-network-protocol` (RFC 0003 v1) on the same UDP port as P32/P33 clients (`sv_kpnp 1`, `sv_kpnp_status`), strictly lazy-allocated so it uses `0` bytes when unused or idle.
 
 ## Building from source

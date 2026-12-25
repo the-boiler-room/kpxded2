@@ -76,14 +76,26 @@ Highlights
    - Win32 Job Object (KILL_ON_JOB_CLOSE) and Linux PR_SET_PDEATHSIG + systemd
      Type=notify (NOTIFY_SOCKET, zero libsystemd dependency).
 
-4. Netcode & FastDL upgrades:
+4. Wave 2 Netcode & FastDL upgrades (v2.4.0):
+   - Adaptive, half-tick spaced packet duplication (sv_packetdup_adaptive) that
+     rescues real Wi-Fi/4G packet drops while eliminating duplicate waste on
+     clean connections, plus reliable-channel protection under rate limits.
+   - Moving SOLID_BSP bmodel antilag, lerp-aware sv_antilag_maxms (default
+     300 ms for international fairness), explicit GMF_KPX_ANTILAG_SCOPE
+     weapon-fire pose scope, hitch-tolerant sv_enforcetime_burst (default
+     220 ms), and wall-clipped sv_antiwallhack peeker lookahead.
+   - Negotiated KPX client extensions (kpxnet 0x77): 64-slot delta ring for
+     high-ping 40 Hz resilience, clc_move_ext sub-tick hitreg, svc_evred
+     combat-event redundancy, svc_hitconfirm crosshair flash, and binary
+     svc_cradar updates.
    - Optional HTTP/HTTPS FastDL (sv_downloadurl) with strict anti-SSRF and
-     path validation plus automatic UDP fallback for stock clients.
-   - Moving SOLID_BSP bmodel antilag, fair sv_antilag_maxms (default 250 ms),
-     optional opt-in sv_antilag_cover_grace_ms (default 0), and explicit
-     GMF_KPX_ANTILAG_SCOPE weapon-fire pose scope for MDX hitboxes.
-   - Configurable pmove rule bitmask (pm_rules_mask) for exact client/server
-     prediction parity.
+     path validation, global download pacing (sv_download_global_maxrate) so
+     active players never experience download bufferbloat, and automatic UDP
+     fallback for stock clients.
+   - Configurable pmove rule bitmask (pm_rules_mask) with KPX/bot-scoped
+     sv_easy_ladders, silent legacy SPLASH_SPARKS_P armor sparks, and expanded
+     server-side Vote-O-Matic options (match limits, teamplay, dmflags,
+     physics, respawn delays, and mod settings).
 
 5. Native KPNP v1 (`libkpnp`) next-gen transport codec (Phase D):
    - Integrates `kp-community/kp-network-protocol` (`libkpnp`, RFC 0003 v1)

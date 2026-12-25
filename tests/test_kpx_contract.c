@@ -544,8 +544,8 @@ static void test_version_prefix_abi (void)
 		"R1Q2_VERSION_STRING starts with \"kpded \" for monkey-mod/crash/joybots ABI");
 	CHECK (strstr (R1Q2_VERSION_STRING, "kpxded2") != NULL,
 		"R1Q2_VERSION_STRING identifies kpxded2");
-	CHECK (strcmp (KPBUILD, "2.3-kpxded2") == 0,
-		"KPBUILD is 2.3-kpxded2");
+	CHECK (strcmp (KPBUILD, "2.4-kpxded2") == 0,
+		"KPBUILD is 2.4-kpxded2");
 }
 
 /*
