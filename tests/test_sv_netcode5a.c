@@ -691,6 +691,7 @@ static csurface_t	g_pm_surf;
 static edict_t		g_pm_world;
 static float		g_pm_water_z = 0.0f;
 static int			g_pm_snap_test = 0;
+static int			g_pm_ladder_test = 0;
 
 static trace_t EXPORT PM_TestTrace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end)
 {
@@ -711,6 +712,23 @@ static trace_t EXPORT PM_TestTrace (vec3_t start, vec3_t mins, vec3_t maxs, vec3
 			tr.allsolid = true;
 			tr.startsolid = true;
 			tr.fraction = 0.0f;
+		}
+		return tr;
+	}
+
+	if (g_pm_ladder_test)
+	{
+		/* Vertical ladder wall just ahead at +X with face normal (-1, 0, 0). */
+		if (end[0] > start[0] + 0.01f)
+		{
+			tr.fraction = 0.5f;
+			tr.contents = CONTENTS_LADDER;
+			tr.plane.normal[0] = -1.0f;
+			tr.plane.normal[1] = 0.0f;
+			tr.plane.normal[2] = 0.0f;
+			tr.endpos[0] = start[0] + 0.5f * (end[0] - start[0]);
+			tr.endpos[1] = start[1];
+			tr.endpos[2] = start[2];
 		}
 		return tr;
 	}
@@ -876,6 +894,85 @@ static void Test_PmoveRulesParity (void)
 	PM_SetRulesMask (PM_RULES_KPX_5A);
 	Pmove (&pm);
 	CHECK (pm.s.velocity[2] == -77);
+
+#if KINGPIN
+	/* 5f. sv_easy_ladders KPX-only gating: pitch=-10 climbs under easy ladders (<= -5)
+	 *     but stays stationary under stock ladders (<= -15). Non-KPX clients must get
+	 *     stock ladders; KPX clients (has_kpxopts / kpx_capable) and bots (NULL) get easy ladders. */
+	{
+		client_t cl_legacy, cl_kpx_opts, cl_kpx_cap;
+		memset (&cl_legacy, 0, sizeof(cl_legacy));
+		cl_legacy.protocol = PROTOCOL_ORIGINAL;
+		memset (&cl_kpx_opts, 0, sizeof(cl_kpx_opts));
+		cl_kpx_opts.protocol = PROTOCOL_ORIGINAL;
+		cl_kpx_opts.has_kpxopts = true;
+		memset (&cl_kpx_cap, 0, sizeof(cl_kpx_cap));
+		cl_kpx_cap.protocol = PROTOCOL_ORIGINAL;
+		cl_kpx_cap.kpx_capable = true;
+
+		g_pm_ladder_test = 1;
+		PM_SetRulesMask (PM_RULES_KPDED2_DEFAULT);
+
+		/* Non-KPX client: pitch=-10 does NOT climb */
+		memset (&pm, 0, sizeof(pm));
+		pm.trace = PM_TestTrace;
+		pm.pointcontents = PM_TestPointContents;
+		pm.s.pm_type = PM_NORMAL;
+		pm.s.origin[2] = 800; /* airborne at z=100 */
+		pm.s.gravity = 0;
+		pm.cmd.msec = 100;
+		pm.cmd.forwardmove = 300;
+		pm.cmd.angles[PITCH] = ANGLE2SHORT (-10.0f);
+		sv_thinking_client = &cl_legacy;
+		Pmove (&pm);
+		CHECK (pm.s.velocity[2] == 0);
+
+		/* KPX client (has_kpxopts): pitch=-10 climbs upward toward 200 u/s */
+		memset (&pm, 0, sizeof(pm));
+		pm.trace = PM_TestTrace;
+		pm.pointcontents = PM_TestPointContents;
+		pm.s.pm_type = PM_NORMAL;
+		pm.s.origin[2] = 800;
+		pm.s.gravity = 0;
+		pm.cmd.msec = 100;
+		pm.cmd.forwardmove = 300;
+		pm.cmd.angles[PITCH] = ANGLE2SHORT (-10.0f);
+		sv_thinking_client = &cl_kpx_opts;
+		Pmove (&pm);
+		CHECK (pm.s.velocity[2] > 800);
+
+		/* KPX client (kpx_capable): pitch=-10 climbs upward */
+		memset (&pm, 0, sizeof(pm));
+		pm.trace = PM_TestTrace;
+		pm.pointcontents = PM_TestPointContents;
+		pm.s.pm_type = PM_NORMAL;
+		pm.s.origin[2] = 800;
+		pm.s.gravity = 0;
+		pm.cmd.msec = 100;
+		pm.cmd.forwardmove = 300;
+		pm.cmd.angles[PITCH] = ANGLE2SHORT (-10.0f);
+		sv_thinking_client = &cl_kpx_cap;
+		Pmove (&pm);
+		CHECK (pm.s.velocity[2] > 800);
+
+		/* Bot / NULL thinking client: keeps easy ladders */
+		memset (&pm, 0, sizeof(pm));
+		pm.trace = PM_TestTrace;
+		pm.pointcontents = PM_TestPointContents;
+		pm.s.pm_type = PM_NORMAL;
+		pm.s.origin[2] = 800;
+		pm.s.gravity = 0;
+		pm.cmd.msec = 100;
+		pm.cmd.forwardmove = 300;
+		pm.cmd.angles[PITCH] = ANGLE2SHORT (-10.0f);
+		sv_thinking_client = NULL;
+		Pmove (&pm);
+		CHECK (pm.s.velocity[2] > 800);
+
+		g_pm_ladder_test = 0;
+		sv_thinking_client = NULL;
+	}
+#endif
 
 	PM_SetRulesMask (saved_mask);
 }

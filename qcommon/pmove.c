@@ -58,7 +58,19 @@ static qboolean PM_EasyLaddersEnabled (void)
 	static cvar_t *cv_easy_ladders = NULL;
 	if (!cv_easy_ladders)
 		cv_easy_ladders = Cvar_Get ("sv_easy_ladders", "1", 0);
-	return (cv_easy_ladders && cv_easy_ladders->value != 0.0f) ? true : false;
+	if (!cv_easy_ladders || cv_easy_ladders->value == 0.0f)
+		return false;
+#if KINGPIN
+	/* Restrict server-side easy ladders to KPX clients (which mirror sv_easy_ladders
+	 * in client pmove) and bots (sv_thinking_client == NULL) so non-KPX clients stay
+	 * on exact stock ladder physics with zero client/server prediction drift. */
+	if (sv_thinking_client
+		&& !sv_thinking_client->has_kpxopts
+		&& !sv_thinking_client->kpx_capable
+		&& sv_thinking_client->protocol != PROTOCOL_KPX)
+		return false;
+#endif
+	return true;
 }
 
 static pmove_new_t		*pm;
