@@ -22,7 +22,62 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "server.h"
 #include "sv_kpnp_bridge.h"
 
+#ifdef KPX_HAS_ZSTD
+#include <zstd.h>
+#endif
+
 #if KINGPIN
+#ifdef KPX_HAS_ZSTD
+/* Wave 2 C1a: whole-SNAP Zstd compression (opcode 27: svc_zsnap). */
+static ZSTD_CCtx *s_zsnap_cctx = NULL;
+
+static qboolean CompressZsnap (const byte *in, int inlen, sizebuf_t *out, int dict_id)
+{
+	size_t	max_out, csize;
+	int		avail;
+	int		level;
+
+	if (!in || !out || inlen < 64 || inlen > 65535)
+		return false;
+
+	avail = out->maxsize - out->cursize;
+	if (avail <= 7 + 16)
+		return false;
+
+	if (!s_zsnap_cctx)
+	{
+		s_zsnap_cctx = ZSTD_createCCtx ();
+		if (!s_zsnap_cctx)
+			return false;
+	}
+
+	level = (sv_compress && sv_compress->intvalue >= 1 && sv_compress->intvalue <= 3)
+		? sv_compress->intvalue : 1;
+
+	max_out = (size_t)(avail - 7);
+	if (max_out > 65500u)
+		max_out = 65500u;
+
+	/* Without an embedded static dictionary blob, fall back cleanly to raw Zstd (dict_id = 0). */
+	dict_id = 0;
+	csize = ZSTD_compressCCtx (s_zsnap_cctx, out->data + out->cursize + 7, max_out, in, (size_t)inlen, level);
+	if (ZSTD_isError (csize) || csize == 0 || csize > 65500u)
+		return false;
+	if ((int)(7u + csize) >= inlen - 16)
+		return false;
+	if (out->cursize + 7 + (int)csize > out->maxsize)
+		return false;
+
+	SZ_WriteByte (out, svc_zsnap);
+	SZ_WriteShort (out, (int)csize);
+	SZ_WriteShort (out, inlen);
+	SZ_WriteByte (out, dict_id);
+	SZ_WriteByte (out, 0);
+	out->cursize += (int)csize;
+	return true;
+}
+#endif
+
 // MH: compress a buffer into a svc_cpacket message
 qboolean CompressBuffer(byte *in, int inlen, sizebuf_t *out, qboolean multi)
 {
@@ -950,30 +1005,29 @@ void SV_CheckKPXOptionsSync (void)
 {
 	static char		s_last_vals[KPX_SYNC_OPT_MAX][32];
 	static cvar_t	*s_opt_cvars[KPX_SYNC_OPT_MAX];
+	static byte		s_opt_looked_up[KPX_SYNC_OPT_MAX];
 	static int		s_last_spawncount = -1;
-	int				i, j, len, opt_count;
+	static int		s_last_rescan_frame = -1;
+	static qboolean	s_opt_inited = false;
+	int				i, j, len, opt_count, sfps;
 	char			line[280];
 	qboolean		any_changed = false;
 	qboolean		have_kpx_client = false;
+	qboolean		do_rescan = false;
 
 	if (sv.state != ss_game)
 		return;
 
-	opt_count = SV_KPXSyncOptCount ();
-	if (opt_count > KPX_SYNC_OPT_MAX)
-		opt_count = KPX_SYNC_OPT_MAX;
-
 	if (s_last_spawncount != svs.spawncount)
 	{
 		s_last_spawncount = svs.spawncount;
-		for (i = 0; i < opt_count; i++)
-		{
-			s_opt_cvars[i] = Cvar_FindVar (SV_KPXSyncOptName (i));
-			SV_GetKPXOptionValue (SV_KPXSyncOptDefault (i), s_opt_cvars[i], s_last_vals[i], sizeof(s_last_vals[i]));
-		}
-		return;
+		s_opt_inited = false;
+		s_last_rescan_frame = -1;
+		memset (s_opt_cvars, 0, sizeof(s_opt_cvars));
+		memset (s_opt_looked_up, 0, sizeof(s_opt_looked_up));
 	}
 
+	/* Wave 2 Part 1: early-out immediately when zero KPX clients are spawned */
 	for (j = 0; j < maxclients->intvalue; j++)
 	{
 		if (svs.clients[j].state == cs_spawned && svs.clients[j].has_kpxopts)
@@ -981,6 +1035,32 @@ void SV_CheckKPXOptionsSync (void)
 			have_kpx_client = true;
 			break;
 		}
+	}
+	if (!have_kpx_client)
+		return;
+
+	opt_count = SV_KPXSyncOptCount ();
+	if (opt_count > KPX_SYNC_OPT_MAX)
+		opt_count = KPX_SYNC_OPT_MAX;
+
+	if (!s_opt_inited)
+	{
+		for (i = 0; i < opt_count; i++)
+		{
+			s_opt_cvars[i] = Cvar_FindVar (SV_KPXSyncOptName (i));
+			s_opt_looked_up[i] = 1;
+			SV_GetKPXOptionValue (SV_KPXSyncOptDefault (i), s_opt_cvars[i], s_last_vals[i], sizeof(s_last_vals[i]));
+		}
+		s_opt_inited = true;
+		s_last_rescan_frame = sv.framenum;
+		return;
+	}
+
+	sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
+	if (s_last_rescan_frame < 0 || (sv.framenum - s_last_rescan_frame) >= sfps)
+	{
+		do_rescan = true;
+		s_last_rescan_frame = sv.framenum;
 	}
 
 	strcpy (line, "\x7fp opts ");
@@ -992,8 +1072,12 @@ void SV_CheckKPXOptionsSync (void)
 		char		val[32], pair[96];
 		int			plen;
 
-		if (!s_opt_cvars[i])
+		/* Wave 2 Part 1: avoid 40 Hz Cvar_FindVar hash lookups on non-existent mod cvars */
+		if (!s_opt_cvars[i] && (!s_opt_looked_up[i] || do_rescan))
+		{
 			s_opt_cvars[i] = Cvar_FindVar (opt_name);
+			s_opt_looked_up[i] = 1;
+		}
 		SV_GetKPXOptionValue (SV_KPXSyncOptDefault (i), s_opt_cvars[i], val, sizeof(val));
 		if (strcmp (val, s_last_vals[i]) == 0)
 			continue;
@@ -1002,8 +1086,6 @@ void SV_CheckKPXOptionsSync (void)
 		if (!val[0])
 			continue;
 		any_changed = true;
-		if (!have_kpx_client)
-			continue;
 
 		Com_sprintf (pair, sizeof(pair), "%s=%s;", opt_name, val);
 		plen = (int)strlen (pair);
@@ -1023,7 +1105,7 @@ void SV_CheckKPXOptionsSync (void)
 		len += plen;
 	}
 
-	if (any_changed && have_kpx_client)
+	if (any_changed)
 	{
 		if (len > 8)
 		{
@@ -1061,12 +1143,42 @@ typedef struct {
 	char	icon[32];
 } sv_item_track_t;
 
-static sv_item_track_t	*s_itimer_slots = NULL;
-static int				s_itimer_cap = 0;
-static int				s_itimer_hi = 0;
-static int				s_itimer_spawncount = -1;
-static qboolean			s_itimer_dll_native = false;
-static qboolean			s_itimer_prev_on = false;
+typedef struct {
+	byte		checked;
+	byte		is_pickup;
+	byte		cat;
+	int			delay_ms;
+	const char	*icon;
+} sv_itimer_mcache_t;
+
+static sv_item_track_t		*s_itimer_slots = NULL;
+static int					s_itimer_cap = 0;
+static int					s_itimer_hi = 0;
+static int					s_itimer_spawncount = -1;
+static qboolean				s_itimer_dll_native = false;
+static qboolean				s_itimer_prev_on = false;
+static sv_itimer_mcache_t	*s_itimer_mcache = NULL;
+static int					s_itimer_mcache_cap = 0;
+static cvar_t				*s_itimer_cv_dm = NULL;
+static cvar_t				*s_itimer_cv_en = NULL;
+static int					s_itimer_cv_last_frame = -1;
+
+static qboolean SV_ItemTimers_EnsureModelCache (int max_models)
+{
+	sv_itimer_mcache_t *grown;
+	int newcap;
+
+	if (max_models <= s_itimer_mcache_cap && s_itimer_mcache)
+		return true;
+	newcap = (max_models < 256) ? 256 : ((max_models + 255) & ~255);
+	grown = (sv_itimer_mcache_t *)realloc (s_itimer_mcache, (size_t)newcap * sizeof(sv_itimer_mcache_t));
+	if (!grown)
+		return false;
+	memset (grown + s_itimer_mcache_cap, 0, (size_t)(newcap - s_itimer_mcache_cap) * sizeof(sv_itimer_mcache_t));
+	s_itimer_mcache = grown;
+	s_itimer_mcache_cap = newcap;
+	return true;
+}
 
 static qboolean SV_ItemTimers_EnsureCap (int need)
 {
@@ -1091,6 +1203,9 @@ void SV_ItemTimers_Purge (void)
 	s_itimer_slots = NULL;
 	s_itimer_cap = 0;
 	s_itimer_hi = 0;
+	free (s_itimer_mcache);
+	s_itimer_mcache = NULL;
+	s_itimer_mcache_cap = 0;
 }
 
 static void SV_ItemTimers_NoteDllNative (void)
@@ -1333,10 +1448,15 @@ void SV_ItemTimers_Reset (void)
 {
 	if (s_itimer_slots && s_itimer_hi > 0 && s_itimer_hi < s_itimer_cap)
 		memset (s_itimer_slots, 0, sizeof(s_itimer_slots[0]) * (size_t)(s_itimer_hi + 1));
+	if (s_itimer_mcache && s_itimer_mcache_cap > 0)
+		memset (s_itimer_mcache, 0, sizeof(s_itimer_mcache[0]) * (size_t)s_itimer_mcache_cap);
 	s_itimer_hi = 0;
 	s_itimer_spawncount = svs.spawncount;
 	s_itimer_dll_native = false;
 	s_itimer_prev_on = false;
+	s_itimer_cv_dm = Cvar_FindVar ("deathmatch");
+	s_itimer_cv_en = Cvar_FindVar ("sv_item_timers");
+	s_itimer_cv_last_frame = sv.framenum;
 }
 
 void SV_ItemTimers_SyncClient (client_t *cl)
@@ -1374,8 +1494,9 @@ void SV_ItemTimers_SyncClient (client_t *cl)
 
 void SV_ItemTimers_RunFrame (void)
 {
-	int			e, max_cl, max_e, cs_models, max_models, now_ms, new_hi;
+	int			e, j, max_cl, max_e, cs_models, max_models, now_ms, new_hi, sfps;
 	qboolean	timers_on;
+	qboolean	have_kpx_client;
 	char		cmd[128];
 
 	if (sv.state != ss_game || !ge || !ge->edicts || !sv.configstrings || !maxclients)
@@ -1384,10 +1505,22 @@ void SV_ItemTimers_RunFrame (void)
 		SV_ItemTimers_Reset ();
 	if (s_itimer_dll_native)
 		return;
-	if (Cvar_VariableValue ("deathmatch") == 0.0f)
+
+	sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
+	if ((!s_itimer_cv_dm || !s_itimer_cv_en)
+		&& (s_itimer_cv_last_frame < 0 || (sv.framenum - s_itimer_cv_last_frame) >= sfps))
+	{
+		if (!s_itimer_cv_dm)
+			s_itimer_cv_dm = Cvar_FindVar ("deathmatch");
+		if (!s_itimer_cv_en)
+			s_itimer_cv_en = Cvar_FindVar ("sv_item_timers");
+		s_itimer_cv_last_frame = sv.framenum;
+	}
+
+	if (!s_itimer_cv_dm || s_itimer_cv_dm->value == 0.0f)
 		return;
 
-	timers_on = (Cvar_VariableValue ("sv_item_timers") != 0.0f) ? true : false;
+	timers_on = (s_itimer_cv_en && s_itimer_cv_en->value != 0.0f) ? true : false;
 	if (timers_on != s_itimer_prev_on)
 	{
 		s_itimer_prev_on = timers_on;
@@ -1397,7 +1530,6 @@ void SV_ItemTimers_RunFrame (void)
 		}
 		else if (svs.clients)
 		{
-			int j;
 			max_cl = maxclients->intvalue;
 			for (j = 0; j < max_cl; j++)
 			{
@@ -1407,9 +1539,26 @@ void SV_ItemTimers_RunFrame (void)
 		}
 	}
 
+	/* Wave 2 Part 1: zero-cost early-out when disabled or zero KPX clients connected */
+	if (!timers_on || !svs.clients)
+		return;
+
 	max_cl = maxclients->intvalue;
 	if (max_cl < 0)
 		max_cl = 0;
+
+	have_kpx_client = false;
+	for (j = 0; j < max_cl; j++)
+	{
+		if (svs.clients[j].state == cs_spawned && SV_ClientAcceptsKPXPatch (&svs.clients[j]))
+		{
+			have_kpx_client = true;
+			break;
+		}
+	}
+	if (!have_kpx_client)
+		return;
+
 	max_e = ge->num_edicts;
 	if (max_e <= max_cl + 1)
 		return;
@@ -1419,13 +1568,16 @@ void SV_ItemTimers_RunFrame (void)
 
 	cs_models = sv.kpx_active ? (int)sv.kpx_caps.cs_models : CS_MODELS;
 	max_models = sv.kpx_active ? (int)sv.kpx_caps.max_models : MAX_MODELS;
+	if (!SV_ItemTimers_EnsureModelCache (max_models))
+		return;
+
 	now_ms = (int)sv.time;
 	new_hi = 0;
 
 	/* Cancel any tracked slots that fell beyond current ge->num_edicts */
 	for (e = max_e; e <= s_itimer_hi && e < s_itimer_cap; e++)
 	{
-		if (s_itimer_slots[e].state == 2 && timers_on)
+		if (s_itimer_slots[e].state == 2)
 		{
 			Com_sprintf (cmd, sizeof(cmd), "\x7Fp itmc %i\n", e);
 			SV_ItemTimers_SendAll (cmd);
@@ -1438,32 +1590,48 @@ void SV_ItemTimers_RunFrame (void)
 		edict_t			*ent = EDICT_NUM (e);
 		sv_item_track_t	*slot = &s_itimer_slots[e];
 		int				m = ent->s.modelindex;
-		int				cat, delay_ms;
-		const char		*icon = NULL;
+		qboolean		is_pickup = false;
 
 		if (ent->inuse && !(ent->svflags & SVF_NOCLIENT) && ent->solid == SOLID_TRIGGER
-			&& m > 1 && m < max_models
-			&& SV_ClassifyPickupModel (sv.configstrings[cs_models + m], &cat, &delay_ms, &icon))
+			&& m > 1 && m < max_models)
 		{
-			if (slot->state == 2 && timers_on)
+			sv_itimer_mcache_t *mc = &s_itimer_mcache[m];
+			if (!mc->checked)
 			{
-				Com_sprintf (cmd, sizeof(cmd), "\x7Fp itmc %i\n", e);
-				SV_ItemTimers_SendAll (cmd);
+				int cat = 0, delay_ms = 0;
+				const char *icon = NULL;
+				mc->checked = 1;
+				if (SV_ClassifyPickupModel (sv.configstrings[cs_models + m], &cat, &delay_ms, &icon))
+				{
+					mc->is_pickup = 1;
+					mc->cat = (byte)cat;
+					mc->delay_ms = delay_ms;
+					mc->icon = icon;
+				}
 			}
-			slot->state = 1;
-			slot->modelindex = (short)m;
-			slot->cat = (byte)cat;
-			slot->dur_ms = delay_ms;
-			if (icon && icon[0])
+			is_pickup = mc->is_pickup ? true : false;
+			if (is_pickup)
 			{
-				strncpy (slot->icon, icon, sizeof(slot->icon) - 1);
-				slot->icon[sizeof(slot->icon) - 1] = 0;
+				if (slot->state == 2)
+				{
+					Com_sprintf (cmd, sizeof(cmd), "\x7Fp itmc %i\n", e);
+					SV_ItemTimers_SendAll (cmd);
+				}
+				slot->state = 1;
+				slot->modelindex = (short)m;
+				slot->cat = mc->cat;
+				slot->dur_ms = mc->delay_ms;
+				if (mc->icon && mc->icon[0])
+				{
+					strncpy (slot->icon, mc->icon, sizeof(slot->icon) - 1);
+					slot->icon[sizeof(slot->icon) - 1] = 0;
+				}
+				else
+					slot->icon[0] = 0;
+				VectorCopy (ent->s.origin, slot->origin);
+				new_hi = e;
+				continue;
 			}
-			else
-				slot->icon[0] = 0;
-			VectorCopy (ent->s.origin, slot->origin);
-			new_hi = e;
-			continue;
 		}
 
 		if (slot->state == 1)
@@ -1474,18 +1642,15 @@ void SV_ItemTimers_RunFrame (void)
 				slot->state = 2;
 				slot->end_time_ms = now_ms + slot->dur_ms;
 				VectorCopy (ent->s.origin, slot->origin);
-				if (timers_on)
-				{
-					if (slot->icon[0])
-						Com_sprintf (cmd, sizeof(cmd), "\x7Fp itm %i %.1f %.1f %.1f %i %i %s\n",
-							e, slot->origin[0], slot->origin[1], slot->origin[2],
-							slot->dur_ms, (int)slot->cat, slot->icon);
-					else
-						Com_sprintf (cmd, sizeof(cmd), "\x7Fp itm %i %.1f %.1f %.1f %i %i\n",
-							e, slot->origin[0], slot->origin[1], slot->origin[2],
-							slot->dur_ms, (int)slot->cat);
-					SV_ItemTimers_SendAll (cmd);
-				}
+				if (slot->icon[0])
+					Com_sprintf (cmd, sizeof(cmd), "\x7Fp itm %i %.1f %.1f %.1f %i %i %s\n",
+						e, slot->origin[0], slot->origin[1], slot->origin[2],
+						slot->dur_ms, (int)slot->cat, slot->icon);
+				else
+					Com_sprintf (cmd, sizeof(cmd), "\x7Fp itm %i %.1f %.1f %.1f %i %i\n",
+						e, slot->origin[0], slot->origin[1], slot->origin[2],
+						slot->dur_ms, (int)slot->cat);
+				SV_ItemTimers_SendAll (cmd);
 				new_hi = e;
 			}
 			else
@@ -1498,11 +1663,8 @@ void SV_ItemTimers_RunFrame (void)
 			if (!ent->inuse || m != slot->modelindex || !(ent->svflags & SVF_NOCLIENT)
 				|| (slot->end_time_ms - now_ms) <= 0)
 			{
-				if (timers_on)
-				{
-					Com_sprintf (cmd, sizeof(cmd), "\x7Fp itmc %i\n", e);
-					SV_ItemTimers_SendAll (cmd);
-				}
+				Com_sprintf (cmd, sizeof(cmd), "\x7Fp itmc %i\n", e);
+				SV_ItemTimers_SendAll (cmd);
 				slot->state = 0;
 			}
 			else
@@ -2032,6 +2194,102 @@ donemsg:
 
 /*
 =======================
+Wave 2 Wire Contract Helpers: svc_hitconfirm (30), svc_cradar (29), A3.3 Tier-1 MTU Trim
+=======================
+*/
+void SV_SendHitConfirm (client_t *cl, byte flags, uint16 dmg, byte weapon_id)
+{
+#if KINGPIN
+	if (!cl || cl->state != cs_spawned || !(cl->kpxnet_active & KPXNET_HITCONF))
+		return;
+
+	MSG_BeginWriting (svc_hitconfirm);
+	MSG_WriteByte (flags);
+	MSG_WriteShort ((int)dmg);
+	MSG_WriteByte (weapon_id);
+	MSG_WriteByte (++cl->hitconf_seq);
+	SV_AddMessage (cl, false);
+#else
+	(void)cl;
+	(void)flags;
+	(void)dmg;
+	(void)weapon_id;
+#endif
+}
+
+void SV_SendBinaryCradar (client_t *cl, int16 yaw_q4, uint16 range_u, uint32 rflags, int blip_count, const byte *blips_7b)
+{
+#if KINGPIN
+	int i, nbytes;
+
+	if (!cl || cl->state != cs_spawned || !(cl->kpxnet_active & KPXNET_CRDR2))
+		return;
+
+	if (range_u == 0 || !blips_7b || blip_count < 0)
+		blip_count = 0;
+	if (blip_count > 48)
+		blip_count = 48;
+
+	MSG_BeginWriting (svc_cradar);
+	MSG_WriteShort (yaw_q4);
+	MSG_WriteShort ((int)range_u);
+	MSG_WriteLong ((int)rflags);
+	MSG_WriteByte (blip_count);
+	nbytes = blip_count * 7;
+	for (i = 0; i < nbytes; i++)
+		MSG_WriteByte (blips_7b[i]);
+	SV_AddMessage (cl, false);
+#else
+	(void)cl;
+	(void)yaw_q4;
+	(void)range_u;
+	(void)rflags;
+	(void)blip_count;
+	(void)blips_7b;
+#endif
+}
+
+static qboolean SV_TrimFrameToTier1 (client_t *client)
+{
+	int				framenum = sv.randomframe + sv.framenum / client->framediv;
+	client_frame_t	*cf = &client->frames[framenum & SV_ClientUpdateMask (client)];
+	uint32			entmask;
+	int				i, j;
+
+	if (!client->entities || client->num_entities == 0 || cf->num_entities <= 0)
+		return false;
+
+	entmask = client->num_entities - 1;
+	for (j = i = 0; i < cf->num_entities; i++)
+	{
+		entity_state_t *st = &client->entities[(cf->first_entity + i) & entmask];
+		qboolean keep = (st->number <= maxclients->intvalue)
+			|| (st->solid == 31)
+			|| (st->event != 0)
+#if KINGPIN
+			|| ((st->effects & (EF_ROCKET | EF_GRENADE | EF_FLAMETHROWER | EF_BLASTER)) != 0)
+			|| ((st->renderfx2 & RF2_FLAMETHROWER) != 0);
+#else
+			|| ((st->effects & (EF_ROCKET | EF_GRENADE | EF_BLASTER)) != 0);
+#endif
+		if (!keep)
+			continue;
+		if (i != j)
+			client->entities[(cf->first_entity + j) & entmask] = *st;
+		j++;
+	}
+
+	if (j == cf->num_entities)
+		return false;
+
+	client->next_entities -= (cf->num_entities - j);
+	client->invalid_entities += (cf->num_entities - j);
+	cf->num_entities = j;
+	return true;
+}
+
+/*
+=======================
 SV_SendClientDatagram
 =======================
 */
@@ -2125,6 +2383,7 @@ static qboolean SV_SendClientDatagram (client_t *client)
 		int			frame_buf_size = (client->protocol == PROTOCOL_KPX) ? (int)sizeof(kpx_frame_buf) : (int)sizeof(std_frame_buf);
 		sizebuf_t	frame;
 		qboolean	reduced = false;
+		qboolean	tier1_trimmed = false;
 
 		SV_BuildClientFrame (client);
 
@@ -2148,6 +2407,14 @@ retryframe:
 #if KINGPIN
 		if (!frame.overflowed)
 		{
+#ifdef KPX_HAS_ZSTD
+			/* Wave 2 C1a: whole-SNAP Zstd compression before legacy DEFLATE / MTU split */
+			if ((client->kpxnet_active & KPXNET_ZSNAP) && frame.cursize >= 64)
+			{
+				if (CompressZsnap (frame_buf, frame.cursize, &msg, client->kpxnet_dict_id))
+					goto doneframe;
+			}
+#endif
 			// MH: compress for patched clients if necessary
 			if (sv_compress->intvalue > 0 && client->compress)
 			{
@@ -2295,6 +2562,14 @@ recheck:
 				SZ_Clear(&frame);
 				goto retryframe;
 			}
+			/* Wave 2 A3.3: before dropping the whole frame on MTU overflow, strip non-Tier-1 props */
+			if (!tier1_trimmed && sv_ent_priority && sv_ent_priority->intvalue && SV_TrimFrameToTier1 (client))
+			{
+				tier1_trimmed = true;
+				reduced = true;
+				SZ_Clear(&frame);
+				goto retryframe;
+			}
 			Com_Printf("WARNING: Dropped frame for %s (exceeded %d bytes).\n", LOG_SERVER | LOG_WARNING, client->name, msg.maxsize);
 			reduced = false;
 		}
@@ -2316,6 +2591,119 @@ doneframe:
 	//first we check if we have enough room for even bothering - packetentities may have filled it up!
 	if (msg.cursize + 8 < msg.maxsize)
 	{
+#if KINGPIN
+		/* Wave 2 C1b: svc_evred (opcode 28) <= 64B selective unreliable-event redundancy under >=2% live S2C loss */
+		if (sv_event_redundancy && sv_event_redundancy->intvalue
+			&& (client->kpxnet_active & KPXNET_EVRED)
+			&& Netchan_GetLossPct64 (&client->netchan) >= 2
+			&& (msg.maxsize - msg.cursize) >= 64)
+		{
+			uint16	cur_id[SV_EVRED_SLOTS];
+			byte	cur_len[SV_EVRED_SLOTS];
+			byte	cur_data[SV_EVRED_SLOTS][32];
+			int		cur_cnt = 0;
+			int		cur_bytes = 0;
+			int		prev_start = client->evred_prev_count;
+			int		prev_take = 0;
+			int		prev_bytes = 0;
+			int		emit_cnt, k, p;
+
+			message = client->msgListStart;
+			for (;;)
+			{
+				qboolean elig = false;
+				last = message;
+				message = message->next;
+				if (!message)
+					break;
+				if (message->reliable || message->cursize < 3 || message->cursize > 32)
+					continue;
+
+				if (message->data[0] == svc_hitconfirm
+					|| message->data[0] == svc_sound
+					|| message->data[0] == svc_muzzleflash
+					|| message->data[0] == svc_muzzleflash2
+					|| message->data[0] == svc_muzzleflash3)
+				{
+					elig = true;
+				}
+				else if (message->data[0] == svc_temp_entity)
+				{
+					byte te = message->data[1];
+					if (te != TE_SPLASH && te != TE_SURFACE_SPRITE_ENTITY
+						&& (te != TE_BLOOD || (client->lastcmd.buttons & BUTTON_ATTACK)))
+						elig = true;
+				}
+
+				if (!elig)
+					continue;
+				if (cur_cnt >= SV_EVRED_SLOTS || (4 + cur_bytes + 2 + message->cursize) > 64)
+					continue;
+
+				cur_id[cur_cnt] = ++client->evred_next_id;
+				cur_len[cur_cnt] = (byte)message->cursize;
+				memcpy (cur_data[cur_cnt], message->data, (size_t)message->cursize);
+				cur_bytes += 2 + message->cursize;
+				cur_cnt++;
+
+				/* Omit naked copy so event carries one unambiguous monotonic event_id (0% double sounds) */
+				message = SV_DeleteMessage (client, message, last);
+			}
+
+			for (p = client->evred_prev_count - 1; p >= 0; p--)
+			{
+				int need = 2 + (int)client->evred_prev[p].len;
+				uint16 newest_id = (cur_cnt > 0)
+					? cur_id[cur_cnt - 1]
+					: client->evred_prev[client->evred_prev_count - 1].id;
+				if (prev_take >= (SV_EVRED_SLOTS - cur_cnt))
+					break;
+				if (4 + cur_bytes + prev_bytes + need > 64)
+					break;
+				if ((uint16)(newest_id - client->evred_prev[p].id) > 255u)
+					break;
+				prev_bytes += need;
+				prev_take++;
+				prev_start = p;
+			}
+
+			emit_cnt = prev_take + cur_cnt;
+			if (emit_cnt > 0 && msg.cursize + 4 + cur_bytes + prev_bytes <= msg.maxsize)
+			{
+				uint16 base_id = (prev_take > 0) ? client->evred_prev[prev_start].id : cur_id[0];
+				SZ_WriteByte (&msg, svc_evred);
+				SZ_WriteByte (&msg, emit_cnt);
+				SZ_WriteShort (&msg, (int)base_id);
+				for (k = prev_start; k < client->evred_prev_count; k++)
+				{
+					SZ_WriteByte (&msg, (byte)((client->evred_prev[k].id - base_id) & 0xFFu));
+					SZ_WriteByte (&msg, client->evred_prev[k].len);
+					SZ_Write (&msg, client->evred_prev[k].data, client->evred_prev[k].len);
+				}
+				for (k = 0; k < cur_cnt; k++)
+				{
+					SZ_WriteByte (&msg, (byte)((cur_id[k] - base_id) & 0xFFu));
+					SZ_WriteByte (&msg, cur_len[k]);
+					SZ_Write (&msg, cur_data[k], cur_len[k]);
+				}
+			}
+
+			client->evred_prev_count = cur_cnt;
+			for (k = 0; k < cur_cnt; k++)
+			{
+				client->evred_prev[k].id = cur_id[k];
+				client->evred_prev[k].len = cur_len[k];
+				memcpy (client->evred_prev[k].data, cur_data[k], cur_len[k]);
+			}
+		}
+		else if (!sv_event_redundancy || !sv_event_redundancy->intvalue
+			|| !(client->kpxnet_active & KPXNET_EVRED)
+			|| Netchan_GetLossPct64 (&client->netchan) < 2)
+		{
+			client->evred_prev_count = 0;
+		}
+#endif
+
 		message = client->msgListStart;
 		for (;;)
 		{
@@ -2331,11 +2719,16 @@ doneframe:
 				{
 					//don't include trivial in this part
 #if KINGPIN
-					if (message->data[1] == TE_BLOOD || message->data[1] == TE_SPLASH || message->data[1] == TE_SURFACE_SPRITE_ENTITY)
+					if (message->data[1] == TE_SPLASH || message->data[1] == TE_SURFACE_SPRITE_ENTITY)
+						continue;
+					/* Wave 2 A3.3: keep attacker TE_BLOOD hit feedback in Pass 1 while firing */
+					if (message->data[1] == TE_BLOOD
+						&& !(sv_ent_priority && sv_ent_priority->intvalue && (client->lastcmd.buttons & BUTTON_ATTACK)))
+						continue;
 #else
 					if (message->data[1] == TE_BLOOD || message->data[1] == TE_SPLASH)
-#endif
 						continue;
+#endif
 
 					//drop some semi-useless repeated effects
 #if KINGPIN
@@ -2354,8 +2747,8 @@ doneframe:
 				{
 				}
 #if KINGPIN
-				// MH: svc_muzzleflash3 too
-				else if (message->data[0] == svc_muzzleflash3)
+				// MH: svc_muzzleflash3 + Wave 2 priority cues (svc_hitconfirm, svc_cradar)
+				else if (message->data[0] == svc_muzzleflash3 || message->data[0] == svc_hitconfirm || message->data[0] == svc_cradar)
 				{
 				}
 #endif
@@ -2487,6 +2880,12 @@ doneframe:
 			int allowed = client->rate / client->message_total - 1;
 			client->netchan.packetdup = allowed > 0 ? allowed : 0;
 		}
+		/* Wave 2 A2+C1b synergy: when KPX client already has EVRED (event redundancy) + RING64 (1.6s delta history),
+		 * avoid stacking 2x full-snapshot packetdup below 8% loss (keeps reliable dups at >=2% without bloating 15KB/s links!) */
+		client->netchan.dup_reliable_only =
+			(sv_event_redundancy && sv_event_redundancy->intvalue
+			&& (client->kpxnet_active & KPXNET_EVRED)
+			&& (client->kpxnet_active & KPXNET_RING64)) ? true : false;
 
 		// send the datagram
 		ret = Netchan_Transmit (&client->netchan, msg.cursize, msg.data);
@@ -2502,13 +2901,124 @@ doneframe:
 		client->netchan.packetdup = packetdup;
 	}
 
-	// debit wall-clock token bucket and update rolling 1-second byte rate
-	SV_RateBucket_Debit (client, msg.cursize, Sys_Microseconds ());
+	// debit wall-clock token bucket honestly for actual wire bytes transmitted (incl. dups)
+	{
+		int wire_bytes = client->netchan.last_tx_wire_bytes > 0 ? client->netchan.last_tx_wire_bytes : msg.cursize;
+		SV_RateBucket_Debit (client, wire_bytes, Sys_Microseconds ());
+	}
 
 	// keep legacy slot updated for diagnostics
 	client->message_size[sv.framenum % RATE_MESSAGES] = msg.cursize;
 
 	return true;
+}
+
+/*
+=======================
+SV_PumpDeferredDups
+
+Wave 2 A2: fire temporally spaced deferred duplicate packets once their target
+inter-packet spacing (min(35 ms, s2c_tick/2)) elapses, and honestly debit the
+client's rate bucket. Returns minimum remaining microseconds until the next
+pending deferred duplicate (0 if none pending).
+=======================
+*/
+int64 SV_PumpDeferredDups (int64 now_us)
+{
+	int			i;
+	client_t	*c;
+	int64		min_rem = 0;
+
+	if (!netchan_has_deferred_dup || !svs.clients || !maxclients)
+		return 0;
+
+	for (i = 0, c = svs.clients; i < maxclients->intvalue; i++, c++)
+	{
+		if (c->state <= cs_zombie || c->protocol == PROTOCOL_KPNP)
+			continue;
+		if (!c->netchan.dup_deferred_pending)
+			continue;
+
+		{
+			int sent = Netchan_PumpDeferredDup (&c->netchan, now_us);
+			if (sent > 0)
+			{
+				SV_RateBucket_Debit (c, sent, now_us);
+			}
+			else if (c->netchan.dup_deferred_pending)
+			{
+				int64 rem = c->netchan.dup_deferred_send_us - now_us;
+				if (rem < 500LL)
+					rem = 500LL;
+				if (min_rem == 0 || rem < min_rem)
+					min_rem = rem;
+			}
+		}
+	}
+	if (min_rem == 0)
+		netchan_has_deferred_dup = false;
+	return min_rem;
+}
+
+/*
+=======================
+SV_RateDropFlushReliable
+
+Wave 2 A3.6: when SV_RateDrop suppresses an unreliable snapshot, purge stale
+unreliable events (preventing backlog buildup) and still transmit any pending
+reliable control/chat/scoreboard payload so reliable streams never stall.
+=======================
+*/
+static void SV_RateDropFlushReliable (client_t *c)
+{
+	messagelist_t	*message, *last;
+	qboolean		need_reliable = false;
+
+	if (!c || !c->msgListStart)
+		return;
+
+	message = c->msgListStart;
+	for (;;)
+	{
+		last = message;
+		message = message->next;
+		if (!message)
+			break;
+
+		if (message->reliable)
+		{
+			need_reliable = true;
+		}
+		else if (message->data[0] != svc_stufftext)
+		{
+			if (message->data[0] == svc_layout)
+				c->layout[0] = 0;
+			message = SV_DeleteMessage (c, message, last);
+		}
+	}
+
+	if (c->netchan.message.cursize > 0)
+		need_reliable = true;
+	if (c->netchan.reliable_length > 0
+		&& c->netchan.incoming_acknowledged > c->netchan.last_reliable_sequence
+		&& c->netchan.incoming_reliable_acknowledged != c->netchan.reliable_sequence)
+		need_reliable = true;
+
+	if (need_reliable)
+	{
+		int ret;
+		SV_WriteReliableMessages (c, c->netchan.message.buffsize);
+		ret = Netchan_Transmit (&c->netchan, 0, NULL);
+		if (ret == -1)
+		{
+			SV_KickClient (c, "connection reset by peer", NULL);
+			SV_CleanClient (c);
+			c->state = cs_free;
+			return;
+		}
+		if (c->netchan.last_tx_wire_bytes > 0)
+			SV_RateBucket_Debit (c, c->netchan.last_tx_wire_bytes, Sys_Microseconds ());
+	}
 }
 
 
@@ -2618,12 +3128,14 @@ static void SV_SetClientEntityEvents (client_t *cl, const int *event_ents, const
 	}
 }
 
+int sv_active_dlcache_clients = 0;
+
 void SV_PumpReadyDownloads (void)
 {
 	int			i;
 	client_t	*c;
 
-	if (!svs.clients || !maxclients)
+	if (sv_active_dlcache_clients <= 0 || !svs.clients || !maxclients)
 		return;
 
 	for (i = 0, c = svs.clients; i < maxclients->intvalue; i++, c++)
@@ -2744,7 +3256,11 @@ void SV_SendClientMessages (void)
 		{
 			// don't overrun bandwidth
 			if (SV_RateDrop (c))
+			{
+				if (sv_ratedrop_reliable && sv_ratedrop_reliable->intvalue)
+					SV_RateDropFlushReliable (c);
 				continue;
+			}
 
 			SV_SendClientDatagram (c);
 		}

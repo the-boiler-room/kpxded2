@@ -72,6 +72,8 @@ cvar_t	*sv_fps = &cvar_sv_fps_val;
 cvar_t	*sv_antilag = &cvar_sv_antilag_val;
 cvar_t	*developer = &cvar_developer_val;
 
+int64 Sys_Microseconds (void) { return (int64)svs.realtime * 1000LL; }
+
 static void InitStubCvars (void)
 {
 	cvar_pool_used = 0;
@@ -268,9 +270,9 @@ static void Test_MdxScopeAndMovingBmodels (void)
 	ge = &gexp;
 
 	AntiLagExt_Init ();
-	CHECK (sv_antilag_maxms != NULL && sv_antilag_maxms->intvalue == 250);
+	CHECK (sv_antilag_maxms != NULL && sv_antilag_maxms->intvalue == 300);
 	CHECK (sv_antilag_cover_grace_ms != NULL && sv_antilag_cover_grace_ms->intvalue == 0);
-	CHECK (AntiLagExt_EffectiveLimitMs () == 250);
+	CHECK (AntiLagExt_EffectiveLimitMs () == 300);
 
 	for (i = 0; i < 4; i++)
 	{
@@ -431,11 +433,11 @@ static void Test_MdxScopeAndMovingBmodels (void)
 	CHECK (sv.antilag_lastclient == 1);
 	CHECK (NearF (sv.antilag_lastdelta[0], 40.0f, 0.1f));
 
-	/* Verify sv_antilag_maxms=250 fair ceiling clamps a 400ms rewind request to 250ms (t=3750 -> tick 150) */
+	/* Verify Wave 2 A1 sv_antilag_maxms=300 + 25ms (1-tick interp) = 325ms fair ceiling clamps a 400ms rewind request to 325ms (t=3675 -> tick 147) */
 	clients[0].antilag_time = 3600;
 	CHECK (AntiLagExt_BeginFireScope (&edicts[1], false));
-	CHECK (AntiLagExt_ScopeRewindMs () == 250);
-	CHECK (NearF (edicts[2].s.origin[0], 1500.0f, 0.1f));
+	CHECK (AntiLagExt_ScopeRewindMs () == 325);
+	CHECK (NearF (edicts[2].s.origin[0], 1470.0f, 0.1f));
 	/* Victim 2 teleported at tick 156 -> hidden at t=3750! */
 	{
 		const antilag_virtual_t *sv2 = AntiLagExt_GetScopeClient (2);

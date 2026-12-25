@@ -462,7 +462,9 @@ static void NET_PlatformCloseSocket (netsrc_t sock)
 	}
 }
 
-static qboolean NET_PlatformSleepUs (int64 usec)
+static int64 net_armed_deadline_us = 0;
+
+qboolean NET_PlatformSleepUs (int64 usec)
 {
 	HANDLE handles[4];
 	int sock_map[4];
@@ -473,7 +475,6 @@ static qboolean NET_PlatformSleepUs (int64 usec)
 	DWORD r;
 	qboolean use_timer = false;
 	qboolean woke_by_io = false;
-	int i;
 
 	if (net_sock_events[NS_SERVER])
 	{
@@ -515,11 +516,18 @@ static qboolean NET_PlatformSleepUs (int64 usec)
 
 	if (net_wait_timer && usec < 3600LL * 1000000LL)
 	{
-		LARGE_INTEGER due;
-		due.QuadPart = -(usec * 10LL);
-		if (due.QuadPart >= 0)
-			due.QuadPart = -1;
-		if (SetWaitableTimer (net_wait_timer, &due, 0, NULL, NULL, FALSE))
+		/* Wave 2 (#186 Win32 28.1 Mcycles/s fix): keep ONE persistent auto-reset waitable timer
+		 * armed across early socket wakes (~1,250/s) instead of SetWaitableTimer + CancelWaitableTimer
+		 * on every packet arrival. Only re-arm when timer fired, deadline moved earlier by >250us,
+		 * or advanced to a new tick (>1000us). */
+		int64 now_us = Sys_Microseconds ();
+		int64 target_us = now_us + usec;
+		qboolean need_arm = (!net_armed_deadline_us
+			|| now_us >= net_armed_deadline_us
+			|| target_us + 200LL < net_armed_deadline_us
+			|| target_us > net_armed_deadline_us + 1000LL) ? true : false;
+
+		if (!need_arm)
 		{
 			timer_idx = nhandles;
 			sock_map[nhandles] = -1;
@@ -527,6 +535,31 @@ static qboolean NET_PlatformSleepUs (int64 usec)
 			use_timer = true;
 			wait_ms = INFINITE;
 		}
+		else
+		{
+			LARGE_INTEGER due;
+			due.QuadPart = -(usec * 10LL);
+			if (due.QuadPart >= 0)
+				due.QuadPart = -1;
+			if (SetWaitableTimer (net_wait_timer, &due, 0, NULL, NULL, FALSE))
+			{
+				net_armed_deadline_us = target_us;
+				timer_idx = nhandles;
+				sock_map[nhandles] = -1;
+				handles[nhandles++] = net_wait_timer;
+				use_timer = true;
+				wait_ms = INFINITE;
+			}
+			else
+			{
+				net_armed_deadline_us = 0;
+			}
+		}
+	}
+	else if (net_wait_timer && net_armed_deadline_us)
+	{
+		CancelWaitableTimer (net_wait_timer);
+		net_armed_deadline_us = 0;
 	}
 
 	if (!use_timer)
@@ -540,32 +573,27 @@ static qboolean NET_PlatformSleepUs (int64 usec)
 
 	r = WaitForMultipleObjects (nhandles, handles, FALSE, wait_ms);
 
-	if (use_timer)
-		CancelWaitableTimer (net_wait_timer);
-
-	/*
-	 * Reset signaled WSAEVENTs via WSAEnumNetworkEvents; SV_ReadPackets will
-	 * immediately drain both NS_SERVER and NS_SERVER_GS until WSAEWOULDBLOCK
-	 * to re-arm FD_READ on both sockets.
-	 */
-	for (i = 0; i < (int)nhandles; i++)
+	if (use_timer && r == WAIT_OBJECT_0 + timer_idx)
 	{
-		int s = sock_map[i];
+		/* Synchronization waitable timer auto-resets on wake; clear tracked deadline */
+		net_armed_deadline_us = 0;
+	}
+	else if (r < WAIT_OBJECT_0 + nhandles)
+	{
+		DWORD idx = r - WAIT_OBJECT_0;
+		int s = sock_map[idx];
 		if (s >= 0 && ip_sockets[s] && net_sock_events[s])
 		{
-			if ((r == WAIT_OBJECT_0 + (DWORD)i) || (WaitForSingleObject (net_sock_events[s], 0) == WAIT_OBJECT_0))
-			{
-				WSANETWORKEVENTS ne;
-				WSAEnumNetworkEvents (ip_sockets[s], net_sock_events[s], &ne);
-				woke_by_io = true;
-			}
+			WSANETWORKEVENTS ne;
+			WSAEnumNetworkEvents (ip_sockets[s], net_sock_events[s], &ne);
+			woke_by_io = true;
+		}
+		else if (idx == wake_idx)
+		{
+			woke_by_io = true;
 		}
 	}
 
-	if (wake_idx != (DWORD)-1 && r == WAIT_OBJECT_0 + wake_idx)
-		woke_by_io = true;
-
-	(void)timer_idx;
 	return woke_by_io;
 }
 
@@ -636,6 +664,7 @@ void	NET_Shutdown (void)
 		CloseHandle (net_wait_timer);
 		net_wait_timer = NULL;
 	}
+	net_armed_deadline_us = 0;
 	if (net_wake_event)
 	{
 		CloseHandle (net_wake_event);

@@ -48,8 +48,9 @@ void AntiLagExt_ResetAll (void);
 void AntiLagExt_PurgeTransient (void);
 void AntiLagExt_Update (void);
 
-/* Fair rewind ceiling in ms (honors sv_antilag_maxms default 250, falls back to sv_antilag) */
+/* Fair rewind ceiling in ms (default 300 RTT-above-interp; honors sv_antilag_maxms) */
 int AntiLagExt_EffectiveLimitMs (void);
+int AntiLagExt_EffectiveLimitForClient (const client_t *cl);
 
 /* Explicit weapon-fire scope for GMF_KPX_ANTILAG_SCOPE (holds rewound pose for MDX_HitCheck,
  * restores exact live pose before T_Damage / death linkentity). */

@@ -68,6 +68,7 @@ cvar_t	*maxclients = &s_maxcl_cvar;
 cvar_t	*sv_fps = &s_svfps_cvar;
 cvar_t	*sv_gamedebug = &s_zero_cvar;
 cvar_t	*nostdin = &s_zero_cvar;
+cvar_t	*sv_packetdup_adaptive = &s_zero_cvar;
 
 extern sizebuf_t msgbuff;
 extern byte message_buff[0x10000];
@@ -908,15 +909,17 @@ static void test_gamemap_p32_p33_transitions (void)
 		"P32->P32 transition allowed");
 	SV_EnsureClientBuffers (&cl);
 	CHECK (cl.protocol == PROTOCOL_ORIGINAL && cl.codec->id == SV_CODEC_KPX1_P32, "P32->P32 stays KPX1 P32");
-	CHECK (cl.num_entities == UPDATE_BACKUP * 64 && cl.lastlines == cl.entities + cl.num_entities,
-		"P32 initial ring = UPDATE_BACKUP*64 and lastlines at tail");
+	CHECK (cl.num_entities == UPDATE_BACKUP * 256 && cl.lastlines == cl.entities + cl.num_entities,
+		"KPX P32 Wave 2 A3.1 ring = UPDATE_BACKUP*256 (4096) and lastlines at tail");
 	CHECK (cl.entity_state_count == MAX_EDICTS, "P32 entity_state_count == 2048");
 
-	/* Flip has_varfps -> SV_EnsureClientBuffers resizes ring cleanly */
+	/* Flip KPXNET_RING64 -> SV_EnsureClientBuffers resizes ring to 8192 cleanly */
 	cl.has_varfps = true;
+	cl.kpxnet_active = KPXNET_RING64;
 	SV_EnsureClientBuffers (&cl);
-	CHECK (cl.num_entities == UPDATE_BACKUP * 128 && cl.lastlines == cl.entities + cl.num_entities,
-		"P32 has_varfps resizes ring to UPDATE_BACKUP*128 cleanly");
+	CHECK (cl.num_entities == KPX_UPDATE_BACKUP_MAX * 128 && cl.lastlines == cl.entities + cl.num_entities,
+		"KPX P32 RING64 resizes ring to KPX_UPDATE_BACKUP_MAX*128 (8192) cleanly");
+	cl.kpxnet_active = 0;
 
 	/* ---- 10b. P32 -> P33 Rejection for non-Full-KPX client (has_kpxopts=1, kpx_capable=0) ---- */
 	memset (&cl_modonline, 0, sizeof(cl_modonline));

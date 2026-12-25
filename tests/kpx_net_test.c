@@ -51,6 +51,7 @@ cvar_t *maxclients = &s_maxcl_cvar;
 cvar_t *sv_fps = &s_svfps_cvar;
 cvar_t *sv_gamedebug = &s_zero_cvar;
 cvar_t *nostdin = &s_zero_cvar;
+cvar_t *sv_packetdup_adaptive = &s_zero_cvar;
 client_t *sv_thinking_client = NULL;
 server_static_t svs;
 

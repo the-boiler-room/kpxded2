@@ -2816,7 +2816,7 @@ static void SV_ServerRecordStart (const char *demoname, qboolean is_auto)
 			Com_Printf ("ERROR: couldn't open.\n", LOG_GENERAL);
 		return;
 	}
-	setvbuf (svs.demofile, NULL, _IOFBF, 65536);
+	setvbuf (svs.demofile, NULL, _IOFBF, 262144);
 
 	sv_autorecord_active = is_auto;
 	Com_Printf ("%srecording to %s.\n", LOG_GENERAL, is_auto ? "Auto-server" : "", name);

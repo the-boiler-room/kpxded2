@@ -327,6 +327,17 @@ PROTOCOL
 #define	UPDATE_BACKUP	16	// copies of entity_state_t to keep buffered
 							// must be power of two
 #define	UPDATE_MASK		(UPDATE_BACKUP-1)
+#define	KPX_UPDATE_BACKUP_MAX	64
+
+/* Wave 2 KPX <-> KPXDED2 negotiated wire capabilities (kpxnet=<hex_mask>) */
+#define	KPXNET_RING64		0x01u
+#define	KPXNET_MCMD			0x02u
+#define	KPXNET_SUBTICK		0x04u
+#define	KPXNET_ZSNAP		0x08u
+#define	KPXNET_EVRED		0x10u
+#define	KPXNET_CRDR2		0x20u
+#define	KPXNET_HITCONF		0x40u
+#define	KPXNET_CLKDIL		0x80u
 
 #define NET_NONE		0
 #define NET_CLIENT		1
@@ -373,6 +384,10 @@ enum svc_ops_e
 	svc_pushdownload,
 	svc_cpacket,				// MH: compressed packet for patched clients
 	svc_xdownload,				// MH: download packet for patched clients
+	svc_zsnap,					// KPX Wave 2 (27): whole-SNAP Zstd compressed frame
+	svc_evred,					// KPX Wave 2 (28): <=64B selective unreliable-event redundancy
+	svc_cradar,					// KPX Wave 2 (29): compact binary Crash radar
+	svc_hitconfirm,				// KPX Wave 2 (30): guaranteed 6B attacker hit confirmation
 #else
 	// these ops are known to the game dll
 	svc_muzzleflash,
@@ -441,7 +456,8 @@ enum clc_ops_e
 	clc_userinfo,			// [[userinfo string]
 	clc_stringcmd,			// [string] message
 	clc_setting,			// [setting][value] R1Q2 settings support.
-	clc_multimoves
+	clc_multimoves,
+	clc_move_ext			// KPX Wave 2 (7): bundled multi-cmd + interp_bias + optional sub-tick fire
 };
 
 //==============================================
@@ -910,6 +926,19 @@ typedef struct
 	int			kpx_frag_recv_count;
 	unsigned	kpx_frag_recv_time;
 	qboolean	kpx_frag_recv_reliable;
+
+	/* Wave 2 A2: 64-pkt sliding S2C loss window + temporally spaced deferred duplicate */
+	uint64		loss_mask64;
+	uint32		loss_samples64;
+	int			loss_pct64;
+	int			s2c_tick_ms;
+	int			last_tx_wire_bytes;
+	qboolean	dup_reliable_only;
+	qboolean	dup_active;
+	qboolean	dup_deferred_pending;
+	int64		dup_deferred_send_us;
+	int			dup_deferred_len;
+	byte		dup_deferred_buf[1400];
 } netchan_t;
 
 #define KPX_NETCHAN_MAGIC	0x4B50584Eu
@@ -926,6 +955,9 @@ void Netchan_FreeKPX (netchan_t *chan);
 
 qboolean Netchan_NeedReliable (netchan_t *chan);
 int	 Netchan_Transmit (netchan_t *chan, int length, const byte /*@null@*/*data);
+int	 Netchan_PumpDeferredDup (netchan_t *chan, int64 now_us);
+int	 Netchan_GetLossPct64 (const netchan_t *chan);
+extern qboolean netchan_has_deferred_dup;
 void Netchan_OutOfBand (int net_socket, netadr_t *adr, int length, const byte *data);
 void Netchan_OutOfBandPrint (int net_socket, netadr_t *adr, const char *format, ...);
 void Netchan_OutOfBandProxy (int net_socket, netadr_t *adr, int length, const byte *data);

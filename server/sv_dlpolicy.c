@@ -85,5 +85,17 @@ int SV_ComputeDownloadRate (const sv_dlrate_in_t *in)
 			dlrate = SV_DLPOLICY_MIN_RATE;
 		return dlrate;
 	}
+	/* Wave 2 E-NEW-4: aggregate download egress cap protecting gameplay RTT when sv_bandwidth == 0 */
+	if (in->sv_download_global_maxrate > 0)
+	{
+		int gcap = in->sv_download_global_maxrate;
+		c = in->total_downloaders > 0 ? in->total_downloaders : 1;
+		dlrate = gcap / c;
+		if (dlrate > cap)
+			dlrate = cap;
+		if (dlrate < SV_DLPOLICY_MIN_RATE)
+			dlrate = SV_DLPOLICY_MIN_RATE;
+		return dlrate;
+	}
 	return cap;
 }

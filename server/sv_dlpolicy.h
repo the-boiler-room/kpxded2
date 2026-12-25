@@ -16,8 +16,9 @@ typedef struct
 {
 	qboolean	patched_or_xdl;
 	qboolean	kpx_fastdl;
-	int			sv_bandwidth;		// 0 = unlimited
-	int			sv_download_maxrate;// 0 = default 4000
+	int			sv_bandwidth;				// 0 = unlimited
+	int			sv_download_maxrate;		// 0 = default 4000
+	int			sv_download_global_maxrate;	// Wave 2 E-NEW-4: aggregate download cap KB/s (0 = uncapped)
 	int			total_downloaders;
 	int			patched_downloaders;
 	int			reserved_player_kbps;

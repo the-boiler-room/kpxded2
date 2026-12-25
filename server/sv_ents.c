@@ -1465,7 +1465,7 @@ void SV_SendPlayerUpdates (int msec_to_next_frame)
 			buff.cursize = 0;
 			wrote = false;
 
-			frame = &cl->frames[framenum & UPDATE_MASK];
+			frame = &cl->frames[framenum & SV_ClientUpdateMask (cl)];
 
 			for (i = 0; i < frame->num_entities; i++)
 			{
@@ -1519,13 +1519,15 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 	int					prev_proto;
 	const sv_codec_t	*codec = SV_Codec_ForClient (client);
 	uint32				max_vis = (uint32)codec->max_visible_entities;
+	unsigned int		upd_backup = SV_ClientUpdateBackup (client);
+	unsigned int		upd_mask = upd_backup - 1u;
 
 	framenum = sv.randomframe;
 	framenum += sv.framenum / client->framediv; // MH: use client's framenum divisor
 
 //Com_Printf ("%i -> %i\n", client->lastframe, sv.framenum);
 	// this is the frame we are creating
-	frame = &client->frames[framenum & UPDATE_MASK];
+	frame = &client->frames[framenum & upd_mask];
 
 	// MH: client demo needs to start with a non-delta frame
 	if (client->demofile && client->demostart > client->lastframe)
@@ -1541,7 +1543,7 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 		lastframe = -1;
 	}
 	// MH: use all available frames, and detect too high lastframe (possibly from cl_updaterate changes)
-	else if ((unsigned)(framenum - client->lastframe) >= UPDATE_BACKUP)
+	else if ((unsigned)(framenum - client->lastframe) >= upd_backup)
 	{	// client hasn't gotten a good message through in a long time
 //		Com_Printf ("%s: Delta request from out-of-date packet.\n", client->name);
 		oldframe = NULL;
@@ -1549,7 +1551,7 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 	}
 	else
 	{	// we have a valid message to delta from
-		oldframe = &client->frames[client->lastframe & UPDATE_MASK];
+		oldframe = &client->frames[client->lastframe & upd_mask];
 		// MH: check that we still have the old frame's entities
 		if (frame->first_entity - oldframe->first_entity > client->num_entities - max_vis
 			|| client->next_entities - oldframe->first_entity > client->num_entities - client->invalid_entities)
@@ -1559,6 +1561,47 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 		}
 		else
 			lastframe = client->lastframe;
+	}
+
+	/* Wave 2 C3b: Lean recovery anchor when a non-KPX P32 client falls off UPDATE_BACKUP mid-game.
+	 * Trims far static props so the uncompressed recovery anchor stays ~450-600 B and restores
+	 * clean delta compression in 1 RTT instead of cascading dropped 1380 B nodelta frames! */
+	if (!oldframe && client->lastframe > 0 && client->protocol != PROTOCOL_KPX
+		&& sv_nodelta_lean && sv_nodelta_lean->intvalue && frame->num_entities > 28)
+	{
+		uint32	entmask = client->num_entities - 1;
+		vec3_t	cl_org;
+		int		i, kept_noncrit = 0;
+
+		cl_org[0] = frame->kpx_pm_origin[0] * 0.125f;
+		cl_org[1] = frame->kpx_pm_origin[1] * 0.125f;
+		cl_org[2] = frame->kpx_pm_origin[2] * 0.125f;
+
+		for (i = 0; i < frame->num_entities; i++)
+		{
+			entity_state_t *st = &client->entities[(frame->first_entity + i) & entmask];
+			edict_t *ent = EDICT_NUM (st->number);
+			qboolean crit = (st->number <= maxclients->intvalue
+				|| (st->effects & (EF_ROCKET | EF_GRENADE))
+				|| st->event
+#if KINGPIN
+				|| (st->renderfx2 & RF2_FLAMETHROWER)
+#endif
+				|| ent->solid == SOLID_BSP);
+			if (crit)
+				continue;
+			{
+				vec3_t dv;
+				VectorSubtract (st->origin, cl_org, dv);
+				if (DotProduct (dv, dv) < (1024.0f * 1024.0f) && kept_noncrit < 12)
+				{
+					kept_noncrit++;
+					continue;
+				}
+			}
+			st->number = 0;
+		}
+		SV_CleanFrameEntities (client, frame);
 	}
 
 #if KINGPIN
@@ -2049,15 +2092,34 @@ void SV_PrepareTickEntities (void)
 		sv_tick_ents_cap = newcap;
 	}
 
-	is_crash_srv = (KP_Vote_IsCrashGamedir (Cvar_VariableString ("game"))
-		|| KP_Vote_IsCrashGamedir (Cvar_VariableString ("gamedir"))) ? true : false;
-	sv_tick_team_outline_pvs = is_crash_srv
-		? (Cvar_VariableValue ("crash_team_outline") != 0.0f)
-		: (Cvar_VariableValue ("sv_team_outline") != 0.0f);
+	/* Wave 2 Part 1 CPU win: cache cvar pointers once per map instead of 6 Cvar_FindVar scans/tick */
+	{
+		static int		s_prep_spawncount = -1;
+		static qboolean	s_is_crash_srv = false;
+		static cvar_t	*s_cv_crash_outline = NULL;
+		static cvar_t	*s_cv_sv_outline = NULL;
+		static cvar_t	*s_cv_visual_armor = NULL;
+		static cvar_t	*s_cv_teamplay = NULL;
+
+		if (s_prep_spawncount != svs.spawncount)
+		{
+			s_prep_spawncount = svs.spawncount;
+			s_is_crash_srv = (KP_Vote_IsCrashGamedir (Cvar_VariableString ("game"))
+				|| KP_Vote_IsCrashGamedir (Cvar_VariableString ("gamedir"))) ? true : false;
+			s_cv_crash_outline = Cvar_FindVar ("crash_team_outline");
+			s_cv_sv_outline = Cvar_FindVar ("sv_team_outline");
+			s_cv_visual_armor = Cvar_FindVar ("sv_visual_armor");
+			s_cv_teamplay = Cvar_FindVar ("teamplay");
+		}
+		is_crash_srv = s_is_crash_srv;
+		sv_tick_team_outline_pvs = is_crash_srv
+			? (s_cv_crash_outline && s_cv_crash_outline->value != 0.0f)
+			: (s_cv_sv_outline && s_cv_sv_outline->value != 0.0f);
 #ifdef KPX_ENABLE_VISUAL_ARMOR
-	visual_armor_on = (Cvar_VariableValue ("sv_visual_armor") != 0.0f) ? true : false;
+		visual_armor_on = (s_cv_visual_armor && s_cv_visual_armor->value != 0.0f) ? true : false;
 #endif
-	teamplay_on = (!is_crash_srv && Cvar_VariableValue ("teamplay") != 0.0f) ? true : false;
+		teamplay_on = (!is_crash_srv && s_cv_teamplay && s_cv_teamplay->value != 0.0f) ? true : false;
+	}
 	max_cl = maxclients->intvalue;
 	cs_ps = sv.kpx_active ? (int)sv.kpx_caps.cs_playerskins : CS_PLAYERSKINS;
 
@@ -2216,17 +2278,20 @@ void SV_BuildClientFrame (client_t *client)
 	framenum = sv.randomframe;
 	framenum += sv.framenum / client->framediv; // MH: use client's framenum divisor
 
-	frame = &client->frames[framenum & UPDATE_MASK];
-
-	// O(1) lookup bitset for entities visible in the previous frame
-	memset (prev_vis, 0, (size_t)((max_edicts + 63) / 64) * sizeof(uint64));
 	{
-		client_frame_t *oldframe = &client->frames[(framenum - 1) & UPDATE_MASK];
-		for (i = 0; i < oldframe->num_entities; i++)
+		unsigned int upd_mask = SV_ClientUpdateMask (client);
+		frame = &client->frames[framenum & upd_mask];
+
+		// O(1) lookup bitset for entities visible in the previous frame
+		memset (prev_vis, 0, (size_t)((max_edicts + 63) / 64) * sizeof(uint64));
 		{
-			int oldnum = client->entities[(oldframe->first_entity + i) & entmask].number;
-			if ((unsigned)oldnum < (unsigned)max_edicts)
-				prev_vis[oldnum >> 6] |= (uint64)1ULL << (oldnum & 63);
+			client_frame_t *oldframe = &client->frames[(framenum - 1) & upd_mask];
+			for (i = 0; i < oldframe->num_entities; i++)
+			{
+				int oldnum = client->entities[(oldframe->first_entity + i) & entmask].number;
+				if ((unsigned)oldnum < (unsigned)max_edicts)
+					prev_vis[oldnum >> 6] |= (uint64)1ULL << (oldnum & 63);
+			}
 		}
 	}
 
@@ -2404,9 +2469,16 @@ void SV_BuildClientFrame (client_t *client)
 				if (!got_pred)
 				{
 					int cfps = (int)client->settings[CLSET_FPS];
+					int sfps_v = sv_fps->intvalue > 0 ? sv_fps->intvalue : 10;
+					int fdiv_v = client->framediv > 0 ? client->framediv : 1;
 					float lookahead;
 					if (cfps <= 0)
-						cfps = sv_fps->intvalue > 0 ? sv_fps->intvalue : 10;
+					{
+						/* Wave 2 A1/A5: fix Stock 1.21 cfps fallback (sfps / framediv, not sfps!) */
+						cfps = sfps_v / fdiv_v;
+						if (cfps < 1)
+							cfps = 1;
+					}
 					// MH: look ahead the number of frames nearest their ping (rounded up)
 					lookahead = (float)ceil(clent->client->ping / 1000.f * cfps) / cfps;
 					if (SV_PredictClientPosition(clent, lookahead, pred_start) >= 1)
@@ -2418,6 +2490,38 @@ void SV_BuildClientFrame (client_t *client)
 				}
 				if (got_pred > 0)
 					visible = SV_CheckPlayerVisible(client, pred_start, ent, false);
+
+				/* Wave 2 A5: Target-peeker horizontal velocity lookahead (wall-clipped so stationary behind-wall enemies NEVER leak!) */
+				if (!visible && ent->client && sv_antiwallhack_peeker && sv_antiwallhack_peeker->intvalue > 0)
+				{
+					vec3_t tvel, tpred;
+					float hspd_sq;
+					tvel[0] = ent->client->ps.pmove.velocity[0] * 0.125f;
+					tvel[1] = ent->client->ps.pmove.velocity[1] * 0.125f;
+					tvel[2] = 0.0f;
+					hspd_sq = tvel[0] * tvel[0] + tvel[1] * tvel[1];
+					if (hspd_sq >= (40.0f * 40.0f))
+					{
+						int sfps_v = sv_fps->intvalue > 0 ? sv_fps->intvalue : 10;
+						int tick_ms_v = (1000 * (client->framediv > 0 ? client->framediv : 1)) / sfps_v;
+						int ping_v = client->ping_net_ms > 0 ? client->ping_net_ms : clent->client->ping;
+						int max_la = sv_antiwallhack_peeker->intvalue;
+						int la_ms = (ping_v / 2) + tick_ms_v;
+						trace_t ttr;
+						if (max_la > 150)
+							max_la = 150;
+						if (la_ms < 25)
+							la_ms = 25;
+						if (la_ms > max_la)
+							la_ms = max_la;
+						VectorMA (ent->s.origin, la_ms * 0.001f, tvel, tpred);
+						ttr = SV_Trace (ent->s.origin, ent->mins, ent->maxs, tpred, NULL, CONTENTS_SOLID);
+						VectorAdd (ttr.endpos, ent->client->ps.viewoffset, tpred);
+						if (SV_TraceCornerVisible (start, tpred)
+							|| (got_pred > 0 && SV_TraceCornerVisible (pred_start, tpred)))
+							visible = true;
+					}
+				}
 
 				// MH: keep the entity for an extra frame while they move out of view
 				if (!visible && !was_hidden)
@@ -2433,13 +2537,57 @@ void SV_BuildClientFrame (client_t *client)
 			// Don't send them at all IF there are no events/sounds/etc (like footsteps!)
 			if (!visible && !ent->s.effects && !ent->s.sound && !ent->s.event && !client->entity_state[e].event && !client->entity_state[e].muzzleflash)
 			{
-				// MH: retain origin for restoring when visible
+				// MH: retain origin for restoring when visible (Wave 2 A5: stamp framenum so stale origin expires!)
 				FastVectorCopy(ent->s.origin, client->entity_state[e].hidden_origin);
 				client->entity_state[e].hidden = 2;
+				client->entity_state[e].hidden_framenum = sv.framenum;
 				continue;
 			}
 		}
 		// ***********  NiceAss End  ************
+
+		/* Wave 2 A3.2: Never drop high-edict Tier-1 threats (players, rockets/grenades, flamethrowers, events, doors)
+		 * when collect_cap is full; shift-evict a Tier-2 prop while preserving strict ascending state->number order! */
+		if (frame->num_entities >= collect_cap)
+		{
+			qboolean is_tier1;
+			int evict_idx = -1;
+			if (!sv_ent_priority || !sv_ent_priority->intvalue)
+				break;
+			is_tier1 = (ent->client != NULL
+				|| (ent->s.effects & (EF_ROCKET | EF_GRENADE))
+				|| ent->s.event
+#if KINGPIN
+				|| (ent->s.renderfx2 & RF2_FLAMETHROWER)
+#endif
+				|| ent->solid == SOLID_BSP);
+			if (!is_tier1)
+				continue;
+			/* Find the last non-Tier-1 prop slot in the current frame */
+			for (i = frame->num_entities - 1; i >= 0; i--)
+			{
+				entity_state_t *cand = &client->entities[(frame->first_entity + i) & entmask];
+				edict_t *ce = EDICT_NUM (cand->number);
+				if (ce->client || (cand->effects & (EF_ROCKET | EF_GRENADE)) || cand->event
+#if KINGPIN
+					|| (cand->renderfx2 & RF2_FLAMETHROWER)
+#endif
+					|| ce->solid == SOLID_BSP)
+					continue;
+				evict_idx = i;
+				break;
+			}
+			if (evict_idx < 0)
+				continue;
+			/* Shift [evict_idx+1 .. num_entities-1] left by 1 to maintain strict ascending state->number order */
+			for (i = evict_idx; i < frame->num_entities - 1; i++)
+			{
+				client->entities[(frame->first_entity + i) & entmask] =
+					client->entities[(frame->first_entity + i + 1) & entmask];
+			}
+			frame->num_entities--;
+			client->next_entities--;
+		}
 
 		// add it to the circular client_entities array
 		state = &client->entities[client->next_entities & entmask];
@@ -2505,6 +2653,7 @@ void SV_BuildClientFrame (client_t *client)
 					client->hidden_entities[j].entnum = e;
 					client->hidden_entities[j].framenum = sv.framenum;
 					client->entity_state[e].hidden = 2;
+					client->entity_state[e].hidden_framenum = sv.framenum;
 					// retain origin for restoring when visible
 					FastVectorCopy(ent->s.origin, client->entity_state[e].hidden_origin);
 					continue;
@@ -2533,8 +2682,17 @@ hidemodel:
 			state->event = client->entity_state[e].event;
 
 		// MH: if the entity was being hidden then restore the old origin so they move into view
+		// Wave 2 A5: expire stale hidden_origin after >2 ticks or >192 u so enemies NEVER streak across rooms!
 		if (was_hidden == 2 && state->event != EV_PLAYER_TELEPORT)
-			FastVectorCopy(client->entity_state[e].hidden_origin, state->old_origin);
+		{
+			vec3_t hdiff;
+			VectorSubtract (state->origin, client->entity_state[e].hidden_origin, hdiff);
+			if ((sv.framenum - client->entity_state[e].hidden_framenum) <= 2
+				&& DotProduct (hdiff, hdiff) < (192.0f * 192.0f))
+			{
+				FastVectorCopy (client->entity_state[e].hidden_origin, state->old_origin);
+			}
+		}
 
 		// don't mark players missiles as solid
 		if (ent->owner == clent)
@@ -2560,9 +2718,10 @@ hidemodel:
 #endif
 
 		client->next_entities++;
+		frame->num_entities++;
 
-		// Gather up to collect_cap entities and prioritize down to codec->max_visible_entities
-		if (++frame->num_entities == collect_cap)
+		// Legacy cutoff when sv_ent_priority=0 (when =1, high-edict Tier-1 eviction runs at top of loop!)
+		if (frame->num_entities >= collect_cap && (!sv_ent_priority || !sv_ent_priority->intvalue))
 			break;
 	}
 
@@ -2718,20 +2877,21 @@ Used for recording footage for merged or assembled demos
 */
 void SV_RecordDemoMessage (void)
 {
-	static byte	kpx_demo_buf[KPX_MAX_MSGLEN];
-	int			e, prev_proto;
+	static byte	kpx_demo_buf[KPX_MAX_MSGLEN + 4];
+	int			e, prev_proto, num_edicts;
 	edict_t		*ent;
 	sizebuf_t	buf;
-	byte		std_buf[32768];
+	byte		std_buf[32768 + 4];
+	byte		*raw_base;
 	int			len;
+	qboolean	have_tick_ents;
 
 	if (!svs.demofile)
 		return;
 
-	if (sv.kpx_active)
-		SZ_Init (&buf, kpx_demo_buf, sizeof(kpx_demo_buf));
-	else
-		SZ_Init (&buf, std_buf, sizeof(std_buf));
+	/* Wave 2 Part 1: reserve 4 bytes at offset 0 for single-fwrite length prefix + reuse sv_tick_ents skip_all */
+	raw_base = sv.kpx_active ? kpx_demo_buf : std_buf;
+	SZ_Init (&buf, raw_base + 4, (sv.kpx_active ? KPX_MAX_MSGLEN : 32768));
 
 	// write a frame message that doesn't contain a player_state_t
 	SZ_WriteByte (&buf, svc_frame);
@@ -2741,10 +2901,13 @@ void SV_RecordDemoMessage (void)
 
 	prev_proto = MSG_GetWriteProtocol ();
 	MSG_SetWriteProtocol (sv.kpx_active ? PROTOCOL_KPX : PROTOCOL_ORIGINAL);
-	e = 1;
-	ent = EDICT_NUM(e);
-	while (e < ge->num_edicts) 
+	num_edicts = ge->num_edicts;
+	have_tick_ents = (sv_tick_ents && sv_tick_ents_frame == sv.framenum && sv_tick_ents_spawncount == svs.spawncount);
+	for (e = 1; e < num_edicts; e++)
 	{
+		if (have_tick_ents && e < sv_tick_ents_count && sv_tick_ents[e].skip_all)
+			continue;
+		ent = EDICT_NUM (e);
 		// ignore ents without visible models unless they have an effect
 		if (ent->inuse &&
 			ent->s.number && 
@@ -2754,9 +2917,6 @@ void SV_RecordDemoMessage (void)
 			SV_WriteDeltaEntity (&null_entity_state, &ent->s, false, true, false, 100);
 			MSG_EndWriting (&buf);
 		}
-
-		e++;
-		ent = EDICT_NUM(e);
 	}
 	MSG_SetWriteProtocol (prev_proto);
 
@@ -2766,8 +2926,8 @@ void SV_RecordDemoMessage (void)
 	SZ_Write (&buf, svs.demo_multicast.data, svs.demo_multicast.cursize);
 	SZ_Clear (&svs.demo_multicast);
 
-	// now write the entire message to the file, prefixed by the length
+	// single buffered fwrite (length prefix + message body)
 	len = LittleLong (buf.cursize);
-	fwrite (&len, 4, 1, svs.demofile);
-	fwrite (buf.data, buf.cursize, 1, svs.demofile);
+	memcpy (raw_base, &len, 4);
+	fwrite (raw_base, (size_t)buf.cursize + 4, 1, svs.demofile);
 }

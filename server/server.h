@@ -144,6 +144,7 @@ typedef struct
 #if KINGPIN
 	int			snd_underwater;			// cached SV_SoundIndex("world/watr_un.wav")
 #endif
+	int64		tick_start_us;			// Wave 2 A1: exact Sys_Microseconds() at tick start for sub-ms antilag
 } server_t;
 
 //qboolean RateLimited (ratelimit_t *limit, int maxCount);
@@ -261,7 +262,7 @@ typedef struct client_s
 	//sizebuf_t		datagram;
 	//byte			datagram_buf[MAX_MSGLEN];
 
-	client_frame_t	frames[UPDATE_BACKUP];	// updates can be delta'd from here
+	client_frame_t	frames[KPX_UPDATE_BACKUP_MAX];	// updates can be delta'd from here (16 legacy / 64 Wave 2 KPX)
 
 	int				oldframes;			// MH: sequential frames too old to be delta'd from
 
@@ -376,6 +377,7 @@ typedef struct client_s
 		byte		muzzleflash;		// muzzleflash to be sent in next frame
 		byte		hidden;				// hidden by sv_antiwallhack: 1=model removed, 2=entity removed
 		vec3_t		hidden_origin;		// hidden origin
+		int			hidden_framenum;	// Wave 2 A5: tick when hidden_origin was captured (expire after >2 ticks)
 	} *entity_state;
 	int				entity_state_count;
 
@@ -473,7 +475,72 @@ typedef struct client_s
 
 	/* Phase D KPNP v1 adapter slot (-1 for P32/P33 clients) */
 	int				kpnp_slot;
+
+	/* Wave 2 Netcode & Wire Contract fields */
+	uint32			kpxnet_offered;		/* WC-1: negotiated mask offered in \x7Fp kpxnet */
+	uint32			kpxnet_active;		/* WC-1: active mask armed ONLY after \x7Fp kpxack or clc_move_ext */
+	int				kpxnet_dict_id;		/* C1a: client-acknowledged Zstd static dict id (0 or 1) */
+	qboolean		has_cmd_seq;		/* WC-2: reset false in SV_New_f for clc_move_ext */
+	uint32			last_executed_cmd_seq;
+	int				interp_bias_ms;		/* B1: client render delay bias clamped [0..75] ms */
+	qboolean		has_subtick_fire;	/* B3: exact sub-tick fire metadata for next shot */
+	int				subtick_render_frame;
+	int				subtick_render_offset_ms;
+	float			subtick_pitch;
+	float			subtick_yaw;
+
+	int				ping_net_ms;		/* A1: trimmed-median 16-sample clean RTT (ms) */
+	int				ping_samples[16];
+	int				ping_sample_idx;
+	int				ping_sample_count;
+	int				ping_p95_ms;		/* A3.4: p95 RTT for non-KPX framediv promotion gate */
+	int				jitter_p95_ms;		/* A3.4: p95 RTT delta for non-KPX framediv promotion gate */
+
+	int				requested_fps;		/* A3.4: client-requested update rate before demotion */
+	int				clean_delta_frames;	/* A3.4: consecutive clean delta frames for auto-promotion */
+	int				promote_backoff_s;	/* A3.4: hysteresis backoff (10 -> 30 -> 60 s) */
+	uint32			last_demote_ms;
+
+#define SV_CMDQUEUE_MAX 32
+	struct
+	{
+		usercmd_t	cmd;
+		int			antilag_time;
+		qboolean	has_subtick;
+		int			subtick_render_frame;
+		int			subtick_render_offset_ms;
+		float		subtick_pitch;
+		float		subtick_yaw;
+		int64		arrival_us;
+	} cmdqueue[SV_CMDQUEUE_MAX];
+	int				cmdqueue_head;
+	int				cmdqueue_count;
+	float			cmd_headroom_ewma_ms;	/* B4 (CD-3): EWMA of post-drain commandMsec headroom */
+	qboolean		clk_ewma_inited;
+	int				clk_last_ppm;
+	uint32			clk_last_sent_ms;		/* B4: throttle \x7Fp clk to <= 2 Hz */
+
+#define SV_EVRED_SLOTS 8
+	struct
+	{
+		uint16		id;
+		byte		len;
+		byte		data[32];
+	} evred_prev[SV_EVRED_SLOTS];
+	int				evred_prev_count;
+	uint16			evred_next_id;
+	byte			hitconf_seq;
 } client_t;
+
+Q_INLINE unsigned int SV_ClientUpdateBackup (const client_t *cl)
+{
+	return (cl && (cl->kpxnet_active & KPXNET_RING64)) ? KPX_UPDATE_BACKUP_MAX : UPDATE_BACKUP;
+}
+
+Q_INLINE unsigned int SV_ClientUpdateMask (const client_t *cl)
+{
+	return SV_ClientUpdateBackup (cl) - 1u;
+}
 
 // a client can leave the server in one of four ways:
 // dropping properly by quiting or disconnecting
@@ -765,6 +832,28 @@ extern cvar_t	*sv_disallow_download_sprites_hack;
 
 extern cvar_t	*sv_fps;
 
+/* Wave 2 individually cvar-toggleable netcode & wire contract cvars */
+extern cvar_t	*sv_antilag_force_engine;
+extern cvar_t	*sv_packetdup_adaptive;
+extern cvar_t	*sv_ent_priority;
+extern cvar_t	*sv_ratedrop_reliable;
+extern cvar_t	*sv_updaterate_promote;
+extern cvar_t	*sv_rate_fix_legacy;
+extern cvar_t	*sv_enforcetime_burst;
+extern cvar_t	*sv_cmdqueue;
+extern cvar_t	*sv_antiwallhack_peeker;
+extern cvar_t	*sv_nodelta_lean;
+extern cvar_t	*sv_download_global_maxrate;
+extern cvar_t	*sv_kpxnet;
+extern cvar_t	*sv_clock_feedback;
+extern cvar_t	*sv_event_redundancy;
+
+uint32	SV_KpxNetEnabledMask (void);
+int64	SV_PumpDeferredDups (int64 now_us);
+void	SV_DrainCommandQueues (int64 tick_deadline_us);
+void	SV_SendHitConfirm (client_t *cl, byte flags, uint16 dmg, byte weapon_id);
+void	SV_SendBinaryCradar (client_t *cl, int16 yaw_q4, uint16 range_u, uint32 rflags, int blip_count, const byte *blips_7b);
+
 //void Master_Heartbeat (void);
 //void Master_Packet (void);
 
@@ -881,6 +970,7 @@ int GetDownloadRate(void);
 int SV_GetDownloadRateForClient (const client_t *cl);
 qboolean SV_DownloadShouldCompress (const char *name, int remaining_bytes);
 void SV_PumpReadyDownloads (void);
+extern int sv_active_dlcache_clients;
 #endif
 
 //

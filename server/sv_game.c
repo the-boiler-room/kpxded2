@@ -250,6 +250,59 @@ void EXPORT PF_Unicast (edict_t *ent, qboolean reliable)
 			return;
 		}
 	}
+
+	/* Wave 2 CR-1: guard binary svc_cradar (opcode 29) when client has not armed KPXNET_CRDR2 (WC-1 / sv_kpxnet 0) */
+	if (MSG_GetLength () >= 1 && MSG_GetData ()[0] == svc_cradar && !(client->kpxnet_active & KPXNET_CRDR2))
+	{
+		if (SV_ClientAcceptsKPXPatch (client) && MSG_GetLength () >= 10)
+		{
+			const byte *d = MSG_GetData ();
+			int mlen = MSG_GetLength ();
+			int16 yaw_q4 = (int16)(d[1] | ((unsigned)d[2] << 8));
+			uint16 range_u = (uint16)(d[3] | ((unsigned)d[4] << 8));
+			int32 rflags = (int32)((uint32)d[5] | ((uint32)d[6] << 8) | ((uint32)d[7] << 16) | ((uint32)d[8] << 24));
+			int bcnt = (int)d[9];
+			char pkt[960];
+
+			if (range_u == 0)
+			{
+				Q_strncpy (pkt, "\x7fp cradar off\n", sizeof(pkt) - 1);
+				pkt[sizeof(pkt) - 1] = 0;
+			}
+			else
+			{
+				char blips_buf[768];
+				int blips_len = 0, ascii_cnt = 0, bi;
+				int yaw_deg = (int)(yaw_q4 / 16);
+
+				if (bcnt > 48)
+					bcnt = 48;
+				blips_buf[0] = 0;
+				for (bi = 0; bi < bcnt && (10 + (bi + 1) * 7) <= mlen && blips_len < (int)sizeof(blips_buf) - 40; bi++)
+				{
+					const byte *bp = d + 10 + bi * 7;
+					int btype = (int)bp[0];
+					int16 dx = (int16)(bp[1] | ((unsigned)bp[2] << 8));
+					int16 dy = (int16)(bp[3] | ((unsigned)bp[4] << 8));
+					int16 dz = (int16)(bp[5] | ((unsigned)bp[6] << 8));
+					Com_sprintf (blips_buf + blips_len, sizeof(blips_buf) - blips_len,
+						" %d,%d,%d,%d", btype, (int)dx, (int)dy, (int)dz);
+					blips_len += (int)strlen (blips_buf + blips_len);
+					ascii_cnt++;
+				}
+				Com_sprintf (pkt, sizeof(pkt), "\x7fp cradar %d %u %d %d%s\n",
+					yaw_deg, (unsigned)range_u, (int)rflags, ascii_cnt, blips_buf);
+			}
+
+			MSG_FreeData ();
+			MSG_BeginWriting (svc_stufftext);
+			MSG_WriteString (pkt);
+			SV_AddMessage (client, reliable);
+			return;
+		}
+		MSG_FreeData ();
+		return;
+	}
 #endif
 	SV_AddMessage (client, reliable);
 }
@@ -1499,14 +1552,22 @@ void SV_InitGameProgs (void)
 		Cvar_Set("sv_fps", "10");
 	}
 
-	// MH: disable built-in antilag if game has its own enabled
+	// MH: disable built-in antilag if game has its own enabled (unless Wave 2 A1 sv_antilag_force_engine=1)
 	if (sv_antilag->intvalue)
 	{
 		cvar_t *antilag = Cvar_Get("antilag", NULL, 0);
 		if (antilag && antilag->value)
 		{
-			Com_Printf("Game has its own antilag (antilag=%g), setting sv_antilag to 0\n", LOG_SERVER | LOG_WARNING, antilag->value);
-			Cvar_Set("sv_antilag", "0");
+			if (sv_antilag_force_engine && sv_antilag_force_engine->intvalue)
+			{
+				Com_Printf("sv_antilag_force_engine=1: overriding game antilag=%g to 0 (unified engine sv_antilag active)\n", LOG_SERVER, antilag->value);
+				Cvar_Set("antilag", "0");
+			}
+			else
+			{
+				Com_Printf("Game has its own antilag (antilag=%g), setting sv_antilag to 0\n", LOG_SERVER | LOG_WARNING, antilag->value);
+				Cvar_Set("sv_antilag", "0");
+			}
 		}
 	}
 

@@ -312,8 +312,12 @@ void SV_EnsureClientBuffers (client_t *cl)
 
 	if (cl->protocol == PROTOCOL_KPX)
 		want_num_entities = (uint32)KPX_P33_CLIENT_ENTITIES;
+	else if (cl->kpxnet_active & KPXNET_RING64)
+		want_num_entities = (uint32)(KPX_UPDATE_BACKUP_MAX * 128);	/* 8192: power-of-2 ring for 64-frame Wave 2 KPX */
+	else if (cl->has_kpxopts)
+		want_num_entities = (uint32)(UPDATE_BACKUP * 256);			/* 4096: Wave 2 A3.1 fixes KPX P32 192-vis 10.3-frame cliff! */
 	else
-		want_num_entities = (uint32)(cl->has_varfps ? (UPDATE_BACKUP * 128) : (UPDATE_BACKUP * 64));
+		want_num_entities = (uint32)(cl->has_varfps ? (UPDATE_BACKUP * 128) : (UPDATE_BACKUP * 64)); /* 2048 MH / 1024 Stock */
 
 	if (!cl->messageListData)
 	{
@@ -332,27 +336,37 @@ void SV_EnsureClientBuffers (client_t *cl)
 
 	if (need_realloc_ents)
 	{
-		if (cl->entities)
-		{
-			Z_Free (cl->entities);
-			cl->entities = NULL;
-			cl->lastlines = NULL;
-		}
-		cl->num_entities = want_num_entities;
+		entity_state_t	*new_ents;
+		entity_state_t	*new_lastlines;
+		qboolean		had_p32_lastlines = (cl->entities && cl->lastlines == cl->entities + cl->num_entities) ? true : false;
+
 		if (cl->protocol == PROTOCOL_KPX)
 		{
 			/* Cap P33 per-client entity ring at 8192 (16 * 512, power-of-2; delta-safe with KPX 32768 ring) */
-			cl->entities = Z_TagMalloc (sizeof(entity_state_t) * cl->num_entities, TAGMALLOC_CL_ENTS);
-			cl->lastlines = sv.kpx_baselines;
+			new_ents = Z_TagMalloc (sizeof(entity_state_t) * want_num_entities, TAGMALLOC_CL_ENTS);
+			memset (new_ents, 0, sizeof(entity_state_t) * want_num_entities);
+			new_lastlines = sv.kpx_baselines;
 		}
 		else
 		{
-			cl->entities = Z_TagMalloc (sizeof(entity_state_t) * (cl->num_entities + MAX_EDICTS), TAGMALLOC_CL_ENTS);
-			cl->lastlines = cl->entities + cl->num_entities;
+			new_ents = Z_TagMalloc (sizeof(entity_state_t) * (want_num_entities + MAX_EDICTS), TAGMALLOC_CL_ENTS);
+			memset (new_ents, 0, sizeof(entity_state_t) * (want_num_entities + MAX_EDICTS));
+			new_lastlines = new_ents + want_num_entities;
+			/* Preserve P32 spawn baselines sent during SV_Baselines_f across mid-spawn RING64 ring upgrade! */
+			if (had_p32_lastlines)
+				memcpy (new_lastlines, cl->lastlines, sizeof(entity_state_t) * MAX_EDICTS);
 		}
+
+		if (cl->entities)
+			Z_Free (cl->entities);
+
+		cl->num_entities = want_num_entities;
+		cl->entities = new_ents;
+		cl->lastlines = new_lastlines;
 		cl->next_entities = 0;
 		cl->invalid_entities = 0;
 		memset (cl->frames, 0, sizeof(cl->frames));
+		cl->lastframe = -1;
 	}
 	else if (cl->protocol == PROTOCOL_KPX)
 	{

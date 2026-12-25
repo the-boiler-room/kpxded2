@@ -163,8 +163,8 @@ static void LerpAngles3 (float frac, const vec3_t a, const vec3_t b, vec3_t out)
 
 void AntiLagExt_Init (void)
 {
-	sv_antilag_maxms = Cvar_Get ("sv_antilag_maxms", "250", 0);
-	sv_antilag_maxms->help = "Maximum anti-lag rewind ceiling in milliseconds (0 = use sv_antilag limit). Default 250.\n";
+	sv_antilag_maxms = Cvar_Get ("sv_antilag_maxms", "300", 0);
+	sv_antilag_maxms->help = "Maximum network RTT+jitter anti-lag allowance in ms ABOVE client interpolation delay (0 = use sv_antilag limit). Default 300.\n";
 
 	sv_antilag_cover_grace_ms = Cvar_Get ("sv_antilag_cover_grace_ms", "0", 0);
 	sv_antilag_cover_grace_ms->help = "Opt-in cover-grace ceiling in ms (0 = disabled). Rejects shots rewound beyond this threshold when victim's live pose is behind solid cover.\n";
@@ -183,6 +183,32 @@ int AntiLagExt_EffectiveLimitMs (void)
 			return max_ms;
 	}
 	return base_limit;
+}
+
+/* Wave 2 A1: effective_limit = sv_antilag_maxms + framediv * tick_ms + clamped_interp_bias
+ * so EU (140 ms) and AU (220-300 ms) players are NEVER clipped by 1-frame interpolation at 10 Hz or 40 Hz! */
+int AntiLagExt_EffectiveLimitForClient (const client_t *cl)
+{
+	int rtt_cap = AntiLagExt_EffectiveLimitMs ();
+	int sfps, tick_ms, fdiv, bias_ms, total;
+
+	if (!cl)
+		return rtt_cap;
+	sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
+	tick_ms = 1000 / sfps;
+	if (tick_ms < 1)
+		tick_ms = 1;
+	fdiv = cl->framediv > 0 ? cl->framediv : 1;
+	bias_ms = cl->interp_bias_ms;
+	if (bias_ms < 0)
+		bias_ms = 0;
+	else if (bias_ms > 75)
+		bias_ms = 75;
+
+	total = rtt_cap + fdiv * tick_ms + bias_ms;
+	if (total > 1000)
+		total = 1000;
+	return total;
 }
 
 void AntiLagExt_ResetAll (void)
@@ -267,10 +293,30 @@ static bmodel_track_t *AllocOrEvictBmodelTrack (int entnum, const bmodel_baselin
 void AntiLagExt_Update (void)
 {
 	int i, mc;
+	qboolean any_active = false;
+
+	/* Wave 2 Part 1 CPU win: skip cleanly when antilag is off (and DLL doesn't use scope) or 0 players active */
+	if ((!sv_antilag || !sv_antilag->intvalue) && !(svs.game_features & GMF_KPX_ANTILAG_SCOPE))
+		return;
 
 	mc = maxclients ? maxclients->intvalue : 0;
 	if (mc > MAX_CLIENTS)
 		mc = MAX_CLIENTS;
+
+	if (svs.clients && mc > 0)
+	{
+		for (i = 0; i < mc; i++)
+		{
+			edict_t *e = svs.clients[i].edict;
+			if (e && e->inuse && e->area.prev)
+			{
+				any_active = true;
+				break;
+			}
+		}
+	}
+	if (!any_active)
+		return;
 
 	/* 1. Record extended player poses (origin, angles, frame, mins, maxs) */
 	if (svs.clients && mc > 0 && EnsurePoseHistoryCap (mc))
@@ -680,26 +726,56 @@ qboolean AntiLagExt_BeginFireScope (edict_t *attacker, qboolean useping)
 		tick_ms = 1;
 
 	now_time = sv.time;
-	elapsed = svs.realtime - ((int)now_time - tick_ms);
+	if (sv.tick_start_us > 0)
+	{
+		int64 el_us = Sys_Microseconds () - sv.tick_start_us;
+		elapsed = (int)(el_us / 1000LL);
+	}
+	else
+		elapsed = svs.realtime - ((int)now_time - tick_ms);
 	if (elapsed < 0)
 		elapsed = 0;
 	else if (elapsed > tick_ms)
 		elapsed = tick_ms;
 	live_time = now_time + (uint32)elapsed;
 
-	if (useping)
 	{
-		cfps = (int)att_cl->settings[CLSET_FPS];
-		if (cfps <= 0)
-			cfps = sfps;
-		target_time = (int)now_time - (att_cl->ping + 1000 / cfps);
-	}
-	else
-	{
-		target_time = att_cl->antilag_time;
+		int bias_ms = att_cl->interp_bias_ms;
+		int fdiv = att_cl->framediv > 0 ? att_cl->framediv : 1;
+		int net_ping = att_cl->ping_net_ms > 0 ? att_cl->ping_net_ms : att_cl->ping;
+		if (bias_ms < 0)
+			bias_ms = 0;
+		else if (bias_ms > 75)
+			bias_ms = 75;
+
+		if (att_cl->has_subtick_fire)
+		{
+			int max_claim = net_ping + fdiv * tick_ms + bias_ms + 40;
+			int t_view = (att_cl->subtick_render_frame - sv.randomframe) * fdiv * tick_ms + att_cl->subtick_render_offset_ms;
+			if (t_view < (int)now_time - max_claim)
+				t_view = (int)now_time - max_claim;
+			if (t_view > (int)now_time)
+				t_view = (int)now_time;
+			target_time = t_view;
+		}
+		else if (useping)
+		{
+			cfps = (int)att_cl->settings[CLSET_FPS];
+			if (cfps <= 0)
+			{
+				cfps = sfps / fdiv;
+				if (cfps < 1)
+					cfps = 1;
+			}
+			target_time = (int)now_time - (net_ping + 1000 / cfps + bias_ms);
+		}
+		else
+		{
+			target_time = att_cl->antilag_time - bias_ms;
+		}
 	}
 
-	limit = AntiLagExt_EffectiveLimitMs ();
+	limit = AntiLagExt_EffectiveLimitForClient (att_cl);
 	if (target_time < (int)now_time - limit)
 		target_time = (int)now_time - limit;
 	if (target_time < 1)

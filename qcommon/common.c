@@ -148,6 +148,10 @@ char *svc_strings[256] =
 	"svc_pushdownload",
 	"svc_cpacket", // MH: compressed packet for patched clients
 	"svc_xdownload", // MH: download packet for patched clients
+	"svc_zsnap", // KPX Wave 2: Zstd compressed snapshot
+	"svc_evred", // KPX Wave 2: selective unreliable-event redundancy
+	"svc_cradar", // KPX Wave 2: compact binary Crash radar
+	"svc_hitconfirm", // KPX Wave 2: priority attacker hit confirm
 #else
 	"svc_muzzleflash",
 	"svc_muzzlflash2",

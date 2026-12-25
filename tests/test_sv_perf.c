@@ -65,6 +65,8 @@ cvar_t	*developer = &cvar_developer_val;
 cvar_t	*kp_extlimits_world = NULL;
 cvar_t	*kp_extlimits_game = NULL;
 
+int64 Sys_Microseconds (void) { return (int64)svs.realtime * 1000LL; }
+
 static void EXPORT Stub_Z_Free (const void *buf)
 {
 	free ((void *)buf);

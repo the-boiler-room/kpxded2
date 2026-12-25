@@ -20,6 +20,70 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "qcommon.h"
 
+extern cvar_t	*sv_fps;
+extern cvar_t	*sv_packetdup_adaptive;
+qboolean		netchan_has_deferred_dup = false;
+
+static int Netchan_Popcount64 (uint64 x)
+{
+	int c = 0;
+	while (x)
+	{
+		x &= (x - 1ULL);
+		c++;
+	}
+	return c;
+}
+
+static void Netchan_PushLossSample (netchan_t *chan, int lost)
+{
+	chan->loss_mask64 = (chan->loss_mask64 << 1) | (lost ? 1ULL : 0ULL);
+	if (chan->loss_samples64 < 64u)
+		chan->loss_samples64++;
+	if (chan->loss_samples64 > 0u)
+	{
+		uint64 mask = (chan->loss_samples64 >= 64u)
+			? ~0ULL
+			: ((1ULL << chan->loss_samples64) - 1ULL);
+		int pop = Netchan_Popcount64 (chan->loss_mask64 & mask);
+		chan->loss_pct64 = (pop * 100) / (int)chan->loss_samples64;
+	}
+	else
+	{
+		chan->loss_pct64 = 0;
+	}
+}
+
+int Netchan_GetLossPct64 (const netchan_t *chan)
+{
+	if (!chan)
+		return 0;
+	if (sv_packetdup_adaptive && sv_packetdup_adaptive->intvalue)
+		return chan->loss_pct64;
+	if (chan->out_total > 0)
+		return (int)((chan->out_dropped * 100u) / chan->out_total);
+	return 0;
+}
+
+int Netchan_PumpDeferredDup (netchan_t *chan, int64 now_us)
+{
+	int sent_bytes;
+
+	if (!chan || !chan->dup_deferred_pending)
+		return 0;
+	if (now_us < chan->dup_deferred_send_us)
+		return 0;
+
+	chan->dup_deferred_pending = false;
+	sent_bytes = chan->dup_deferred_len;
+	if (sent_bytes <= 0 || sent_bytes > (int)sizeof(chan->dup_deferred_buf))
+		return 0;
+
+	if (NET_SendPacket (chan->sock, sent_bytes, chan->dup_deferred_buf, &chan->remote_address) == -1)
+		return -1;
+	return sent_bytes;
+}
+
 /*
 
 packet header
@@ -410,6 +474,7 @@ int Netchan_Transmit (netchan_t *chan, int length, const byte *data)
 			w1 = (seq & 0x3FFFFFFFu) | NETCHAN_FRAG_BIT | (send_reliable << 31);
 			w2 = (chan->incoming_sequence & 0x3FFFFFFFu) | (chan->incoming_reliable_sequence << 31);
 
+			chan->last_tx_wire_bytes = 0;
 			while (offset < total_len)
 			{
 				int chunk = total_len - offset;
@@ -432,6 +497,9 @@ int Netchan_Transmit (netchan_t *chan, int length, const byte *data)
 				{
 					if (NET_SendPacket (chan->sock, send.cursize, send_buf, &chan->remote_address) == -1)
 						return -1;
+					chan->last_tx_wire_bytes += send.cursize;
+					if (sv_packetdup_adaptive && sv_packetdup_adaptive->intvalue)
+						break;
 					if (!chan->out_dropped)
 						break;
 				}
@@ -498,13 +566,58 @@ int Netchan_Transmit (netchan_t *chan, int length, const byte *data)
 	}
 
 // send the datagram
-	for (i = 0; i <= chan->packetdup; i++)
+	chan->last_tx_wire_bytes = 0;
+	if (sv_packetdup_adaptive && sv_packetdup_adaptive->intvalue)
 	{
 		if (NET_SendPacket (chan->sock, send.cursize, send_buf, &chan->remote_address) == -1)
 			return -1;
-		// MH: don't send duplicates if there is no recent packet loss
-		if (!chan->out_dropped)
-			break;
+		chan->last_tx_wire_bytes = send.cursize;
+
+		/* Wave 2 A2: temporally spaced adaptive duplicate (min(35 ms, tick/2)) ONLY after 24-pkt warmup
+		 * with hysteresis (enter >=7% / exit <4% non-KPX; enter >=8% / exit <5% when EVRED+RING64 active)
+		 * so clean jittery EU/AU links stay near 0% waste while real fades get spaced rescue, and
+		 * reliable packets get lightweight spaced protection whenever live loss >= 1%! */
+		chan->dup_deferred_pending = false;
+		{
+			int enter_thresh = chan->dup_reliable_only ? 8 : 7;
+			int exit_thresh = chan->dup_reliable_only ? 5 : 4;
+			if (chan->loss_samples64 < 24u)
+				chan->dup_active = false;
+			else if (!chan->dup_active && chan->loss_pct64 >= enter_thresh)
+				chan->dup_active = true;
+			else if (chan->dup_active && chan->loss_pct64 < exit_thresh)
+				chan->dup_active = false;
+
+			if (chan->packetdup > 0
+				&& chan->loss_samples64 >= 24u
+				&& send.cursize > 0 && send.cursize <= (int)sizeof(chan->dup_deferred_buf)
+				&& (chan->dup_active || (send_reliable && chan->loss_pct64 >= 1)))
+			{
+				int s2c_ms = chan->s2c_tick_ms > 0 ? chan->s2c_tick_ms : (sv_fps && sv_fps->intvalue > 0 ? 1000 / sv_fps->intvalue : 100);
+				int64 spacing_us = (int64)s2c_ms * 500LL;
+				if (spacing_us > 35000LL)
+					spacing_us = 35000LL;
+				if (spacing_us < 6000LL)
+					spacing_us = 6000LL;
+				memcpy (chan->dup_deferred_buf, send_buf, (size_t)send.cursize);
+				chan->dup_deferred_len = send.cursize;
+				chan->dup_deferred_send_us = Sys_Microseconds () + spacing_us;
+				chan->dup_deferred_pending = true;
+				netchan_has_deferred_dup = true;
+			}
+		}
+	}
+	else
+	{
+		for (i = 0; i <= chan->packetdup; i++)
+		{
+			if (NET_SendPacket (chan->sock, send.cursize, send_buf, &chan->remote_address) == -1)
+				return -1;
+			chan->last_tx_wire_bytes += send.cursize;
+			// MH: don't send duplicates if there is no recent packet loss
+			if (!chan->out_dropped)
+				break;
+		}
 	}
 
 	if (showpackets->intvalue)
@@ -700,11 +813,34 @@ qboolean Netchan_Process (netchan_t *chan, sizebuf_t *msg)
 	// MH: use acknowledgements to measure server->client packet loss (replaces sv_lag_stats option)
 	if (sequence_ack > chan->incoming_acknowledged)
 	{
-		extern cvar_t *sv_fps;
-		if (chan->countacks && (curtime - chan->last_received < (unsigned int)(900 / sv_fps->intvalue) || sequence_ack == (unsigned int)(chan->incoming_acknowledged + 1)))
+		unsigned int ack_delta = sequence_ack - chan->incoming_acknowledged;
+		unsigned int c2s_dt = (curtime >= chan->last_received) ? (curtime - chan->last_received) : 0u;
+		int sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
+		int s2c_ms = chan->s2c_tick_ms > 0 ? chan->s2c_tick_ms : (1000 / sfps);
+		if (s2c_ms < 1)
+			s2c_ms = 1;
+
+		/* Wave 2 A2 (CD-1): 64-pkt sliding S2C loss window with half-tick phase jitter margin
+		 * so 10 Hz MH idle packets arriving at 98-99ms never trigger KUBA18i false-positive loss! */
+		if (chan->countacks)
 		{
-			chan->out_total += sequence_ack - chan->incoming_acknowledged;
-			chan->out_dropped += sequence_ack - chan->incoming_acknowledged - 1;
+			unsigned int max_natural_delta = ((c2s_dt + (unsigned int)(s2c_ms / 2)) / (unsigned int)s2c_ms) + 1u;
+			unsigned int excess_lost = (ack_delta > max_natural_delta) ? (ack_delta - max_natural_delta) : 0u;
+			unsigned int k;
+			if (excess_lost > 8u)
+				excess_lost = 8u;
+			for (k = 0; k < excess_lost; k++)
+				Netchan_PushLossSample (chan, 1);
+			Netchan_PushLossSample (chan, 0);
+		}
+		if (chan->reliable_length && sequence_ack >= chan->last_reliable_sequence && reliable_ack != chan->reliable_sequence)
+			Netchan_PushLossSample (chan, 1);
+
+		/* Keep legacy MH counters updated for ablation parity when sv_packetdup_adaptive=0 */
+		if (chan->countacks && (c2s_dt < (unsigned int)(900 / sfps) || ack_delta == 1u))
+		{
+			chan->out_total += ack_delta;
+			chan->out_dropped += ack_delta - 1u;
 		}
 		else if (chan->reliable_length && sequence_ack >= chan->last_reliable_sequence)
 		{

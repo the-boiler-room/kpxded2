@@ -716,6 +716,8 @@ void SV_ShutdownDownloadCache (void)
 	download_t	*d;
 	int			i;
 
+	sv_active_dlcache_clients = 0;
+
 	if (dl_pool.initialized)
 	{
 		DL_PoolLock ();
@@ -1307,9 +1309,39 @@ static void SV_New_f (void)
 		SV_AddMessage (sv_client, true);
 	}
 
+	/* Wave 2 WC-1 & WC-2: reset per-map wire contract state before re-offering */
+	sv_client->kpxnet_active = 0;
+	sv_client->has_cmd_seq = false;
+	sv_client->cmdqueue_count = 0;
+	sv_client->cmdqueue_head = 0;
+	sv_client->evred_prev_count = 0;
+	sv_client->has_subtick_fire = false;
+	sv_client->clk_ewma_inited = false;
+	sv_client->clk_last_ppm = 0;
+
 #if KINGPIN
-	// MH: fix the default rate setting
-	if (sv_client->rate == 4000)
+	if (sv_client->kpxnet_offered)
+	{
+		int dict_id = 0;
+		MSG_BeginWriting (svc_stufftext);
+		MSG_WriteString (va ("\177p kpxnet %x %d\n", sv_client->kpxnet_offered, dict_id));
+		SV_AddMessage (sv_client, true);
+	}
+
+	// MH + Wave 2 A3.5: auto-upgrade stock 1999 modem/ISDN rate presets (<15000) to 25000 without forcing custom 15000-25000 settings
+	if (sv_rate_fix_legacy && sv_rate_fix_legacy->intvalue)
+	{
+		if (sv_client->rate == 2500 || sv_client->rate == 3200 || sv_client->rate == 4000
+			|| sv_client->rate == 5000 || sv_client->rate == 8000 || sv_client->rate == 10000)
+		{
+			int old_rate = sv_client->rate;
+			MSG_BeginWriting (svc_stufftext);
+			MSG_WriteString (va ("echo \"Your 'rate' setting is being raised from legacy %d to 25000 for a smoother game\"\nset rate 25000\n", old_rate));
+			SV_AddMessage (sv_client, true);
+			sv_client->rate = 25000;
+		}
+	}
+	else if (sv_client->rate == 4000)
 	{
 		MSG_BeginWriting (svc_stufftext);
 		MSG_WriteString ("echo \"Your 'rate' setting is being raised from the default 4000 to 25000 for a smoother game\"\nset rate 25000\n");
@@ -2088,6 +2120,8 @@ void PushDownload (client_t *cl, qboolean start)
 			// starting a cached download
 			ReleaseCachedDownload(cl->downloadcache);
 			cl->downloadcache = NULL;
+			if (sv_active_dlcache_clients > 0)
+				sv_active_dlcache_clients--;
 			fseek(cl->download, cl->downloadstart + cl->downloadoffset, SEEK_SET);
 		}
 	}
@@ -2259,8 +2293,9 @@ int SV_GetDownloadRateForClient (const client_t *cl)
 	in.kpx_fastdl = SV_ClientIsFastDL (cl);
 	in.sv_bandwidth = sv_bandwidth ? sv_bandwidth->intvalue : 0;
 	in.sv_download_maxrate = sv_download_maxrate ? sv_download_maxrate->intvalue : 0;
+	in.sv_download_global_maxrate = sv_download_global_maxrate ? sv_download_global_maxrate->intvalue : 0;
 
-	if (in.sv_bandwidth > 0)
+	if (in.sv_bandwidth > 0 || in.sv_download_global_maxrate > 0)
 	{
 		for (j = 0; j < maxclients->intvalue; j++)
 		{
@@ -2856,13 +2891,32 @@ fail:
 	sv_client->downloadpak = ispak;
 
 	{
-		// MH + KPX: set initial download tokens (allows 0.25s burst, min 32 KB) and millisecond refill timestamp
+		// MH + KPX (#186 token-bucket carryover fix): preserve elapsed-time token balance across
+		// sequential <1 MB files so kpx_fastdl strictly honors sv_download_maxrate / sv_download_global_maxrate!
 		int dlrate = SV_GetDownloadRateForClient (sv_client);
-		float init_tokens = dlrate * 0.25f;
-		if (init_tokens < 32.0f)
-			init_tokens = 32.0f;
-		sv_client->downloadtokens = init_tokens;
-		sv_client->downloadtoken_time = curtime;
+		float cap = dlrate * 0.25f;
+		if (cap < 32.0f)
+			cap = 32.0f;
+		if (sv_client->downloadtoken_time == 0)
+		{
+			sv_client->downloadtokens = (cap > 256.0f) ? 256.0f : cap;
+			sv_client->downloadtoken_time = curtime ? curtime : 1;
+		}
+		else
+		{
+			int dt = curtime - sv_client->downloadtoken_time;
+			if (dt > 0)
+			{
+				sv_client->downloadtokens += (float)dlrate * (dt / 1000.0f);
+				sv_client->downloadtoken_time = curtime ? curtime : 1;
+			}
+			else if (dt < 0)
+			{
+				sv_client->downloadtoken_time = curtime ? curtime : 1;
+			}
+			if (sv_client->downloadtokens > cap)
+				sv_client->downloadtokens = cap;
+		}
 		// MH: update patched client's download speed limit
 		if ((sv_client->patched || sv_client->has_xdownload) && sv_client->downloadrate != dlrate)
 		{
@@ -2892,6 +2946,8 @@ fail:
 	// MH: if enabled, cache full file in memory for download (map should already be cached)
 	if (offset == 0 && !sv_client->downloadcache && sv_download_precache->intvalue && strncmp(name, "maps/", 5))
 		sv_client->downloadcache = NewCachedDownload(sv_client, false);
+	if (sv_client->downloadcache)
+		sv_active_dlcache_clients++;
 	// MH: if not compressing/caching, begin sending the file immediately
 	if (!sv_client->downloadcache || CheckCachedDownload(sv_client->downloadcache))
 		PushDownload(sv_client, true);
@@ -2918,6 +2974,8 @@ void SV_CloseDownload(client_t *cl)
 	{
 		ReleaseCachedDownload(cl->downloadcache);
 		cl->downloadcache = NULL;
+		if (sv_active_dlcache_clients > 0)
+			sv_active_dlcache_clients--;
 	}
 #endif
 }
@@ -3490,13 +3548,28 @@ void SetClientUpdateRate(client_t *cl, int fps)
 			}
 		}
 	}
-	cl->settings[CLSET_FPS] = fps;
-	cl->framediv = sv_fps->intvalue / fps;
-	if (cl->framediv < 1)
-		cl->framediv = 1;
+	{
+		int old_div = cl->framediv;
+		int sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
+
+		cl->settings[CLSET_FPS] = fps;
+		cl->framediv = sfps / fps;
+		if (cl->framediv < 1)
+			cl->framediv = 1;
+		/* CD-5: reset ring epoch on framediv change so RING64 demotion never aliases stale slots */
+		if (old_div > 0 && cl->framediv != old_div)
+		{
+			cl->lastframe = -1;
+			cl->oldframes = 0;
+		}
+		cl->netchan.s2c_tick_ms = (1000 * cl->framediv) / sfps;
+		if (cl->netchan.s2c_tick_ms < 10)
+			cl->netchan.s2c_tick_ms = 10;
+	}
 
 #if KINGPIN
-	cl->edict->client->framerate = fps;
+	if (cl->edict && cl->edict->client)
+		cl->edict->client->framerate = fps;
 	MSG_BeginWriting(svc_stufftext);
 	MSG_WriteString(va("\177p upd %d\n", fps));
 	SV_AddMessage(cl, true);
@@ -3522,7 +3595,36 @@ static void SV_Patched_f (void)
 	else if (!strcmp(cmd, "upd"))
 	{
 		if (svs.game_features & GMF_VARIABLE_FPS)
-			SetClientUpdateRate(sv_client, atoi(Cmd_Argv(2)));
+		{
+			int req = atoi(Cmd_Argv(2));
+			int sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
+			sv_client->requested_fps = (req <= 0 || req > sfps) ? sfps : req;
+			sv_client->clean_delta_frames = 0;
+			sv_client->promote_backoff_s = 10;
+			SetClientUpdateRate(sv_client, req);
+		}
+	}
+	else if (!strcmp(cmd, "kpxack"))
+	{
+		/* Wave 2 WC-1: two-phase atomic activation of negotiated kpxnet mask */
+		uint32 ack_mask = (uint32)strtoul (Cmd_Argv(2), NULL, 16);
+		int ack_dict = (Cmd_Argc() >= 4) ? atoi (Cmd_Argv(3)) : 0;
+		uint32 prev_active = sv_client->kpxnet_active;
+
+		sv_client->kpxnet_active = sv_client->kpxnet_offered & ack_mask;
+		sv_client->kpxnet_dict_id = (ack_dict == 1) ? 1 : 0;
+		if ((sv_client->kpxnet_active & KPXNET_RING64) && !(prev_active & KPXNET_RING64))
+			SV_EnsureClientBuffers (sv_client);
+	}
+	else if (!strcmp(cmd, "ilrp"))
+	{
+		/* Wave 2 B1: client render interpolation delay bias (clamped [0..75] ms) */
+		int bias = atoi (Cmd_Argv(2));
+		if (bias < 0)
+			bias = 0;
+		if (bias > 75)
+			bias = 75;
+		sv_client->interp_bias_ms = bias;
 	}
 	else
 	{
@@ -3920,6 +4022,8 @@ USER CMD EXECUTION
 void SV_ClientThink (client_t *cl, usercmd_t *cmd)
 {
 	qboolean	interpolate;
+	usercmd_t	fire_cmd;
+	usercmd_t	*run_cmd;
 
 #if KINGPIN
 	// MH: check if the patch skipped a packet and remove it from PL counter
@@ -3937,6 +4041,8 @@ void SV_ClientThink (client_t *cl, usercmd_t *cmd)
 	}
 
 	// MH: limit excess movement time to 10ms if enforced to prevent speed cheating and warping
+	// Note (CD-2): cl->commandMsec refills at strictly 1.000x wall-clock time capped at sv_enforcetime_burst (220ms),
+	// so sustained speedhacks are already bounded to 1.000x without false post-hitch dropZero clips.
 	if (cl->commandMsec - cmd->msec < -10 && sv_enforcetime->intvalue)
 	{
 		if (cl->commandMsec < -10)
@@ -3974,8 +4080,34 @@ void SV_ClientThink (client_t *cl, usercmd_t *cmd)
 	}
 #endif
 
+	/* Wave 2 B3 (CD-4 / KPX-1): apply +/-2.0 deg anti-cheat-clamped sub-tick fire angles in cmd-angle space
+	 * (cl.viewangles pre-delta_angles, matching kpx_wire_contract.md §3.1 and KPX cl_input.c) to a temporary copy */
+	run_cmd = cmd;
+	if (cl->has_subtick_fire && cl->edict && cl->edict->client)
+	{
+		float base_pitch = SHORT2ANGLE ((short)cmd->angles[PITCH]);
+		float base_yaw   = SHORT2ANGLE ((short)cmd->angles[YAW]);
+		float dp = cl->subtick_pitch - base_pitch;
+		float dy = cl->subtick_yaw   - base_yaw;
+
+		while (dp > 180.0f)  dp -= 360.0f;
+		while (dp < -180.0f) dp += 360.0f;
+		while (dy > 180.0f)  dy -= 360.0f;
+		while (dy < -180.0f) dy += 360.0f;
+
+		if (dp > 2.0f)  dp = 2.0f;
+		if (dp < -2.0f) dp = -2.0f;
+		if (dy > 2.0f)  dy = 2.0f;
+		if (dy < -2.0f) dy = -2.0f;
+
+		fire_cmd = *cmd;
+		fire_cmd.angles[PITCH] = (short)(((int)cmd->angles[PITCH] + ANGLE2SHORT (dp)) & 65535);
+		fire_cmd.angles[YAW]   = (short)(((int)cmd->angles[YAW]   + ANGLE2SHORT (dy)) & 65535);
+		run_cmd = &fire_cmd;
+	}
+
 	sv_thinking_client = cl;
-	ge->ClientThink (cl->edict, cmd);
+	ge->ClientThink (cl->edict, run_cmd);
 	if (AntiLagExt_InFireScope ())
 		AntiLagExt_EndFireScope ();
 	sv.antilag_lastclient = 0;
@@ -4101,7 +4233,7 @@ void SV_RunMultiMoves (client_t *cl)
 		{
 			//FIXME: should we adjust for FPS latency?
 			cl->frame_latency[cl->lastframe&(LATENCY_COUNTS-1)] = 
-				curtime - cl->frames[cl->lastframe & UPDATE_MASK].senttime; // MH: using wall clock (not server time)
+				curtime - cl->frames[cl->lastframe & SV_ClientUpdateMask (cl)].senttime; // MH: using wall clock (not server time)
 		}
 	}
 
@@ -4152,7 +4284,35 @@ void SV_RunMultiMoves (client_t *cl)
 //#endif
 #endif
 
-// MH: per-client version of SV_CalcPings
+static void SV_RecordPingSample (client_t *cl, int ping_ms)
+{
+	if (ping_ms < 0)
+		ping_ms = 0;
+	if (ping_ms > 2000)
+		ping_ms = 2000;
+	cl->ping_samples[cl->ping_sample_idx & 15] = ping_ms;
+	cl->ping_sample_idx = (cl->ping_sample_idx + 1) & 15;
+	if (cl->ping_sample_count < 16)
+		cl->ping_sample_count++;
+}
+
+static void SV_SortIntsSmall (int *arr, int n)
+{
+	int i, j, key;
+	for (i = 1; i < n; i++)
+	{
+		key = arr[i];
+		j = i - 1;
+		while (j >= 0 && arr[j] > key)
+		{
+			arr[j + 1] = arr[j];
+			j--;
+		}
+		arr[j + 1] = key;
+	}
+}
+
+// MH: per-client version of SV_CalcPings (plus Wave 2 trimmed-median RTT & p95/jitter stats)
 static void SV_CalcPing (client_t *cl)
 {
 	int			j;
@@ -4194,8 +4354,359 @@ static void SV_CalcPing (client_t *cl)
 		cl->ping = 0;
 	}
 
+	/* Wave 2 A1 / A3.4: trimmed-median ping_net_ms, ping_p95_ms, and jitter_p95_ms */
+	if (cl->ping_sample_count > 0)
+	{
+		int n = cl->ping_sample_count;
+		int sorted[16];
+		int deltas[16];
+		int nd = 0;
+		int start_idx = (cl->ping_sample_idx + 16 - n) & 15;
+
+		for (j = 0; j < n; j++)
+			sorted[j] = cl->ping_samples[(start_idx + j) & 15];
+
+		for (j = 1; j < n; j++)
+		{
+			int d = sorted[j] - sorted[j - 1];
+			if (d < 0)
+				d = -d;
+			deltas[nd++] = d;
+		}
+
+		SV_SortIntsSmall (sorted, n);
+		cl->ping_net_ms = sorted[n / 2];
+		cl->ping_p95_ms = (n >= 8) ? sorted[n - 2] : sorted[n - 1];
+
+		if (nd > 0)
+		{
+			SV_SortIntsSmall (deltas, nd);
+			cl->jitter_p95_ms = (nd >= 8) ? deltas[nd - 2] : deltas[nd - 1];
+		}
+		else
+		{
+			cl->jitter_p95_ms = 0;
+		}
+	}
+	else
+	{
+		cl->ping_net_ms = cl->ping;
+		cl->ping_p95_ms = cl->ping;
+		cl->jitter_p95_ms = 0;
+	}
+
 	// let the game dll know about the ping
 	cl->edict->client->ping = cl->ping;
+}
+
+/*
+===================
+Wave 2 A4 Tier 1 (sv_cmdqueue) & B4 (clock dilation) Helpers
+===================
+*/
+static void SV_DrainClientCmdQueue (client_t *cl, int64 *out_newest_arrival_us)
+{
+	int			drained = 0;
+	int64		newest_us = 0;
+	client_t	*saved_client = sv_client;
+	edict_t		*saved_player = sv_player;
+
+	if (!cl || cl->cmdqueue_count <= 0)
+		return;
+
+	if (cl->state != cs_spawned || !cl->edict || !cl->edict->inuse)
+	{
+		cl->cmdqueue_count = 0;
+		cl->cmdqueue_head = 0;
+		return;
+	}
+
+	sv_client = cl;
+	sv_player = cl->edict;
+
+	while (cl->cmdqueue_count > 0)
+	{
+		int idx = cl->cmdqueue_head;
+		usercmd_t cmd = cl->cmdqueue[idx].cmd;
+		int entry_al = cl->cmdqueue[idx].antilag_time;
+		qboolean entry_subtick = cl->cmdqueue[idx].has_subtick;
+		int saved_al = cl->antilag_time;
+
+		if (cl->cmdqueue[idx].arrival_us > newest_us)
+			newest_us = cl->cmdqueue[idx].arrival_us;
+
+		cl->cmdqueue_head = (cl->cmdqueue_head + 1) % SV_CMDQUEUE_MAX;
+		cl->cmdqueue_count--;
+
+		cl->antilag_time = entry_al;
+		if (entry_subtick)
+		{
+			cl->has_subtick_fire = true;
+			cl->subtick_render_frame = cl->cmdqueue[idx].subtick_render_frame;
+			cl->subtick_render_offset_ms = cl->cmdqueue[idx].subtick_render_offset_ms;
+			cl->subtick_pitch = cl->cmdqueue[idx].subtick_pitch;
+			cl->subtick_yaw = cl->cmdqueue[idx].subtick_yaw;
+		}
+		else
+		{
+			cl->has_subtick_fire = false;
+		}
+
+		SV_ClientThink (cl, &cmd);
+		cl->has_subtick_fire = false;
+
+		if (saved_al > cl->antilag_time)
+			cl->antilag_time = saved_al;
+
+		drained++;
+		if (cl->state != cs_spawned)
+		{
+			cl->cmdqueue_count = 0;
+			cl->cmdqueue_head = 0;
+			break;
+		}
+	}
+
+	sv_client = saved_client;
+	sv_player = saved_player;
+
+	if (out_newest_arrival_us && drained > 0)
+		*out_newest_arrival_us = newest_us;
+}
+
+static void SV_EnqueueOrRunCmd (client_t *cl, usercmd_t *cmd, qboolean use_subtick)
+{
+	if (!sv_cmdqueue || !sv_cmdqueue->intvalue || cl->cmdqueue_count >= SV_CMDQUEUE_MAX)
+	{
+		if (cl->cmdqueue_count > 0)
+			SV_DrainClientCmdQueue (cl, NULL);
+		if (!use_subtick)
+			cl->has_subtick_fire = false;
+		SV_ClientThink (cl, cmd);
+		cl->has_subtick_fire = false;
+		return;
+	}
+
+	{
+		int slot = (cl->cmdqueue_head + cl->cmdqueue_count) % SV_CMDQUEUE_MAX;
+		cl->cmdqueue[slot].cmd = *cmd;
+		cl->cmdqueue[slot].antilag_time = cl->antilag_time;
+		cl->cmdqueue[slot].has_subtick = (use_subtick && cl->has_subtick_fire) ? true : false;
+		if (cl->cmdqueue[slot].has_subtick)
+		{
+			cl->cmdqueue[slot].subtick_render_frame = cl->subtick_render_frame;
+			cl->cmdqueue[slot].subtick_render_offset_ms = cl->subtick_render_offset_ms;
+			cl->cmdqueue[slot].subtick_pitch = cl->subtick_pitch;
+			cl->cmdqueue[slot].subtick_yaw = cl->subtick_yaw;
+			cl->has_subtick_fire = false;
+		}
+		cl->cmdqueue[slot].arrival_us = Sys_Microseconds ();
+		cl->cmdqueue_count++;
+
+		/* Advance shadow antilag_time so subsequent queued cmds in same tick preserve exact held-spray rewind timestamps */
+		cl->antilag_time += cmd->msec;
+		if (cl->lastframe > 0)
+		{
+			int sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
+			int frametime = (cl->lastframe - sv.randomframe) * cl->framediv * (1000 / sfps);
+			if (cl->antilag_time > frametime)
+				cl->antilag_time = frametime;
+		}
+	}
+}
+
+void SV_DrainCommandQueues (int64 tick_deadline_us)
+{
+	int			i;
+	client_t	*cl;
+
+	(void)tick_deadline_us;
+
+	if (!svs.clients || !maxclients || sv_paused->intvalue)
+		return;
+
+	for (i = 0, cl = svs.clients; i < maxclients->intvalue; i++, cl++)
+	{
+		int64 newest_us = 0;
+
+		if (cl->state != cs_spawned || cl->cmdqueue_count <= 0)
+			continue;
+
+		SV_DrainClientCmdQueue (cl, &newest_us);
+
+		/* Wave 2 B4 (CD-3): crystal-drift clock feedback driven strictly from post-drain cl->commandMsec
+		 * headroom EWMA vs +20ms target cushion (clamped +/-2000ppm, <= 2Hz, +ppm gated on dropped==0). */
+#if KINGPIN
+		if (newest_us > 0 && sv_clock_feedback && sv_clock_feedback->intvalue
+			&& (cl->kpxnet_active & KPXNET_CLKDIL) && cl->state == cs_spawned
+			&& !(cl->edict->svflags & SVF_NOCLIENT))
+		{
+			float headroom = (float)cl->commandMsec;
+			int ppm = 0;
+
+			if (headroom < -20.0f)
+				headroom = -20.0f;
+			if (headroom > 100.0f)
+				headroom = 100.0f;
+
+			if (!cl->clk_ewma_inited)
+			{
+				cl->cmd_headroom_ewma_ms = headroom;
+				cl->clk_ewma_inited = true;
+			}
+			else
+			{
+				cl->cmd_headroom_ewma_ms += (headroom - cl->cmd_headroom_ewma_ms) * 0.0625f;
+			}
+
+			if (cl->cmd_headroom_ewma_ms < 10.0f)
+			{
+				ppm = (int)((cl->cmd_headroom_ewma_ms - 20.0f) * 100.0f);
+				if (ppm < -2000)
+					ppm = -2000;
+				if (ppm > -100)
+					ppm = -100;
+			}
+			else if (cl->cmd_headroom_ewma_ms > 40.0f && cl->netchan.dropped == 0)
+			{
+				ppm = (int)((cl->cmd_headroom_ewma_ms - 20.0f) * 50.0f);
+				if (ppm > 2000)
+					ppm = 2000;
+				if (ppm < 100)
+					ppm = 100;
+			}
+			else
+			{
+				ppm = 0;
+			}
+
+			if (ppm != cl->clk_last_ppm && (curtime - cl->clk_last_sent_ms) >= 500u)
+			{
+				MSG_BeginWriting (svc_stufftext);
+				MSG_WriteString (va ("\177p clk %d\n", ppm));
+				SV_AddMessage (cl, true);
+				cl->clk_last_ppm = ppm;
+				cl->clk_last_sent_ms = curtime;
+			}
+		}
+#endif
+	}
+}
+
+/*
+===================
+SV_HandleClientLastFrame
+
+Shared delta-ack, ping/jitter telemetry, antilag_time, and A3.4 framediv
+auto-promotion handler for both clc_move and clc_move_ext.
+===================
+*/
+static void SV_HandleClientLastFrame (client_t *cl, int lastframe, int cmd_msec)
+{
+	int framenum, ping, time;
+	int backup, sfps;
+
+	if (lastframe == cl->lastframe)
+		return;
+
+	cl->lastframe = lastframe;
+	sfps = (sv_fps && sv_fps->intvalue > 0) ? sv_fps->intvalue : 10;
+	framenum = sv.randomframe + sv.framenum / cl->framediv;
+
+	if (cl->lastframe <= 0 || cl->lastframe > framenum)
+		return;
+
+	backup = (int)SV_ClientUpdateBackup (cl);
+	if (framenum - cl->lastframe >= backup)
+	{
+		int cfps = cl->settings[CLSET_FPS] > 0 ? (int)cl->settings[CLSET_FPS] : 10;
+		ping = backup * (1000 / cfps);
+		cl->clean_delta_frames = 0;
+
+		// MH: reduce client's update rate if it's preventing delta compression
+		if (++cl->oldframes >= 20 && cl->settings[CLSET_FPS] > 10)
+		{
+			if (!cl->requested_fps)
+				cl->requested_fps = (int)cl->settings[CLSET_FPS];
+			SetClientUpdateRate (cl, cl->settings[CLSET_FPS] - 1);
+			cl->oldframes = 0;
+			cl->last_demote_ms = curtime;
+			if (cl->promote_backoff_s < 10)
+				cl->promote_backoff_s = 10;
+			else if (cl->promote_backoff_s < 30)
+				cl->promote_backoff_s = 30;
+			else
+				cl->promote_backoff_s = 60;
+		}
+	}
+	else
+	{
+		ping = curtime - cl->frames[cl->lastframe & SV_ClientUpdateMask (cl)].senttime;
+		cl->oldframes = 0;
+		SV_RecordPingSample (cl, ping);
+		cl->clean_delta_frames++;
+
+		/* Wave 2 A3.4: safe hysteresis auto-promotion back toward requested_fps */
+		if (sv_updaterate_promote && sv_updaterate_promote->intvalue
+			&& (svs.game_features & GMF_VARIABLE_FPS) && cl->has_varfps)
+		{
+			int cfps = cl->settings[CLSET_FPS] > 0 ? (int)cl->settings[CLSET_FPS] : 10;
+			int target_fps = cl->requested_fps > 0 ? cl->requested_fps : sfps;
+			int backoff_s = cl->promote_backoff_s >= 10 ? cl->promote_backoff_s : 10;
+
+			if (target_fps > sfps)
+				target_fps = sfps;
+
+			if (cfps < target_fps && cl->clean_delta_frames >= cfps * backoff_s
+				&& Netchan_GetLossPct64 (&cl->netchan) < 2)
+			{
+				int cand_fps = 0;
+				int cur_div = (cfps > 0) ? (sfps / cfps) : sfps;
+				int d;
+
+				for (d = cur_div - 1; d >= 1; d--)
+				{
+					int v;
+					if (sfps % d)
+						continue;
+					v = sfps / d;
+					if (v > cfps && v <= target_fps && (v % 10) == 0)
+					{
+						cand_fps = v;
+						break;
+					}
+				}
+
+				if (cand_fps > cfps)
+				{
+					int cand_tick = 1000 / cand_fps;
+					qboolean safe = true;
+
+					/* Fixed-16-frame clients MUST satisfy RTT+jitter safety gate before promoting */
+					if (!(cl->kpxnet_active & KPXNET_RING64))
+					{
+						if (cl->ping_p95_ms + 2 * cl->jitter_p95_ms + 2 * cand_tick >= 11 * cand_tick)
+							safe = false;
+					}
+
+					if (safe)
+						SetClientUpdateRate (cl, cand_fps);
+				}
+				cl->clean_delta_frames = 0;
+			}
+		}
+	}
+
+	cl->frame_latency[cl->lastframe & (LATENCY_COUNTS - 1)] = ping;
+	SV_CalcPing (cl);
+
+	// MH: update client's time for antilag
+	if (cl->netchan.dropped < 3 || cmd_msec >= cl->commandMsec)
+	{
+		time = (cl->lastframe - sv.randomframe - 1) * cl->framediv * (1000 / sfps) - cmd_msec;
+		if (cl->antilag_time < time)
+			cl->antilag_time = time;
+	}
 }
 
 #define	MAX_STRINGCMDS			8
@@ -4377,10 +4888,15 @@ void SV_ExecuteClientMessage (client_t *cl)
 			// MH: add elapsed time to command allowance
 			if (cl->lastcmd_time)
 			{
+				int burst_cap = (sv_enforcetime_burst && sv_enforcetime_burst->intvalue > 100)
+					? sv_enforcetime_burst->intvalue : 100;
+				if (burst_cap > 400)
+					burst_cap = 400;
+
 				cl->commandMsec += curtime - cl->lastcmd_time;
-				// MH: limit warping
-				if (cl->commandMsec > 100 && !(cl->edict->svflags & SVF_NOCLIENT))
-					cl->commandMsec = 100;
+				// MH + Wave 2 A4 Tier 3: allow burst up to sv_enforcetime_burst (220ms) bounded by 2s sustained cap
+				if (cl->commandMsec > burst_cap && !(cl->edict->svflags & SVF_NOCLIENT))
+					cl->commandMsec = burst_cap;
 
 				// MH: use the difference between time elapsed and command duration as a connection quality measure
 				if (cl->netchan.dropped < 3 && newcmd.msec < 100)
@@ -4421,49 +4937,8 @@ void SV_ExecuteClientMessage (client_t *cl)
 			}
 			cl->lastcmd_time = curtime;
 
-			// MH: latency checking moved from before to after checks above
-			if (lastframe != cl->lastframe)
-			{
-				int framenum, ping, time;
-
-				cl->lastframe = lastframe;
-
-				// MH: check if lastframe is too high (possibly from cl_updaterate change)
-				framenum = sv.randomframe + sv.framenum / cl->framediv;
-				if (cl->lastframe > 0 && cl->lastframe <= framenum)
-				{
-					// MH: check if lastframe is too old for ping measurement
-					if (framenum - cl->lastframe >= UPDATE_BACKUP)
-					{
-						int cfps = cl->settings[CLSET_FPS] > 0 ? (int)cl->settings[CLSET_FPS] : 10;
-//						ping = (framenum - cl->lastframe) * (1000 / cfps);
-						ping = UPDATE_BACKUP * (1000 / cfps);
-						// MH: reduce client's update rate if it's preventing delta compression
-						if (++cl->oldframes >= 20 && cl->settings[CLSET_FPS] > 10)
-						{
-							SetClientUpdateRate(sv_client, cl->settings[CLSET_FPS] - 1);
-							cl->oldframes = 0;
-						}
-					}
-					else
-					{
-						ping = curtime - cl->frames[cl->lastframe & UPDATE_MASK].senttime; // MH: using wall clock (not server time)
-						cl->oldframes = 0;
-					}
-					cl->frame_latency[cl->lastframe & (LATENCY_COUNTS - 1)] = ping;
-
-					// MH: update client's ping
-					SV_CalcPing(cl);
-
-					// MH: update client's time for antilag
-					if (cl->netchan.dropped < 3 || cmd_msec >= cl->commandMsec)
-					{
-						time = (cl->lastframe - sv.randomframe - 1) * cl->framediv * (1000 / sv_fps->intvalue) - cmd_msec;
-						if (cl->antilag_time < time)
-							cl->antilag_time = time;
-					}
-				}
-			}
+			// MH + Wave 2 A3.4: latency, ring64, antilag_time, and framediv promotion
+			SV_HandleClientLastFrame (cl, lastframe, cmd_msec);
 
 			//r1: reset idle time on activity
 			if (newcmd.buttons != oldcmd.buttons ||
@@ -4529,20 +5004,274 @@ void SV_ExecuteClientMessage (client_t *cl)
 						if (msec > 100)
 							msec = 100;
 						cl->lastcmd.msec = msec;
-						SV_ClientThink (cl, &cl->lastcmd);
+						SV_EnqueueOrRunCmd (cl, &cl->lastcmd, false);
 					}
 
 					if (net_drop > 1)
-						SV_ClientThink (cl, &oldest);
+						SV_EnqueueOrRunCmd (cl, &oldest, false);
 
 					if (net_drop > 0)
-						SV_ClientThink (cl, &oldcmd);
+						SV_EnqueueOrRunCmd (cl, &oldcmd, false);
 				}
-				SV_ClientThink (cl, &newcmd);
+				SV_EnqueueOrRunCmd (cl, &newcmd, false);
 			}
 
 			cl->lastcmd = newcmd;
 			break;
+
+#if KINGPIN
+		case clc_move_ext:
+		{
+			/* Wave 2 WC-2: clc_move_ext (opcode 7) with 4-arg checksum, 1..5 new / <=8 total cmds, inline interp_bias & subtick */
+			int			start_ofs, end_ofs;
+			int			ext_flags, counts, new_count, total_count;
+			uint32		newest_cmd_seq;
+			int			opt_interp_bias = -1;
+			qboolean	opt_has_subtick = false;
+			int			opt_render_frame = 0;
+			int			opt_render_offset_ms = 0;
+			float		opt_fire_pitch = 0.0f;
+			float		opt_fire_yaw = 0.0f;
+			usercmd_t	ext_cmds[8];
+			int			k, fresh_count, subtick_idx;
+
+			if (move_issued)
+			{
+				SV_KickClient (cl, "client issued clc_move_ext when move_issued", "SV_ExecuteClientMessage: clc_move_ext when move_issued\n");
+				return;
+			}
+			if (!(cl->kpxnet_offered & KPXNET_MCMD))
+			{
+				SV_KickClient (cl, "unnegotiated clc_move_ext", "SV_ExecuteClientMessage: clc_move_ext not negotiated\n");
+				return;
+			}
+			move_issued = true;
+
+			checksum = MSG_ReadByte (&net_message);
+			start_ofs = net_message.readcount;
+
+			ext_flags = MSG_ReadByte (&net_message);
+			if (ext_flags < 0 || (ext_flags & ~0x07) != 0)
+			{
+				SV_KickClient (cl, "invalid clc_move_ext flags", NULL);
+				return;
+			}
+
+			lastframe = MSG_ReadLong (&net_message);
+			counts = MSG_ReadByte (&net_message);
+			if (counts < 0)
+			{
+				SV_KickClient (cl, "bad clc_move_ext header", NULL);
+				return;
+			}
+			new_count = counts & 0x0F;
+			total_count = (counts >> 4) & 0x0F;
+			if (new_count < 1 || new_count > 5 || total_count < new_count || total_count > 8)
+			{
+				SV_KickClient (cl, "invalid clc_move_ext counts", NULL);
+				return;
+			}
+
+			newest_cmd_seq = (uint32)MSG_ReadLong (&net_message);
+
+			if (ext_flags & 0x01)
+			{
+				opt_interp_bias = MSG_ReadByte (&net_message);
+				if (opt_interp_bias < 0)
+				{
+					SV_KickClient (cl, "bad clc_move_ext interp_bias", NULL);
+					return;
+				}
+				if (opt_interp_bias > 75)
+					opt_interp_bias = 75;
+			}
+
+			if (ext_flags & 0x02)
+			{
+				uint16 opt_subtick_frac;
+				uint32 pitch_bits = 0, yaw_bits = 0;
+				if (!(cl->kpxnet_offered & KPXNET_SUBTICK))
+				{
+					SV_KickClient (cl, "unnegotiated clc_move_ext subtick", NULL);
+					return;
+				}
+				opt_render_frame = MSG_ReadLong (&net_message);
+				opt_render_offset_ms = MSG_ReadShort (&net_message);
+				opt_subtick_frac = (uint16)MSG_ReadShort (&net_message);
+				(void)opt_subtick_frac;
+				opt_fire_pitch = MSG_ReadFloat (&net_message);
+				opt_fire_yaw = MSG_ReadFloat (&net_message);
+				if (net_message.readcount > net_message.cursize)
+				{
+					SV_KickClient (cl, "bad clc_move_ext subtick read", NULL);
+					return;
+				}
+				/* Reject NaN/Inf via IEEE-754 exponent bits (safe even under GCC -ffast-math / -ffinite-math-only!) */
+				memcpy (&pitch_bits, &opt_fire_pitch, sizeof(pitch_bits));
+				memcpy (&yaw_bits, &opt_fire_yaw, sizeof(yaw_bits));
+				if (((pitch_bits & 0x7F800000u) != 0x7F800000u)
+					&& ((yaw_bits & 0x7F800000u) != 0x7F800000u)
+					&& opt_fire_pitch > -720.0f && opt_fire_pitch < 720.0f
+					&& opt_fire_yaw > -720.0f && opt_fire_yaw < 720.0f)
+				{
+					opt_has_subtick = true;
+				}
+			}
+
+			for (k = 0; k < total_count; k++)
+			{
+				usercmd_t *base = (k == 0) ? (usercmd_t *)&null_usercmd : &ext_cmds[k - 1];
+				MSG_ReadDeltaUsercmd (&net_message, base, &ext_cmds[k], cl->protocol_version);
+				if (net_message.readcount > net_message.cursize)
+				{
+					SV_KickClient (cl, "bad clc_move_ext usercmd read", NULL);
+					return;
+				}
+				if (cl->state == cs_spawned && ext_cmds[k].msec > 250)
+				{
+					Com_Printf ("EXPLOIT: Client %s[%s] tried to use illegal msec value: %d\n", LOG_EXPLOIT|LOG_SERVER, cl->name, NET_AdrToString (&cl->netchan.remote_address), ext_cmds[k].msec);
+					Blackhole (&cl->netchan.remote_address, true, sv_blackhole_mask->intvalue, BLACKHOLE_SILENT, "illegal msec value (%d)", ext_cmds[k].msec);
+					SV_KickClient (cl, "illegal pmove msec detected", NULL);
+					return;
+				}
+			}
+
+			end_ofs = net_message.readcount;
+			if (end_ofs > net_message.cursize)
+			{
+				SV_KickClient (cl, "bad clc_move_ext read", NULL);
+				return;
+			}
+
+			if (lastframe == -1 && cl->lastframe == -1)
+			{
+				if (++cl->nodeltaframes >= 100 && !sv_allownodelta->intvalue)
+				{
+					SV_KickClient (cl, "too many nodelta packets", "ERROR: You may not use cl_nodelta on this server as it consumes excessive bandwidth. Please set cl_nodelta 0. This error may also be caused by a very laggy connection.\n");
+					return;
+				}
+			}
+			else
+			{
+				cl->nodeltaframes = 0;
+			}
+
+			if (cl->state != cs_spawned)
+			{
+				cl->lastframe = -1;
+				break;
+			}
+
+			/* WC-2: verify 4-arg checksum BEFORE any state mutation */
+			calculatedChecksum = COM_BlockSequenceCheckByte (
+				net_message.data + start_ofs,
+				end_ofs - start_ofs,
+				cl->netchan.incoming_sequence,
+				cl->challenge);
+
+			if (calculatedChecksum != checksum)
+			{
+				Com_DPrintf ("Failed clc_move_ext checksum for %s (%d != %d)/%d\n",
+					cl->name, calculatedChecksum, checksum, cl->netchan.incoming_sequence);
+				return;
+			}
+
+			/* WC-1 fallback activation on first valid clc_move_ext */
+			if (!cl->kpxnet_active)
+			{
+				cl->kpxnet_active = cl->kpxnet_offered;
+				if (cl->kpxnet_active & KPXNET_RING64)
+					SV_EnsureClientBuffers (cl);
+			}
+
+			if (opt_interp_bias >= 0)
+				cl->interp_bias_ms = opt_interp_bias;
+
+			if (!cl->has_cmd_seq)
+			{
+				cl->last_executed_cmd_seq = newest_cmd_seq - (uint32)new_count;
+				cl->has_cmd_seq = true;
+			}
+
+			cmd_msec = 0;
+			fresh_count = 0;
+			subtick_idx = -1;
+			for (k = 0; k < total_count; k++)
+			{
+				uint32 seq_k = newest_cmd_seq - (uint32)(total_count - 1 - k);
+				if ((int32)(seq_k - cl->last_executed_cmd_seq) > 0)
+				{
+					cmd_msec += ext_cmds[k].msec;
+					fresh_count++;
+					if (opt_has_subtick && (ext_cmds[k].buttons & BUTTON_ATTACK))
+						subtick_idx = k;
+				}
+			}
+			if (opt_has_subtick && subtick_idx < 0 && fresh_count > 0)
+				subtick_idx = total_count - 1;
+
+			if (cl->lastcmd_time)
+			{
+				int burst_cap = (sv_enforcetime_burst && sv_enforcetime_burst->intvalue > 100)
+					? sv_enforcetime_burst->intvalue : 100;
+				if (burst_cap > 400)
+					burst_cap = 400;
+
+				cl->commandMsec += curtime - cl->lastcmd_time;
+				if (cl->commandMsec > burst_cap && !(cl->edict->svflags & SVF_NOCLIENT))
+					cl->commandMsec = burst_cap;
+			}
+			else
+			{
+				cl->quality_acc = cl->antilag_time = 0;
+				cl->commandMsec = cmd_msec;
+			}
+			cl->lastcmd_time = curtime;
+
+			SV_HandleClientLastFrame (cl, lastframe, cmd_msec);
+
+			if (ext_cmds[total_count - 1].buttons != cl->lastcmd.buttons
+				|| ext_cmds[total_count - 1].forwardmove != cl->lastcmd.forwardmove
+				|| ext_cmds[total_count - 1].sidemove != cl->lastcmd.sidemove
+				|| ext_cmds[total_count - 1].upmove != cl->lastcmd.upmove)
+				cl->idletime = 0;
+
+			cl->moved = true;
+			cl->netchan.countacks = true;
+
+			if (ext_cmds[total_count - 1].msec > 0
+				&& (!cl->minpacket || cl->minpacket > ext_cmds[total_count - 1].msec))
+				cl->minpacket = ext_cmds[total_count - 1].msec;
+
+			if (!sv_paused->intvalue && fresh_count > 0)
+			{
+				for (k = 0; k < total_count; k++)
+				{
+					uint32 seq_k = newest_cmd_seq - (uint32)(total_count - 1 - k);
+					if ((int32)(seq_k - cl->last_executed_cmd_seq) > 0)
+					{
+						qboolean attach_st = (k == subtick_idx && opt_has_subtick) ? true : false;
+						if (attach_st)
+						{
+							cl->has_subtick_fire = true;
+							cl->subtick_render_frame = opt_render_frame;
+							cl->subtick_render_offset_ms = opt_render_offset_ms;
+							cl->subtick_pitch = opt_fire_pitch;
+							cl->subtick_yaw = opt_fire_yaw;
+						}
+						SV_EnqueueOrRunCmd (cl, &ext_cmds[k], attach_st);
+					}
+				}
+			}
+
+			if ((int32)(newest_cmd_seq - cl->last_executed_cmd_seq) > 0)
+			{
+				cl->last_executed_cmd_seq = newest_cmd_seq;
+				cl->lastcmd = ext_cmds[total_count - 1];
+			}
+			break;
+		}
+#endif
 
 		case clc_stringcmd:
 			c = net_message.readcount;
@@ -4590,6 +5319,9 @@ void SV_ExecuteClientMessage (client_t *cl)
 			}
 			else if (++stringCmdCount <= MAX_STRINGCMDS)
 			{
+				/* Wave 2 A4: preserve strict causal ordering between queued usercmds and game stringcmds (e.g. weapon switch) */
+				if (cl->cmdqueue_count > 0)
+					SV_DrainClientCmdQueue (cl, NULL);
 				SV_ExecuteUserCommand (s);
 			}
 

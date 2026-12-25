@@ -202,26 +202,60 @@ void AntiLag_Start(edict_t *ent, qboolean useping)
 		tick_ms = 1;
 
 	// unify antilag time domain on sv.time (matching AntiLag_Update & SV_ClientThink)
+	// Wave 2 A1: use exact sv.tick_start_us so the first packet after a tick never jumps +tick_ms!
 	now_time = sv.time;
-	elapsed = svs.realtime - ((int)now_time - tick_ms);
+	if (sv.tick_start_us > 0)
+	{
+		int64 el_us = Sys_Microseconds () - sv.tick_start_us;
+		elapsed = (int)(el_us / 1000LL);
+	}
+	else
+		elapsed = svs.realtime - ((int)now_time - tick_ms);
 	if (elapsed < 0)
 		elapsed = 0;
 	else if (elapsed > tick_ms)
 		elapsed = tick_ms;
 	live_time = now_time + (uint32)elapsed;
 
-	// get time of client's shot (within limit)
-	if (useping)
+	// get time of client's shot (within RTT-above-interp limit)
 	{
-		cfps = (int)attacker->settings[CLSET_FPS];
-		if (cfps <= 0)
-			cfps = sfps;
-		time = (int)now_time - (attacker->ping + 1000 / cfps);
-	}
-	else
-		time = attacker->antilag_time;
+		int bias_ms = attacker->interp_bias_ms;
+		int fdiv = attacker->framediv > 0 ? attacker->framediv : 1;
+		int net_ping = attacker->ping_net_ms > 0 ? attacker->ping_net_ms : attacker->ping;
+		if (bias_ms < 0)
+			bias_ms = 0;
+		else if (bias_ms > 75)
+			bias_ms = 75;
 
-	limit = AntiLagExt_EffectiveLimitMs();
+		if (attacker->has_subtick_fire)
+		{
+			int max_claim = net_ping + fdiv * tick_ms + bias_ms + 40;
+			int t_view = (attacker->subtick_render_frame - sv.randomframe) * fdiv * tick_ms + attacker->subtick_render_offset_ms;
+			if (t_view < (int)now_time - max_claim)
+				t_view = (int)now_time - max_claim;
+			if (t_view > (int)now_time)
+				t_view = (int)now_time;
+			time = t_view;
+		}
+		else if (useping)
+		{
+			/* Wave 2 A1: fix Stock 1.21 cfps fallback (sfps / framediv, not sfps!) */
+			cfps = (int)attacker->settings[CLSET_FPS];
+			if (cfps <= 0)
+			{
+				cfps = sfps / fdiv;
+				if (cfps < 1)
+					cfps = 1;
+			}
+			time = (int)now_time - (net_ping + 1000 / cfps + bias_ms);
+		}
+		else
+		{
+			time = attacker->antilag_time - bias_ms;
+		}
+	}
+
+	limit = AntiLagExt_EffectiveLimitForClient (attacker);
 	if (time < (int)now_time - limit)
 		time = (int)now_time - limit;
 	if (time < 1)

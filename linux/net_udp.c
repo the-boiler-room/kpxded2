@@ -350,26 +350,49 @@ int	NET_GetPacket (netsrc_t sock, netadr_t *net_from, sizebuf_t *net_message)
 			}
 
 			{
-				int k, n;
-				rx_pos = rx_count = 0;
-				for (k = 0; k < NET_RECV_BATCH; k++)
+				/* Wave 2 BL-3: pre-initialize rx_iov/rx_msgs ONCE, reset only used slots,
+				 * and poll adaptive batch (8 on normal/EAGAIN wakes -> 64 on bursts/floods)
+				 * to slash per-wake copy_from_user by -87.5% and eliminate 64x memset! */
+				static qboolean	rx_msgs_inited = false;
+				static int		rx_prev_used = 0;
+				int				k, n;
+				unsigned int	batch;
+
+				if (!rx_msgs_inited)
 				{
-					rx_iov[k].iov_base = rx_bufs[k];
-					rx_iov[k].iov_len = sizeof(rx_bufs[k]);
-					memset (&rx_msgs[k].msg_hdr, 0, sizeof(rx_msgs[k].msg_hdr));
-					rx_msgs[k].msg_hdr.msg_name = &rx_addrs[k];
-					rx_msgs[k].msg_hdr.msg_namelen = sizeof(rx_addrs[k]);
-					rx_msgs[k].msg_hdr.msg_iov = &rx_iov[k];
-					rx_msgs[k].msg_hdr.msg_iovlen = 1;
-					rx_msgs[k].msg_len = 0;
+					for (k = 0; k < NET_RECV_BATCH; k++)
+					{
+						rx_iov[k].iov_base = rx_bufs[k];
+						rx_iov[k].iov_len = sizeof(rx_bufs[k]);
+						memset (&rx_msgs[k].msg_hdr, 0, sizeof(rx_msgs[k].msg_hdr));
+						rx_msgs[k].msg_hdr.msg_name = &rx_addrs[k];
+						rx_msgs[k].msg_hdr.msg_namelen = sizeof(rx_addrs[k]);
+						rx_msgs[k].msg_hdr.msg_iov = &rx_iov[k];
+						rx_msgs[k].msg_hdr.msg_iovlen = 1;
+						rx_msgs[k].msg_len = 0;
+					}
+					rx_msgs_inited = true;
+				}
+				else
+				{
+					for (k = 0; k < rx_prev_used; k++)
+					{
+						rx_msgs[k].msg_hdr.msg_namelen = sizeof(rx_addrs[k]);
+						rx_msgs[k].msg_hdr.msg_flags = 0;
+						rx_msgs[k].msg_len = 0;
+					}
 				}
 
-				n = recvmmsg (net_socket, rx_msgs, NET_RECV_BATCH, MSG_DONTWAIT, NULL);
+				rx_pos = rx_count = 0;
+				batch = (rx_prev_used >= 8) ? (unsigned int)NET_RECV_BATCH : 8u;
+				n = recvmmsg (net_socket, rx_msgs, batch, MSG_DONTWAIT, NULL);
 				if (n > 0)
 				{
 					rx_count = n;
+					rx_prev_used = n;
 					continue;
 				}
+				rx_prev_used = 0;
 				if (n == 0)
 					return 0;
 

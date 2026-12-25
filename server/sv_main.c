@@ -147,6 +147,40 @@ cvar_t	*sv_uptime;
 cvar_t	*sv_autorecord;
 cvar_t	*sv_autorecord_max;
 
+/* Wave 2 individually cvar-toggleable netcode & wire contract cvars */
+cvar_t	*sv_antilag_force_engine;
+cvar_t	*sv_packetdup_adaptive;
+cvar_t	*sv_ent_priority;
+cvar_t	*sv_ratedrop_reliable;
+cvar_t	*sv_updaterate_promote;
+cvar_t	*sv_rate_fix_legacy;
+cvar_t	*sv_enforcetime_burst;
+cvar_t	*sv_cmdqueue;
+cvar_t	*sv_antiwallhack_peeker;
+cvar_t	*sv_nodelta_lean;
+cvar_t	*sv_download_global_maxrate;
+cvar_t	*sv_kpxnet;
+cvar_t	*sv_clock_feedback;
+cvar_t	*sv_event_redundancy;
+
+uint32 SV_KpxNetEnabledMask (void)
+{
+	uint32 mask = 0;
+
+	if (!sv_kpxnet || !sv_kpxnet->intvalue)
+		return 0;
+
+	mask = KPXNET_RING64 | KPXNET_MCMD | KPXNET_SUBTICK | KPXNET_CRDR2 | KPXNET_HITCONF;
+#ifdef KPX_HAS_ZSTD
+	mask |= KPXNET_ZSNAP;
+#endif
+	if (sv_event_redundancy && sv_event_redundancy->intvalue)
+		mask |= KPXNET_EVRED;
+	if (sv_clock_feedback && sv_clock_feedback->intvalue)
+		mask |= KPXNET_CLKDIL;
+	return mask;
+}
+
 #if !KINGPIN
 cvar_t	*sv_strafejump_hack;
 #endif
@@ -532,6 +566,17 @@ void SV_CleanClient (client_t *drop)
 	}
 
 	Netchan_FreeKPX (&drop->netchan);
+	drop->netchan.dup_deferred_pending = false;
+	drop->cmdqueue_count = 0;
+	drop->cmdqueue_head = 0;
+	drop->kpxnet_offered = 0;
+	drop->kpxnet_active = 0;
+	drop->kpxnet_dict_id = 0;
+	drop->has_cmd_seq = false;
+	drop->has_subtick_fire = false;
+	drop->evred_prev_count = 0;
+	drop->clk_ewma_inited = false;
+	drop->clk_last_ppm = 0;
 
 	// MH: client demo
 	if (drop->demofile)
@@ -1436,6 +1481,7 @@ static void SVC_DirectConnect (void)
 	qboolean	opt_xdl = false;
 	int			opt_compress = 0;
 	uint32		opt_patched = 0;
+	uint32		opt_kpxnet = 0;
 
 	qboolean	allowed;
 
@@ -1475,6 +1521,8 @@ static void SVC_DirectConnect (void)
 			opt_vmapcat = true;
 		else if (!strcmp(p, "kpxopts=1"))
 			opt_kpxopts = true;
+		else if (!strncmp(p, "kpxnet=", 7))
+			opt_kpxnet = (uint32)strtoul(p + 7, NULL, 16);
 	}
 
 	//r1: check version first of all
@@ -2135,6 +2183,11 @@ gotnewcl:
 	newcl->has_vote_mapcat = opt_vmapcat;
 	newcl->has_kpxopts = opt_kpxopts;
 	newcl->kpx_capable = opt_kpx_capable;
+	newcl->kpxnet_offered = opt_kpxnet & SV_KpxNetEnabledMask ();
+	newcl->kpxnet_active = 0;
+	newcl->kpxnet_dict_id = 0;
+	newcl->has_cmd_seq = false;
+	newcl->promote_backoff_s = 10;
 	newcl->vote_map_cursor = -1;
 	newcl->protocol = protocol;
 	newcl->codec = SV_Codec_SelectForClient (newcl);
@@ -2237,6 +2290,7 @@ gotnewcl:
 
 	//moved netchan to here so userinfo changes can see remote address
 	Netchan_Setup (NS_SERVER, &newcl->netchan, adr, protocol, qport, msglen);
+	newcl->netchan.s2c_tick_ms = 100;
 	if (protocol == PROTOCOL_KPX)
 	{
 		if (!Netchan_EnableKPX (&newcl->netchan, (int)sv.kpx_caps.max_msglen))
@@ -3446,7 +3500,8 @@ requestfps:
 
 #if KINGPIN
 			// MH + KPX: update download speed if bandwidth or maxrate is limited
-			if (cl->download && (sv_bandwidth->intvalue > 0 || sv_download_maxrate->intvalue > 0))
+			if (cl->download && (sv_bandwidth->intvalue > 0 || sv_download_maxrate->intvalue > 0
+				|| (sv_download_global_maxrate && sv_download_global_maxrate->intvalue > 0)))
 			{
 				int rate = SV_GetDownloadRateForClient (cl);
 				int dt;
@@ -3572,6 +3627,9 @@ static void SV_RunGameFrame (void)
 	// MH: update antilag state
 	if (sv_antilag->intvalue)
 		AntiLag_Update();
+
+	/* Wave 2 A1: stamp exact tick completion time matching sv.time / AntiLag_Update history head */
+	sv.tick_start_us = Sys_Microseconds ();
 
 #ifndef DEDICATED_ONLY
 	if (host_speeds->intvalue)
@@ -3763,6 +3821,7 @@ void SV_Frame (int msec)
 	int sfps;
 	int64 now_us;
 	int64 rem_us;
+	int64 next_dup_us = 0;
 
 #ifndef DEDICATED_ONLY
 	time_before_game = time_after_game = 0;
@@ -3817,8 +3876,13 @@ void SV_Frame (int msec)
 	if (!svs.initialized)
 		return;
 
-	// KPX: immediately kick off downloads whose background compression/caching just completed
-	SV_PumpReadyDownloads ();
+	// KPX (#186 early-wake opt): O(1) guard skips client loops on ~1,250 early wakes/sec when idle/clean
+	if (sv_active_dlcache_clients > 0)
+		SV_PumpReadyDownloads ();
+
+	// Wave 2 A2: fire due temporally spaced deferred duplicates and track next wakeup
+	if (netchan_has_deferred_dup)
+		next_dup_us = SV_PumpDeferredDups (Sys_Microseconds ());
 
 	// Re-sync idle state AFTER SV_ReadPackets() so mid-frame g_idle 1->0 wakeups
 	// reset sv_tick_clock once without a 2-tick double-reset penalty.
@@ -3826,8 +3890,16 @@ void SV_Frame (int msec)
 		prev_was_idle = 1;
 	was_idle = g_idle->intvalue;
 
-	// Update shared-memory heartbeat & honor supervisor quit/reload control
-	SV_WatchdogPollAndBeat ();
+	// Update shared-memory heartbeat & honor supervisor quit/reload control (throttled on early wakes)
+	if (WD_WorkerIsActive ())
+	{
+		static uint32 s_wd_last_early_ms = 0;
+		if ((curtime - s_wd_last_early_ms) >= 100u)
+		{
+			SV_WatchdogPollAndBeat ();
+			s_wd_last_early_ms = curtime;
+		}
+	}
 
 	// Rational microsecond tick pacer with non-blocking PID phase staggering
 	now_us = Sys_Microseconds ();
@@ -3915,7 +3987,12 @@ void SV_Frame (int msec)
 			NET_Sleep (sleep_ms);
 		}
 		else
-			NET_SleepUs (rem_us);
+		{
+			int64 sleep_us = rem_us;
+			if (next_dup_us > 0 && next_dup_us < sleep_us)
+				sleep_us = next_dup_us;
+			NET_SleepUs (sleep_us);
+		}
 
 #ifdef _WIN32
 		// MH: retake mutex
@@ -3963,6 +4040,9 @@ void SV_Frame (int msec)
 
 	// give the clients some timeslices
 	SV_GiveMsec ();
+
+	// Wave 2 A4 Tier 1 + B4: drain all deferred usercmds right before game tick (100% P32 cl_showmiss==0 safe)
+	SV_DrainCommandQueues (now_us);
 
 	// let everything in the world think and move
 	WD_WorkerSetStage ("SV_RunGameFrame");
@@ -4514,8 +4594,8 @@ void SV_Init (void)
 	sv_uptime = Cvar_Get ("sv_uptime", "1", 0); // MH: changed default from 0 to 1
 	sv_uptime->help = "Display the server uptime statistics in the info response shown to server browsers. Default 1.\n";
 
-	sv_autorecord = Cvar_Get ("sv_autorecord", "1", CVAR_ARCHIVE);
-	sv_autorecord->help = "Auto-record server demos when humans play. 0=off, 1=use sv_autorecord_max (50), >1=direct max cap, -1=unlimited. Default 1.\n";
+	sv_autorecord = Cvar_Get ("sv_autorecord", "0", CVAR_ARCHIVE);
+	sv_autorecord->help = "Auto-record server demos when humans play. 0=off (default), 1=use sv_autorecord_max (50), >1=direct max cap, -1=unlimited.\n";
 
 	sv_autorecord_max = Cvar_Get ("sv_autorecord_max", "50", CVAR_ARCHIVE);
 	sv_autorecord_max->help = "Maximum number of auto-recorded svauto_*.dm2 server demos to keep when sv_autorecord is 1. Default 50.\n";
@@ -4842,6 +4922,49 @@ void SV_Init (void)
 		cvar_t *sv_easy_ladders = Cvar_Get ("sv_easy_ladders", "1", 0);
 		sv_easy_ladders->help = "Allow players to smoothly detach from ladders without flypaper sticking. Default 1.\n";
 	}
+
+	/* Wave 2 individually cvar-toggleable netcode & wire contract cvars */
+	sv_antilag_force_engine = Cvar_Get ("sv_antilag_force_engine", "0", 0);
+	sv_antilag_force_engine->help = "Opt-in override: when 1 and sv_antilag != 0, disable Game DLL antilag so kpxded2 engine antilag runs instead. Default 0.\n";
+
+	sv_packetdup_adaptive = Cvar_Get ("sv_packetdup_adaptive", "1", 0);
+	sv_packetdup_adaptive->help = "Use 64-packet Nyquist sliding S2C loss estimator and temporally spaced deferred duplicates. Default 1.\n";
+
+	sv_ent_priority = Cvar_Get ("sv_ent_priority", "1", 0);
+	sv_ent_priority->help = "Prioritize players, rockets/grenades, movers, events, and attacker TE_BLOOD under entity cap and MTU overflow. Default 1.\n";
+
+	sv_ratedrop_reliable = Cvar_Get ("sv_ratedrop_reliable", "1", 0);
+	sv_ratedrop_reliable->help = "When SV_RateDrop suppresses an unreliable snapshot, purge stale unreliable events and still flush pending reliable messages. Default 1.\n";
+
+	sv_updaterate_promote = Cvar_Get ("sv_updaterate_promote", "1", 0);
+	sv_updaterate_promote->help = "Auto-promote demoted cl_updaterate back toward requested rate with RTT+jitter safety gate and hysteresis backoff. Default 1.\n";
+
+	sv_rate_fix_legacy = Cvar_Get ("sv_rate_fix_legacy", "1", 0);
+	sv_rate_fix_legacy->help = "Auto-upgrade stock 1999 modem/ISDN rate presets (<15000) to 25000 without overriding custom 15000-25000 settings. Default 1.\n";
+
+	sv_enforcetime_burst = Cvar_Get ("sv_enforcetime_burst", "220", 0);
+	sv_enforcetime_burst->help = "Short-burst commandMsec allowance in ms (100=legacy, 220=recommended; 1.000x wall-clock refill prevents sustained speedhacks). Default 220.\n";
+
+	sv_cmdqueue = Cvar_Get ("sv_cmdqueue", "1", 0);
+	sv_cmdqueue->help = "Defer mid-sleep usercmds and drain 100% right before SV_RunGameFrame for uniform per-tick simulation (P32 cl_showmiss==0 safe). Default 1.\n";
+
+	sv_antiwallhack_peeker = Cvar_Get ("sv_antiwallhack_peeker", "100", 0);
+	sv_antiwallhack_peeker->help = "Target-velocity wall-clipped peeker lead-time in ms for sv_antiwallhack (0=disabled, max 150). Default 100.\n";
+
+	sv_nodelta_lean = Cvar_Get ("sv_nodelta_lean", "1", 0);
+	sv_nodelta_lean->help = "Send a compact prioritized ~450-600B recovery anchor when a mid-game non-KPX client falls off delta history. Default 1.\n";
+
+	sv_download_global_maxrate = Cvar_Get ("sv_download_global_maxrate", "1200", 0);
+	sv_download_global_maxrate->help = "Aggregate download bandwidth ceiling in KB/s shared across concurrent downloaders when sv_bandwidth is 0 (0=uncapped). Default 1200.\n";
+
+	sv_kpxnet = Cvar_Get ("sv_kpxnet", "1", 0);
+	sv_kpxnet->help = "Enable opt-in Wave 2 KPX wire extensions negotiated via kpxnet=<hex> and two-phase \\x7Fp kpxack. Default 1.\n";
+
+	sv_clock_feedback = Cvar_Get ("sv_clock_feedback", "0", 0);
+	sv_clock_feedback->help = "Enable server-driven +/-2000ppm crystal-drift clock feedback (\\x7Fp clk) from commandMsec headroom for negotiated Wave 2 KPX clients. Default 0.\n";
+
+	sv_event_redundancy = Cvar_Get ("sv_event_redundancy", "1", 0);
+	sv_event_redundancy->help = "Enable <=64B svc_evred selective unreliable-event redundancy under >=2% live S2C loss for negotiated Wave 2 KPX clients. Default 1.\n";
 
 	SV_Vote_Init ();
 	SV_PluginInitCvars ();
