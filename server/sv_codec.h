@@ -23,7 +23,7 @@ of the License, or (at your option) any later version.
 struct client_s;
 
 #define KPX_SPLASH_ARMOR			8
-#define SV_IBSP_STOCK_MAX_LIGHTMAP	0x200000	/* 2 MiB stock 1.21 renderer lightmap cap */
+#define SV_IBSP_STOCK_MAX_LIGHTMAP	0x800000	/* 8 MiB stock 1.21 renderer lightmap headroom (16 MiB BSP hunk) */
 #define SV_IBSP_STOCK_MAX_FACES		65536
 #define SV_IBSP_STOCK_MAX_VERTS		65536
 

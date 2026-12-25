@@ -540,7 +540,7 @@ static qboolean LegacyStock_CheckMapCompat (const client_t *cl, qboolean kpx_act
 		|| num_faces > SV_IBSP_STOCK_MAX_FACES
 		|| num_verts > SV_IBSP_STOCK_MAX_VERTS)
 	{
-		const char *limit_why = (lightmap_bytes > SV_IBSP_STOCK_MAX_LIGHTMAP) ? "lightmap > 2 MB"
+		const char *limit_why = (lightmap_bytes > SV_IBSP_STOCK_MAX_LIGHTMAP) ? "lightmap > 8 MB"
 			: ((num_faces > SV_IBSP_STOCK_MAX_FACES) ? "faces > 65536" : "vertices > 65536");
 		if (reject_msg && reject_size > 0)
 			Com_sprintf (reject_msg, (int)reject_size,

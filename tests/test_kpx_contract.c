@@ -575,17 +575,23 @@ static void test_p32_p33_sizing_and_compat (void)
 	CHECK (stock->max_visible_entities == 128 && mh->max_visible_entities == 128,
 		"legacy visible entity cap == 128");
 
-	/* IBSP >2MB lightmap: stock 1.21 rejected politely with KPX URL; MH Patch / SilentDuck & KPX allowed */
+	/* IBSP 2-8MB lightmaps (e.g. bom_dukeburger_b56 2.18MB, bom_soviet_b1 2.42MB) fit stock 1.21's 16MB BSP hunk */
+	reject[0] = 0;
+	CHECK (stock->check_map_compat (NULL, false, "", "bom_dukeburger_b56", 2288418, 12000, 18000,
+		reject, sizeof(reject)) == true,
+		"stock 1.21 allowed on standard Crash IBSP with 2.18MB lightmap");
+
+	/* IBSP >8MB lightmap: stock 1.21 rejected politely with KPX URL; MH Patch / SilentDuck & KPX allowed */
 	reject[0] = 0;
 	CHECK (stock->check_map_compat (NULL, false, "", "big_ibsp", SV_IBSP_STOCK_MAX_LIGHTMAP + 1, 1000, 2000,
 		reject, sizeof(reject)) == false,
-		"stock 1.21 rejected on IBSP >2MB lightmap");
-	CHECK (strstr (reject, KPX_UPDATE_SITE_URL) != NULL && strstr (reject, "lightmap > 2 MB") != NULL,
-		"stock 1.21 rejection cites lightmap > 2 MB and KPX URL");
+		"stock 1.21 rejected on IBSP >8MB lightmap");
+	CHECK (strstr (reject, KPX_UPDATE_SITE_URL) != NULL && strstr (reject, "lightmap > 8 MB") != NULL,
+		"stock 1.21 rejection cites lightmap > 8 MB and KPX URL");
 
 	CHECK (mh->check_map_compat (NULL, false, "", "big_ibsp", SV_IBSP_STOCK_MAX_LIGHTMAP + 1, 1000, 2000,
 		reject, sizeof(reject)) == true,
-		"MH Patch / SilentDuck allowed on IBSP >2MB lightmap");
+		"MH Patch / SilentDuck allowed on IBSP >8MB lightmap");
 
 	/* P33 active map: stock, MH, and KPX P32 rejected; KPX P33 accepted */
 	reject[0] = 0;

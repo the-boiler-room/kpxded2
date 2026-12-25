@@ -130,9 +130,6 @@ static qboolean SV_WorldspawnRequestsKPX (const char *entstr)
 
 qboolean SV_MapRequiresKPX (server_state_t serverstate, const char **out_reason)
 {
-	vec3_t	wmins, wmaxs;
-	int		i;
-
 	if (out_reason)
 		*out_reason = "";
 
@@ -169,16 +166,14 @@ qboolean SV_MapRequiresKPX (server_state_t serverstate, const char **out_reason)
 				*out_reason = "QBSP map";
 			return true;
 		}
-		CM_WorldBounds (wmins, wmaxs);
-		for (i = 0; i < 3; i++)
-		{
-			if (wmins[i] < -4095.0f || wmaxs[i] > 4095.0f)
-			{
-				if (out_reason)
-					*out_reason = "world bounds > 4096";
-				return true;
-			}
-		}
+		/*
+		 * Do NOT promote standard IBSP v38 maps based on CM_WorldBounds():
+		 * CMod_LoadSubmodels pads model[0] bounds by +-1 (turning 4095 into 4096),
+		 * and many stock-playable IBSP maps have sky/outer brushes or compiler
+		 * sentinel bounds (+-4096, +-8192, +-32768, +-99999) that load and play
+		 * cleanly on Protocol 32 in kpded2 and stock/MH Kingpin clients.
+		 * Genuine extended-world KPX maps use QBSP or worldspawn "kpx_only" "1".
+		 */
 		if (CM_NumInlineModels >= 254)
 		{
 			if (out_reason)
@@ -736,7 +731,7 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 		memcpy(playerskins, sv.configstrings[prev_ps], (size_t)prev_mc * MAX_QPATH);
 	}
 
-	// Load collision map FIRST so SV_MapRequiresKPX inspects real QBSP/bounds/areas/worldspawn
+	// Load collision map FIRST so SV_MapRequiresKPX inspects real QBSP/inline models/areas/worldspawn
 	if (serverstate != ss_game)
 	{
 		mapfile[0] = 0;
