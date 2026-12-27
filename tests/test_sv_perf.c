@@ -618,17 +618,17 @@ static void Test_VirtualAntilag (void)
 		AntiLag_Finish (NULL);
 	}
 
-	/* 3e. Live-head interpolation between newest history entry (t=4000, x=1600) and live edict (t=4020, x=1620) */
+	/* 3e. Never extend antilag into unsent live inter-tick state (clamp strictly to newest sent history entry t=4000, x=1600) */
 	{
 		sv.time = 4000;
-		svs.realtime = 3995; /* elapsed = 3995 - (4000 - 25) = 20ms => live_time = 4020 */
+		svs.realtime = 3995;
 		edicts[2].s.origin[0] = 1620.0f;
-		clients[0].antilag_time = 4010; /* halfway between 4000 and 4020 => x=1610 */
+		clients[0].antilag_time = 4010; /* newer than head snapshot 4000 -> must clamp to 1600.0f, never blend to live 1620.0f */
 		AntiLag_Start (&edicts[1], false);
 		{
 			const antilag_virtual_t *v1 = AntiLag_GetVirtualClient (1);
 			CHECK (v1 != NULL && v1->active && !v1->hidden);
-			CHECK (NearFloat (v1->origin[0], 1610.0f, 0.5f));
+			CHECK (NearFloat (v1->origin[0], 1600.0f, 0.01f));
 		}
 		AntiLag_Finish (NULL);
 	}

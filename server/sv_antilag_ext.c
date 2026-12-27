@@ -454,12 +454,11 @@ void AntiLagExt_Update (void)
 	}
 }
 
-static qboolean SampleClientPose (int clientnum, const edict_t *e, uint32 target_time, uint32 live_time, antilag_pose_t *out)
+static qboolean SampleClientPose (int clientnum, uint32 target_time, antilag_pose_t *out)
 {
 	int head;
 	int j, k;
 	const antilag_pose_t *hist;
-	const antilag_pose_t *head_rec;
 
 	if (!pose_history || clientnum < 0 || clientnum >= pose_history_cap)
 		return false;
@@ -467,7 +466,6 @@ static qboolean SampleClientPose (int clientnum, const edict_t *e, uint32 target
 	head = pose_head[clientnum];
 	j = k = head;
 	hist = pose_history[clientnum];
-	head_rec = &hist[head];
 
 	do
 	{
@@ -483,31 +481,7 @@ static qboolean SampleClientPose (int clientnum, const edict_t *e, uint32 target
 	if (!hist[j].time)
 		return false; /* hidden / unspawned / teleported */
 
-	if (j == k && j == head && target_time > head_rec->time)
-	{
-		int dt = (int)(live_time - head_rec->time);
-		if (dt > 0)
-		{
-			float frac = (float)(target_time - head_rec->time) / (float)dt;
-			if (frac < 0.0f) frac = 0.0f;
-			else if (frac > 1.0f) frac = 1.0f;
-
-			LerpVec3 (frac, head_rec->origin, e->s.origin, out->origin);
-			LerpAngles3 (frac, head_rec->angles, e->s.angles, out->angles);
-			LerpVec3 (frac, head_rec->mins, e->mins, out->mins);
-			LerpVec3 (frac, head_rec->maxs, e->maxs, out->maxs);
-			out->frame = (frac >= 0.5f) ? e->s.frame : head_rec->frame;
-		}
-		else
-		{
-			VectorCopy (e->s.origin, out->origin);
-			VectorCopy (e->s.angles, out->angles);
-			VectorCopy (e->mins, out->mins);
-			VectorCopy (e->maxs, out->maxs);
-			out->frame = e->s.frame;
-		}
-	}
-	else if (j != k && j != head)
+	if (j != k && j != head)
 	{
 		int dt = (int)(hist[k].time - hist[j].time);
 		if (dt > 0)
@@ -533,6 +507,7 @@ static qboolean SampleClientPose (int clientnum, const edict_t *e, uint32 target
 	}
 	else
 	{
+		/* Clamp strictly to the closest sent snapshot (never extend into unsent live inter-tick state) */
 		if (!hist[k].time)
 			return false;
 		VectorCopy (hist[k].origin, out->origin);
@@ -546,7 +521,7 @@ static qboolean SampleClientPose (int clientnum, const edict_t *e, uint32 target
 	return true;
 }
 
-void AntiLagExt_RewindBmodels (uint32 target_time, uint32 live_time)
+void AntiLagExt_RewindBmodels (uint32 target_time)
 {
 	int i;
 
@@ -561,7 +536,6 @@ void AntiLagExt_RewindBmodels (uint32 target_time, uint32 live_time)
 		const bmodel_track_t *tr = &bmodel_tracks[i];
 		edict_t *e;
 		int head, j, k;
-		const bmodel_sample_t *head_rec;
 		antilag_bmodel_virtual_t *bv;
 
 		if (!tr->inuse)
@@ -599,29 +573,7 @@ void AntiLagExt_RewindBmodels (uint32 target_time, uint32 live_time)
 			continue;
 		}
 
-		head_rec = &tr->samples[head];
-		if (j == k && j == head && target_time > head_rec->time)
-		{
-			int dt = (int)(live_time - head_rec->time);
-			if (dt > 0)
-			{
-				float frac = (float)(target_time - head_rec->time) / (float)dt;
-				if (frac < 0.0f) frac = 0.0f;
-				else if (frac > 1.0f) frac = 1.0f;
-				LerpVec3 (frac, head_rec->origin, e->s.origin, bv->origin);
-				LerpAngles3 (frac, head_rec->angles, e->s.angles, bv->angles);
-				LerpVec3 (frac, head_rec->absmin, e->absmin, bv->absmin);
-				LerpVec3 (frac, head_rec->absmax, e->absmax, bv->absmax);
-			}
-			else
-			{
-				VectorCopy (e->s.origin, bv->origin);
-				VectorCopy (e->s.angles, bv->angles);
-				VectorCopy (e->absmin, bv->absmin);
-				VectorCopy (e->absmax, bv->absmax);
-			}
-		}
-		else if (j != k && j != head)
+		if (j != k && j != head)
 		{
 			int dt = (int)(tr->samples[k].time - tr->samples[j].time);
 			if (dt > 0)
@@ -695,8 +647,8 @@ const antilag_bmodel_virtual_t *AntiLagExt_FindVirtualBmodel (int entnum)
 
 qboolean AntiLagExt_BeginFireScope (edict_t *attacker, qboolean useping)
 {
-	int i, mc, sfps, cfps, tick_ms, elapsed, limit, target_time;
-	uint32 now_time, live_time;
+	int i, mc, sfps, cfps, tick_ms, limit, target_time;
+	uint32 now_time;
 	client_t *att_cl;
 
 	if (scope_active)
@@ -726,18 +678,6 @@ qboolean AntiLagExt_BeginFireScope (edict_t *attacker, qboolean useping)
 		tick_ms = 1;
 
 	now_time = sv.time;
-	if (sv.tick_start_us > 0)
-	{
-		int64 el_us = Sys_Microseconds () - sv.tick_start_us;
-		elapsed = (int)(el_us / 1000LL);
-	}
-	else
-		elapsed = svs.realtime - ((int)now_time - tick_ms);
-	if (elapsed < 0)
-		elapsed = 0;
-	else if (elapsed > tick_ms)
-		elapsed = tick_ms;
-	live_time = now_time + (uint32)elapsed;
 
 	{
 		int bias_ms = att_cl->interp_bias_ms;
@@ -798,7 +738,7 @@ qboolean AntiLagExt_BeginFireScope (edict_t *attacker, qboolean useping)
 			continue;
 
 		scope_virtual[i].active = true;
-		if (!SampleClientPose (i, e, (uint32)target_time, live_time, &rewound))
+		if (!SampleClientPose (i, (uint32)target_time, &rewound))
 		{
 			scope_virtual[i].hidden = true;
 			continue;
@@ -835,7 +775,7 @@ qboolean AntiLagExt_BeginFireScope (edict_t *attacker, qboolean useping)
 		scope_virtual[i].absmax[2] = rewound.origin[2] + rewound.maxs[2] + 1.0f;
 	}
 
-	AntiLagExt_RewindBmodels ((uint32)target_time, live_time);
+	AntiLagExt_RewindBmodels ((uint32)target_time);
 
 	sv.antilag_lastclient = 0;
 	VectorClear (sv.antilag_lastdelta);

@@ -80,10 +80,9 @@ static void TimeShiftLerp(float frac, const vec3_t start, const vec3_t end, vec3
 	result[2] = start[2] + frac * (end[2] - start[2]);
 }
 
-static void TimeShiftClientVirtual(client_t *client, uint32 time, uint32 live_time, antilag_virtual_t *v)
+static void TimeShiftClientVirtual(client_t *client, uint32 time, antilag_virtual_t *v)
 {
 	int j, k;
-	const antilag_state_t *head_rec;
 
 	v->active = true;
 	v->hidden = false;
@@ -109,32 +108,7 @@ static void TimeShiftClientVirtual(client_t *client, uint32 time, uint32 live_ti
 		return;
 	}
 
-	head_rec = &client->antilag_history[client->antilag_head];
-
-	if (j == k && j == client->antilag_head && time > head_rec->time)
-	{
-		// live-head interpolation between newest history entry and live inter-tick position
-		int dt = (int)(live_time - head_rec->time);
-		if (dt > 0)
-		{
-			float frac = (float)(time - head_rec->time) / (float)dt;
-			if (frac < 0.0f)
-				frac = 0.0f;
-			else if (frac > 1.0f)
-				frac = 1.0f;
-
-			TimeShiftLerp(frac, head_rec->origin, client->edict->s.origin, v->origin);
-			TimeShiftLerp(frac, head_rec->mins, client->edict->mins, v->mins);
-			TimeShiftLerp(frac, head_rec->maxs, client->edict->maxs, v->maxs);
-		}
-		else
-		{
-			VectorCopy(client->edict->s.origin, v->origin);
-			VectorCopy(client->edict->mins, v->mins);
-			VectorCopy(client->edict->maxs, v->maxs);
-		}
-	}
-	else if (j != k && j != client->antilag_head)
+	if (j != k && j != client->antilag_head)
 	{
 		int dt = (int)(client->antilag_history[k].time - client->antilag_history[j].time);
 		if (dt > 0)
@@ -161,7 +135,7 @@ static void TimeShiftClientVirtual(client_t *client, uint32 time, uint32 live_ti
 	}
 	else
 	{
-		// otherwise use the closest that we have (may be latest or earliest)
+		// clamp to the closest sent history snapshot (newest if time >= head, never live unsent inter-tick state)
 		if (!client->antilag_history[k].time)
 		{
 			v->hidden = true;
@@ -183,8 +157,8 @@ static void TimeShiftClientVirtual(client_t *client, uint32 time, uint32 live_ti
 
 void AntiLag_Start(edict_t *ent, qboolean useping)
 {
-	int i, limit, time, sfps, cfps, tick_ms, elapsed;
-	uint32 now_time, live_time;
+	int i, limit, time, sfps, cfps, tick_ms;
+	uint32 now_time;
 	client_t *attacker, *client;
 
 	antilag_virtual_active = false;
@@ -202,20 +176,7 @@ void AntiLag_Start(edict_t *ent, qboolean useping)
 		tick_ms = 1;
 
 	// unify antilag time domain on sv.time (matching AntiLag_Update & SV_ClientThink)
-	// Wave 2 A1: use exact sv.tick_start_us so the first packet after a tick never jumps +tick_ms!
 	now_time = sv.time;
-	if (sv.tick_start_us > 0)
-	{
-		int64 el_us = Sys_Microseconds () - sv.tick_start_us;
-		elapsed = (int)(el_us / 1000LL);
-	}
-	else
-		elapsed = svs.realtime - ((int)now_time - tick_ms);
-	if (elapsed < 0)
-		elapsed = 0;
-	else if (elapsed > tick_ms)
-		elapsed = tick_ms;
-	live_time = now_time + (uint32)elapsed;
 
 	// get time of client's shot (within RTT-above-interp limit)
 	{
@@ -273,10 +234,10 @@ void AntiLag_Start(edict_t *ent, qboolean useping)
 
 		client = &svs.clients[i];
 		if (client->edict && client->edict != ent && client->edict->area.prev)
-			TimeShiftClientVirtual(client, (uint32)time, live_time, &antilag_virtual[i]);
+			TimeShiftClientVirtual(client, (uint32)time, &antilag_virtual[i]);
 	}
 
-	AntiLagExt_RewindBmodels((uint32)time, live_time);
+	AntiLagExt_RewindBmodels((uint32)time);
 	antilag_virtual_active = true;
 }
 

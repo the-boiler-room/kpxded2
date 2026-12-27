@@ -62,7 +62,7 @@ const antilag_virtual_t *AntiLagExt_GetScopeClient (int clientnum);
 void AntiLagExt_RecordScopeHit (const trace_t *tr, const edict_t *passedict);
 
 /* Moving SOLID_BSP bmodel virtual rewind (doors/lifts/trains, 128-frame ring) */
-void AntiLagExt_RewindBmodels (uint32 target_time, uint32 live_time);
+void AntiLagExt_RewindBmodels (uint32 target_time);
 void AntiLagExt_ClearVirtualBmodels (void);
 int AntiLagExt_GetVirtualBmodelCount (void);
 const antilag_bmodel_virtual_t *AntiLagExt_GetVirtualBmodelAt (int idx);

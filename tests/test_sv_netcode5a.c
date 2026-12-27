@@ -446,7 +446,7 @@ static void Test_MdxScopeAndMovingBmodels (void)
 	/* Moving door halfway interpolation between ticks: check bmodel interpolation at t=3987 (halfway 159..160) */
 	AntiLagExt_EndFireScope ();
 
-	AntiLagExt_RewindBmodels (3987, 4000);
+	AntiLagExt_RewindBmodels (3987);
 	{
 		const antilag_bmodel_virtual_t *bv = AntiLagExt_FindVirtualBmodel (85);
 		/* tick 159: z=318, yaw=6; tick 160: z=320, yaw=10; t=3987.5 => z~319, yaw~8 */
@@ -455,6 +455,21 @@ static void Test_MdxScopeAndMovingBmodels (void)
 		CHECK (AngleDiffDeg (bv->angles[YAW], 7.92f) < 0.25f);
 	}
 	AntiLagExt_ClearVirtualBmodels ();
+
+	/* Verify neither client pose nor bmodel rewind extends into unsent live state past head snapshot (t=4000) */
+	edicts[2].s.origin[0] = 1650.0f;
+	edicts[85].s.origin[2] = 350.0f;
+	clients[0].antilag_time = 4015;
+	CHECK (AntiLagExt_BeginFireScope (&edicts[1], false));
+	CHECK (NearF (edicts[2].s.origin[0], 1600.0f, 0.01f));
+	{
+		const antilag_bmodel_virtual_t *bv = AntiLagExt_FindVirtualBmodel (85);
+		CHECK (bv != NULL && bv->active && !bv->hidden);
+		CHECK (NearF (bv->origin[2], 320.0f, 0.01f));
+	}
+	AntiLagExt_EndFireScope ();
+	edicts[2].s.origin[0] = 1600.0f;
+	edicts[85].s.origin[2] = 320.0f;
 	sv_thinking_client = NULL;
 }
 
