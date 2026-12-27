@@ -76,14 +76,16 @@ Highlights
    - Win32 Job Object (KILL_ON_JOB_CLOSE) and Linux PR_SET_PDEATHSIG + systemd
      Type=notify (NOTIFY_SOCKET, zero libsystemd dependency).
 
-4. Wave 2 Netcode & FastDL upgrades (v2.4.0):
+4. Wave 2 Netcode & FastDL upgrades (v2.4.0 / v2.4.1):
    - Adaptive, half-tick spaced packet duplication (sv_packetdup_adaptive) that
      rescues real Wi-Fi/4G packet drops while eliminating duplicate waste on
      clean connections, plus reliable-channel protection under rate limits.
    - Moving SOLID_BSP bmodel antilag, lerp-aware sv_antilag_maxms (default
-     300 ms for international fairness), explicit GMF_KPX_ANTILAG_SCOPE
-     weapon-fire pose scope, hitch-tolerant sv_enforcetime_burst (default
-     220 ms), and wall-clipped sv_antiwallhack peeker lookahead.
+     300 ms for international fairness) strictly clamped to the newest sent
+     snapshot (no unseen live-head extrapolation), explicit
+     GMF_KPX_ANTILAG_SCOPE weapon-fire pose scope, hitch-tolerant
+     sv_enforcetime_burst (default 220 ms), and wall-clipped sv_antiwallhack
+     peeker lookahead.
    - Negotiated KPX client extensions (kpxnet 0x77): 64-slot delta ring for
      high-ping 40 Hz resilience, clc_move_ext sub-tick hitreg, svc_evred
      combat-event redundancy, svc_hitconfirm crosshair flash, and binary
