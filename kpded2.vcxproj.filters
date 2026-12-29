@@ -66,6 +66,9 @@
     <ClCompile Include="server\sv_ents.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="server\sv_movers.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="server\sv_game.c">
       <Filter>Source Files</Filter>
     </ClCompile>

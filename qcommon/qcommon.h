@@ -338,6 +338,14 @@ PROTOCOL
 #define	KPXNET_CRDR2		0x20u
 #define	KPXNET_HITCONF		0x40u
 #define	KPXNET_CLKDIL		0x80u
+#define	KPXNET_MOVERS		0x100u
+
+/* Wave 2 KPXNET_MOVERS (svc_movers opcode 31) per-entity flags */
+#define	KPX_MOVER_LINEAR		0x01u	/* 3x int16 vel in 1/4 u/s */
+#define	KPX_MOVER_ANGULAR		0x02u	/* 3x int16 avel in 1/16 deg/s */
+#define	KPX_MOVER_STOPPED		0x04u	/* mover just stopped; zero client extrapolation immediately */
+#define	KPX_MOVER_HAS_REMAIN	0x08u	/* uint16 remain_ms travel clamp (optional mod hint) */
+#define	KPX_MAX_SVC_MOVERS		32
 
 #define NET_NONE		0
 #define NET_CLIENT		1
@@ -388,6 +396,7 @@ enum svc_ops_e
 	svc_evred,					// KPX Wave 2 (28): <=64B selective unreliable-event redundancy
 	svc_cradar,					// KPX Wave 2 (29): compact binary Crash radar
 	svc_hitconfirm,				// KPX Wave 2 (30): guaranteed 6B attacker hit confirmation
+	svc_movers,					// KPX Wave 2 (31): active SOLID_BSP mover velocity & stop hints
 #else
 	// these ops are known to the game dll
 	svc_muzzleflash,

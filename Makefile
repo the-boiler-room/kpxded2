@@ -4,7 +4,7 @@ KPNPBUILDPATH=obj/kpnp
 
 ALLSRC:=cmd.c cl_votecore.c cmodel.c common.c cvar.c files.c md4.c net_chan.c \
 	     mersennetwister.c redblack.c sv_antilag.c sv_antilag_ext.c sv_ccmds.c sv_codec_kpx1.c sv_codec_legacy.c \
-	     sv_dlpolicy.c sv_ents.c sv_game.c sv_httpdl.c sv_init.c sv_kpnp_bridge.c sv_main.c sv_plugin.c sv_security.c \
+	     sv_dlpolicy.c sv_ents.c sv_game.c sv_httpdl.c sv_init.c sv_kpnp_bridge.c sv_main.c sv_movers.c sv_plugin.c sv_security.c \
 	     sv_send.c sv_user.c sv_vote.c sv_watchdog.c sv_watchdog_linux.c sv_world.c q_shlinux.c \
 	     sys_linux.c glob.c net_udp.c q_shared.c pmove.c \
 	     maxminddb.c data-pool.c

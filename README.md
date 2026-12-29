@@ -117,5 +117,5 @@ Licensed under the **GNU General Public License v2 or later** (see [`LICENSE`](L
 - **R1Q2 Dedicated Server** — Copyright (C) Richard "R1CH" Stanway
 - **kpded2** — Copyright (C) Monkey Harris
 - **KPX** — Copyright (C) Steve Carratt and KPX contributors
-- **libkpnp (`kp-community/kp-network-protocol`)** — Copyright (C) SilentDuck and contributors (public headers MIT, implementation GPL v2+)
+- **libkpnp (`kp-community/kp-network-protocol`)** — Copyright (C) Steve Carratt and contributors (public headers MIT, implementation GPL v2+)
 - **kpxded2** — Maintained by The Boiler Room

@@ -143,7 +143,7 @@ Attributions:
   - R1Q2 Dedicated Server (C) Richard "R1CH" Stanway
   - kpded2 (C) Monkey Harris
   - KPX extensions & contributions (C) Steve Carratt & KPX contributors
-  - libkpnp (RFC 0003 / kp-community/kp-network-protocol) (C) SilentDuck &
+  - libkpnp (RFC 0003 / kp-community/kp-network-protocol) (C) Steve Carratt &
     contributors (MIT public headers, GPL v2+ implementation)
   - kpxded2 architecture, watchdog, security, netcode & KPNP integration by
     The Boiler Room

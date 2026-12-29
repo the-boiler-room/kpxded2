@@ -853,6 +853,9 @@ int64	SV_PumpDeferredDups (int64 now_us);
 void	SV_DrainCommandQueues (int64 tick_deadline_us);
 void	SV_SendHitConfirm (client_t *cl, byte flags, uint16 dmg, byte weapon_id);
 void	SV_SendBinaryCradar (client_t *cl, int16 yaw_q4, uint16 range_u, uint32 rflags, int blip_count, const byte *blips_7b);
+void	SV_UpdateMoverTrack (void);
+void	SV_ResetMoverTrack (void);
+void	SV_WriteMoversForClient (client_t *client, sizebuf_t *msg);
 
 //void Master_Heartbeat (void);
 //void Master_Packet (void);

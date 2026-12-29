@@ -152,6 +152,7 @@ char *svc_strings[256] =
 	"svc_evred", // KPX Wave 2: selective unreliable-event redundancy
 	"svc_cradar", // KPX Wave 2: compact binary Crash radar
 	"svc_hitconfirm", // KPX Wave 2: priority attacker hit confirm
+	"svc_movers", // KPX Wave 2: active SOLID_BSP mover velocity & stop hints
 #else
 	"svc_muzzleflash",
 	"svc_muzzlflash2",

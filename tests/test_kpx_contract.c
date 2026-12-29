@@ -1107,6 +1107,200 @@ static void test_set_level_mode_edict_rebind (void)
 	s_maxcl_cvar.intvalue = saved_mc;
 }
 
+/*
+==============================================================================
+12. KPXNET_MOVERS (svc_movers opcode 31): full-tick tracking, quantization & stop TTL
+==============================================================================
+*/
+static void test_kpxnet_movers_contract (void)
+{
+	edict_t			*pool = NULL;
+	byte			dummy_gclient[64];
+	byte			dummy_es[64];
+	game_export_t	mock_ge;
+	game_export_t	*saved_ge = ge;
+	cvar_t			*saved_fps = sv_fps;
+	cvar_t			fps40;
+	client_t		cl;
+	entity_state_t	ent_ring[128];
+	byte			wire[256];
+	sizebuf_t		msg;
+	int				framenum;
+	int				t;
+
+	memset (&dummy_gclient, 0, sizeof(dummy_gclient));
+	memset (dummy_es, 0, sizeof(dummy_es));
+	memset (&mock_ge, 0, sizeof(mock_ge));
+	memset (&fps40, 0, sizeof(fps40));
+	memset (&cl, 0, sizeof(cl));
+	memset (ent_ring, 0, sizeof(ent_ring));
+
+	fps40.intvalue = 40;
+	fps40.value = 40.0f;
+	sv_fps = &fps40;
+
+	pool = (edict_t *)calloc (32, sizeof(edict_t));
+	CHECK (pool != NULL, "movers test allocated edict pool");
+	mock_ge.edicts = pool;
+	mock_ge.edict_size = (int)sizeof(edict_t);
+	mock_ge.num_edicts = 16;
+	mock_ge.max_edicts = 32;
+	ge = &mock_ge;
+
+	sv.state = ss_game;
+	svs.spawncount = 77;
+	sv.framenum = 100;
+	sv.randomframe = 0;
+	SV_ResetMoverTrack ();
+
+	/* ent 10: linear lift (+200 u/s Z -> +5u per 25ms tick); ent 11: rotating platform (+90 deg/s yaw -> +2.25 deg/tick)
+	 * ent 12: stationary SOLID_BSP; ent 13: moving SOLID_BBOX (must be excluded) */
+	pool[10].inuse = true; pool[10].solid = SOLID_BSP; pool[10].s.number = 10; pool[10].s.modelindex = 2; pool[10].s.solid = 31;
+	pool[11].inuse = true; pool[11].solid = SOLID_BSP; pool[11].s.number = 11; pool[11].s.modelindex = 3; pool[11].s.solid = 31;
+	pool[12].inuse = true; pool[12].solid = SOLID_BSP; pool[12].s.number = 12; pool[12].s.modelindex = 4; pool[12].s.solid = 31;
+	pool[13].inuse = true; pool[13].solid = SOLID_BBOX; pool[13].s.number = 13; pool[13].s.modelindex = 5; pool[13].s.solid = 100;
+
+	/* Tick 100: seed initial poses */
+	SV_UpdateMoverTrack ();
+
+	/* Tick 101: advance movers */
+	sv.framenum = 101;
+	pool[10].s.origin[2] = 5.0f;
+	pool[11].s.angles[1] = 2.25f;
+	pool[13].s.origin[0] = 10.0f;
+	SV_UpdateMoverTrack ();
+
+	cl.protocol = PROTOCOL_ORIGINAL;
+	cl.kpxnet_active = KPXNET_MOVERS;
+	cl.framediv = 1;
+	cl.entities = ent_ring;
+	cl.num_entities = 128;
+	pool[1].inuse = true;
+	pool[1].client = (struct gclient_s *)dummy_gclient;
+	cl.edict = &pool[1];
+	cl.entity_state = (struct cl_entity_state_s *)dummy_es;
+	cl.netchan.message.buffsize = 1390;
+	cl.netchan.message.cursize = 0;
+	cl.netchan.reliable_length = 0;
+	framenum = sv.randomframe + sv.framenum / cl.framediv;
+	cl.frames[framenum & UPDATE_MASK].first_entity = 0;
+	cl.frames[framenum & UPDATE_MASK].num_entities = 4;
+	ent_ring[0] = pool[10].s;
+	ent_ring[1] = pool[11].s;
+	ent_ring[2] = pool[12].s;
+	ent_ring[3] = pool[13].s;
+
+	/* Verify negotiated client receives exact svc_movers payload for ents 10 & 11 only */
+	SZ_Init (&msg, wire, sizeof(wire));
+	SV_WriteMoversForClient (&cl, &msg);
+	CHECK (msg.cursize == 6 + (3 + 6) + (3 + 6), "svc_movers exact wire length (6 header + 2x9 entries = 24B)");
+	CHECK (wire[0] == svc_movers, "wire[0] == svc_movers (31)");
+	CHECK (wire[5] == 2, "svc_movers emits exactly 2 active SOLID_BSP movers (excludes stationary & SOLID_BBOX)");
+	{
+		sizebuf_t rb;
+		int rframe, rcnt, e0, f0, vx0, vy0, vz0, e1, f1, ax1, ay1, az1;
+		SZ_Init (&rb, wire, msg.cursize);
+		rb.cursize = msg.cursize;
+		rb.readcount = 1;
+		rframe = MSG_ReadLong (&rb);
+		rcnt = MSG_ReadByte (&rb);
+		e0 = (unsigned short)MSG_ReadShort (&rb);
+		f0 = MSG_ReadByte (&rb);
+		vx0 = (short)MSG_ReadShort (&rb);
+		vy0 = (short)MSG_ReadShort (&rb);
+		vz0 = (short)MSG_ReadShort (&rb);
+		e1 = (unsigned short)MSG_ReadShort (&rb);
+		f1 = MSG_ReadByte (&rb);
+		ax1 = (short)MSG_ReadShort (&rb);
+		ay1 = (short)MSG_ReadShort (&rb);
+		az1 = (short)MSG_ReadShort (&rb);
+		CHECK (rframe == framenum && rcnt == 2, "svc_movers header frame and count match");
+		CHECK (e0 == 10 && f0 == KPX_MOVER_LINEAR && vx0 == 0 && vy0 == 0 && vz0 == 800,
+			   "ent 10 linear +200 u/s quantizes cleanly to +800 (1/4 u/s)");
+		CHECK (e1 == 11 && f1 == KPX_MOVER_ANGULAR && ax1 == 0 && ay1 == 1440 && az1 == 0,
+			   "ent 11 angular +90 deg/s quantizes cleanly to +1440 (1/16 deg/s)");
+	}
+
+	/* Verify non-negotiated and KPNP clients get 0 bytes */
+	cl.kpxnet_active = 0;
+	SZ_Init (&msg, wire, sizeof(wire));
+	SV_WriteMoversForClient (&cl, &msg);
+	CHECK (msg.cursize == 0, "unnegotiated client receives 0 svc_movers bytes");
+
+	cl.kpxnet_active = KPXNET_MOVERS;
+	cl.protocol = PROTOCOL_KPNP;
+	SZ_Init (&msg, wire, sizeof(wire));
+	SV_WriteMoversForClient (&cl, &msg);
+	CHECK (msg.cursize == 0, "PROTOCOL_KPNP client receives 0 svc_movers bytes");
+	cl.protocol = PROTOCOL_ORIGINAL;
+
+	/* Verify overflow guard skips writing when packet is nearly full */
+	SZ_Init (&msg, wire, 20);
+	SV_WriteMoversForClient (&cl, &msg);
+	CHECK (msg.cursize == 0 && !msg.overflowed, "near-full packet guard avoids overflow cleanly");
+
+	/* Carbon MUST-FIX #1 regression: post-SV_WriteReliableMessages MTU budget guard */
+	cl.netchan.message.buffsize = 1390;
+	cl.netchan.message.cursize = 825; /* newly packed reliable burst */
+	SZ_Init (&msg, wire, sizeof(wire));
+	msg.maxsize = 1360; /* stale pre-reliable maxsize */
+	msg.cursize = 560;  /* 825 + 560 = 1385 -> only 5B left in 1390B MTU! */
+	SV_WriteMoversForClient (&cl, &msg);
+	CHECK (msg.cursize == 560 && !msg.overflowed,
+		   "post-reliable MTU guard suppresses svc_movers when reliable+unreliable approaches 1390B");
+	cl.netchan.message.cursize = 0;
+
+	/* Carbon SHOULD-FIX #5 regression: same-tick edict modelindex reuse must NOT synthesize velocity spike */
+	sv.framenum = 102;
+	pool[10].s.modelindex = 9; /* reused slot with different bmodel */
+	pool[10].s.origin[2] = 500.0f;
+	SV_UpdateMoverTrack ();
+	framenum = sv.randomframe + sv.framenum / cl.framediv;
+	cl.frames[framenum & UPDATE_MASK].first_entity = 0;
+	cl.frames[framenum & UPDATE_MASK].num_entities = 4;
+	ent_ring[0] = pool[10].s;
+	ent_ring[1] = pool[11].s;
+	SZ_Init (&msg, wire, sizeof(wire));
+	SV_WriteMoversForClient (&cl, &msg);
+	CHECK (msg.cursize == 6 + 3 && wire[0] == svc_movers && wire[5] == 1 && wire[6] == 11 && wire[8] == KPX_MOVER_STOPPED,
+		   "modelindex reuse resets mover slot cleanly (no velocity spike) while ent 11 emits KPX_MOVER_STOPPED");
+
+	/* Re-seed ent 10 and move both on tick 103, then stop both on tick 104 */
+	sv.framenum = 103;
+	pool[10].s.origin[2] = 505.0f;
+	pool[11].s.angles[1] = 4.50f;
+	SV_UpdateMoverTrack ();
+
+	/* Tick 104: movers stop -> immediate KPX_MOVER_STOPPED signal (3B per mover, no vel payload) */
+	sv.framenum = 104;
+	SV_UpdateMoverTrack ();
+	framenum = sv.randomframe + sv.framenum / cl.framediv;
+	cl.frames[framenum & UPDATE_MASK].first_entity = 0;
+	cl.frames[framenum & UPDATE_MASK].num_entities = 4;
+	SZ_Init (&msg, wire, sizeof(wire));
+	SV_WriteMoversForClient (&cl, &msg);
+	CHECK (msg.cursize == 6 + 3 + 3 && wire[0] == svc_movers && wire[5] == 2 && wire[8] == KPX_MOVER_STOPPED && wire[11] == KPX_MOVER_STOPPED,
+		   "stopped movers emit compact KPX_MOVER_STOPPED immediately on stop tick");
+
+	/* Drain stop_ttl ticks (8 ticks at 40Hz) -> verify silence afterwards */
+	for (t = 0; t < 10; t++)
+	{
+		sv.framenum++;
+		SV_UpdateMoverTrack ();
+	}
+	framenum = sv.randomframe + sv.framenum / cl.framediv;
+	cl.frames[framenum & UPDATE_MASK].first_entity = 0;
+	cl.frames[framenum & UPDATE_MASK].num_entities = 4;
+	SZ_Init (&msg, wire, sizeof(wire));
+	SV_WriteMoversForClient (&cl, &msg);
+	CHECK (msg.cursize == 0, "stationary movers emit 0 bytes once stop_ttl expires");
+
+	SV_ResetMoverTrack ();
+	free (pool);
+	ge = saved_ge;
+	sv_fps = saved_fps;
+}
+
 int main (void)
 {
 	if (setjmp (abortframe))
@@ -1134,6 +1328,7 @@ int main (void)
 	test_step7_misc_and_dispatch ();
 	test_gamemap_p32_p33_transitions ();
 	test_set_level_mode_edict_rebind ();
+	test_kpxnet_movers_contract ();
 
 	printf ("test_kpx_contract: %d checks, %d failures\n", g_checks, g_fails);
 	return g_fails ? 1 : 0;

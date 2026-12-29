@@ -2300,6 +2300,7 @@ static qboolean SV_SendClientDatagram (client_t *client)
 	byte			*use_msg_buf;
 	sizebuf_t		msg;
 	int				ret;
+	qboolean		wrote_frame = false;
 	messagelist_t	*message, *last;
 #if KINGPIN
 	messagelist_t	*rmessage = NULL;
@@ -2583,6 +2584,8 @@ doneframe:
 		Com_Printf ("WARNING: Message overflow for %s after frame. Shouldn't happen!!\n", LOG_SERVER|LOG_WARNING, client->name);
 		SZ_Clear (&msg);
 	}
+
+	wrote_frame = (!client->nodata && msg.cursize > 0) ? true : false;
 
 	//msg at this point now contains the svc_frame
 	//now we fill it up with all the other unreliable messages, starting with the most "obvious"
@@ -2871,6 +2874,13 @@ doneframe:
 	// MH: client demo
 	if (client->demofile)
 		SV_WriteClientDemoMessage (client, msg.cursize, msg.data);
+
+#if KINGPIN
+	/* Wave 2 KPXNET_MOVERS: emit active SOLID_BSP mover velocities/stop hints after demo capture
+	 * so server-recorded client demos stay pure P32 while KPX clients get zero-overshoot movers. */
+	if (wrote_frame && !client->nodata && client->protocol != PROTOCOL_KPNP && (client->kpxnet_active & KPXNET_MOVERS))
+		SV_WriteMoversForClient (client, &msg);
+#endif
 
 	{
 		// MH: limit duplicates according to client's rate

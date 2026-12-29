@@ -89,6 +89,7 @@
     <ClCompile Include="server\sv_codec_legacy.c" />
     <ClCompile Include="server\sv_dlpolicy.c" />
     <ClCompile Include="server\sv_ents.c" />
+    <ClCompile Include="server\sv_movers.c" />
     <ClCompile Include="server\sv_game.c" />
     <ClCompile Include="server\sv_httpdl.c" />
     <ClCompile Include="server\sv_init.c" />

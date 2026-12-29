@@ -170,7 +170,7 @@ uint32 SV_KpxNetEnabledMask (void)
 	if (!sv_kpxnet || !sv_kpxnet->intvalue)
 		return 0;
 
-	mask = KPXNET_RING64 | KPXNET_MCMD | KPXNET_SUBTICK | KPXNET_CRDR2 | KPXNET_HITCONF;
+	mask = KPXNET_RING64 | KPXNET_MCMD | KPXNET_SUBTICK | KPXNET_CRDR2 | KPXNET_HITCONF | KPXNET_MOVERS;
 #ifdef KPX_HAS_ZSTD
 	mask |= KPXNET_ZSNAP;
 #endif
@@ -3614,6 +3614,7 @@ static void SV_RunGameFrame (void)
 		}
 
 		SV_ItemTimers_RunFrame ();
+		SV_UpdateMoverTrack ();
 
 		// never get more than one tic behind
 		if (sv.time < svs.realtime)

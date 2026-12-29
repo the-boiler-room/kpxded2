@@ -18,7 +18,7 @@ OBJS = \
 	$(OBJ)\cmd.obj $(OBJ)\cl_votecore.obj $(OBJ)\cmodel.obj $(OBJ)\common.obj $(OBJ)\cvar.obj $(OBJ)\files.obj \
 	$(OBJ)\md4.obj $(OBJ)\mersennetwister.obj $(OBJ)\net_chan.obj $(OBJ)\pmove.obj $(OBJ)\redblack.obj \
 	$(OBJ)\sv_antilag.obj $(OBJ)\sv_antilag_ext.obj $(OBJ)\sv_ccmds.obj $(OBJ)\sv_codec_kpx1.obj $(OBJ)\sv_codec_kpnp.obj $(OBJ)\sv_codec_legacy.obj \
-	$(OBJ)\sv_dlpolicy.obj $(OBJ)\sv_ents.obj $(OBJ)\sv_game.obj $(OBJ)\sv_httpdl.obj $(OBJ)\sv_init.obj $(OBJ)\sv_kpnp_bridge.obj $(OBJ)\sv_main.obj \
+	$(OBJ)\sv_dlpolicy.obj $(OBJ)\sv_ents.obj $(OBJ)\sv_game.obj $(OBJ)\sv_httpdl.obj $(OBJ)\sv_init.obj $(OBJ)\sv_kpnp_bridge.obj $(OBJ)\sv_main.obj $(OBJ)\sv_movers.obj \
 	$(OBJ)\sv_plugin.obj $(OBJ)\sv_security.obj $(OBJ)\sv_send.obj $(OBJ)\sv_user.obj $(OBJ)\sv_vote.obj \
 	$(OBJ)\sv_watchdog.obj $(OBJ)\sv_watchdog_win.obj $(OBJ)\sv_world.obj \
 	$(OBJ)\net_wins.obj $(OBJ)\q_shwin.obj $(OBJ)\sys_win.obj
@@ -29,7 +29,7 @@ LINK_OBJS = \
 	obj\cmd.obj obj\cl_votecore.obj obj\cmodel.obj obj\common.obj obj\cvar.obj obj\files.obj \
 	obj\md4.obj obj\mersennetwister.obj obj\net_chan.obj obj\pmove.obj obj\redblack.obj \
 	obj\sv_antilag.obj obj\sv_antilag_ext.obj obj\sv_ccmds.obj obj\sv_codec_kpx1.obj obj\sv_codec_kpnp.obj obj\sv_codec_legacy.obj \
-	obj\sv_dlpolicy.obj obj\sv_ents.obj obj\sv_game.obj obj\sv_httpdl.obj obj\sv_init.obj obj\sv_kpnp_bridge.obj obj\sv_main.obj \
+	obj\sv_dlpolicy.obj obj\sv_ents.obj obj\sv_game.obj obj\sv_httpdl.obj obj\sv_init.obj obj\sv_kpnp_bridge.obj obj\sv_main.obj obj\sv_movers.obj \
 	obj\sv_plugin.obj obj\sv_security.obj obj\sv_send.obj obj\sv_user.obj obj\sv_vote.obj \
 	obj\sv_watchdog.obj obj\sv_watchdog_win.obj obj\sv_world.obj \
 	obj\net_wins.obj obj\q_shwin.obj obj\sys_win.obj
@@ -76,9 +76,9 @@ $(OUT)\test_sv_perf.exe: tests\test_sv_perf.c server\sv_antilag.c server\sv_anti
 	@if not exist $(OUT)\testobj mkdir $(OUT)\testobj
 	cl $(TEST_CFLAGS) /Fo$(OUT)\testobj\ /Fe$@ tests\test_sv_perf.c server\sv_antilag.c server\sv_antilag_ext.c qcommon\cmodel.c
 
-$(OUT)\test_kpx_contract.exe: tests\test_kpx_contract.c server\sv_codec_legacy.c server\sv_codec_kpx1.c qcommon\net_chan.c qcommon\cmodel.c qcommon\common.c qcommon\md4.c game\q_shared.c server\sv_codec.h server\sv_perf.h
+$(OUT)\test_kpx_contract.exe: tests\test_kpx_contract.c server\sv_movers.c server\sv_codec_legacy.c server\sv_codec_kpx1.c qcommon\net_chan.c qcommon\cmodel.c qcommon\common.c qcommon\md4.c game\q_shared.c server\sv_codec.h server\sv_perf.h
 	@if not exist $(OUT)\testobj mkdir $(OUT)\testobj
-	cl $(TEST_CFLAGS) /Fo$(OUT)\testobj\ /Fe$@ tests\test_kpx_contract.c server\sv_codec_legacy.c server\sv_codec_kpx1.c qcommon\net_chan.c qcommon\cmodel.c qcommon\common.c qcommon\md4.c game\q_shared.c winmm.lib
+	cl $(TEST_CFLAGS) /Fo$(OUT)\testobj\ /Fe$@ tests\test_kpx_contract.c server\sv_movers.c server\sv_codec_legacy.c server\sv_codec_kpx1.c qcommon\net_chan.c qcommon\cmodel.c qcommon\common.c qcommon\md4.c game\q_shared.c winmm.lib
 
 $(OUT)\test_sv_netcode5a.exe: tests\test_sv_netcode5a.c server\sv_antilag.c server\sv_antilag_ext.c server\sv_httpdl.c qcommon\pmove.c server\sv_antilag_ext.h server\sv_httpdl.h qcommon\pmove_rules.h
 	@if not exist $(OUT)\testobj mkdir $(OUT)\testobj

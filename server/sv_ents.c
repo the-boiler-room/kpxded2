@@ -1698,6 +1698,7 @@ void SV_PurgeTickEntities (void)
 	sv_tick_ents_cap = 0;
 	sv_tick_ents_count = 0;
 	sv_tick_ents_frame = -1;
+	SV_ResetMoverTrack ();
 }
 
 void SV_Ents_PurgeTransient (void)
