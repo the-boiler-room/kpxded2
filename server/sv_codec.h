@@ -119,6 +119,12 @@ typedef struct sv_codec_s
 
 	qboolean		(*filter_dl_configstring)(const struct client_s *cl, const char *dl_path);
 
+	qboolean		(*translate_playerskin)(const struct client_s *cl,
+											qboolean is_crash_game,
+											const char *in_skin,
+											char *out_skin,
+											size_t out_size);
+
 	int				(*clamp_layout)(const struct client_s *cl, int netchan_buffsize);
 } sv_codec_t;
 
@@ -144,6 +150,8 @@ qboolean	SV_Codec_ParseKillerPlainMsg (const char *msg, char *killer_out, size_t
 qboolean	SV_Codec_TranslateKPXKillerToPlain (const char *msg, char *out, size_t out_size);
 qboolean	SV_Legacy_ParseStealthDoorPatch (const char *patch_str, int *entnum, int *channel, int *sound_idx, float *volume, float *attenuation, int *offset_ms);
 qboolean	SV_Legacy_ParseAutoBalPatch (const char *patch_str, int *team_num, char *team_name, size_t team_name_size);
+qboolean	SV_Legacy_TranslateCrashPlayerSkin (const char *in_skin, char *out_skin, size_t out_size);
+qboolean	SV_Legacy_IsCrashUniqueSkinDlPath (const char *dl_path);
 
 /* KPX v1 synced server-option registry (owned by sv_codec_kpx1.c) */
 #define KPX_SYNC_OPT_MAX			128

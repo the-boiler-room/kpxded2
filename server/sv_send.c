@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "server.h"
 #include "sv_kpnp_bridge.h"
+#include "../qcommon/cl_votecore.h"
 
 #ifdef KPX_HAS_ZSTD
 #include <zstd.h>
@@ -716,6 +717,11 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 	char			kpx_patch_copy[256];
 	client_t		*fallback_clients[MAX_CLIENTS];
 	int				num_fallback_clients = 0;
+	qboolean		have_legacy_playerskin = false;
+	int				playerskin_cs_index = -1;
+	char			playerskin_raw[MAX_QPATH];
+	client_t		*skin_fallback_clients[MAX_CLIENTS];
+	int				num_skin_fallback_clients = 0;
 
 	reliable = false;
 
@@ -797,6 +803,44 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 			kpx_patch_copy[plen] = 0;
 		}
 	}
+#if KINGPIN
+	if (msgtype == svc_configstring && MSG_GetLength () >= 4)
+	{
+		static int		s_mc_crash_spawncount = -1;
+		static qboolean	s_mc_is_crash_game = false;
+		const byte		*mdata = MSG_GetData ();
+		int				mlen = MSG_GetLength ();
+		uint16			cs_idx;
+		int				cs_playerskins = sv.kpx_active ? sv.kpx_caps.cs_playerskins : CS_PLAYERSKINS;
+		int				max_cl = maxclients ? maxclients->intvalue : MAX_CLIENTS;
+
+		if (s_mc_crash_spawncount != svs.spawncount)
+		{
+			s_mc_crash_spawncount = svs.spawncount;
+			s_mc_is_crash_game = (KP_Vote_IsCrashGamedir (FS_Gamedir ())
+				|| KP_Vote_IsCrashGamedir (Cvar_VariableString ("game"))) ? true : false;
+		}
+
+		memcpy (&cs_idx, mdata + 1, sizeof(cs_idx));
+		if (s_mc_is_crash_game
+			&& (int)cs_idx >= cs_playerskins && (int)cs_idx < cs_playerskins + max_cl
+			&& mdata[mlen - 1] == 0)
+		{
+			char probe_out[MAX_QPATH];
+			int slen = mlen - 3;
+			if (slen > 0 && slen < (int)sizeof(playerskin_raw))
+			{
+				memcpy (playerskin_raw, mdata + 3, (size_t)slen);
+				playerskin_raw[slen] = 0;
+				if (SV_Legacy_TranslateCrashPlayerSkin (playerskin_raw, probe_out, sizeof(probe_out)))
+				{
+					have_legacy_playerskin = true;
+					playerskin_cs_index = (int)cs_idx;
+				}
+			}
+		}
+	}
+#endif
 
 	// send the data to all relevent clients
 	for (j = 0, client = svs.clients; j < maxclients->intvalue; j++, client++)
@@ -864,6 +908,17 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 			}
 		}
 
+		if (have_legacy_playerskin)
+		{
+			const sv_codec_t *codec = SV_Codec_ForClient (client);
+			if (codec->translate_playerskin)
+			{
+				if (num_skin_fallback_clients < MAX_CLIENTS)
+					skin_fallback_clients[num_skin_fallback_clients++] = client;
+				continue;
+			}
+		}
+
 		// MH: delay muzzleflashes until visibility checking for sv_antiwallhack
 		if (msgtype == svc_muzzleflash && sv_antiwallhack->intvalue > 0 && client->protocol != PROTOCOL_KPNP)
 		{
@@ -890,6 +945,26 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 		const sv_codec_t *codec = SV_Codec_ForClient (fallback_clients[j]);
 		if (codec->handle_filtered_kpx_patch)
 			codec->handle_filtered_kpx_patch (fallback_clients[j], kpx_patch_copy);
+	}
+
+	/* Deliver Crash legacy playerskin translations (csq/cmf -> 056/057 & 031/031) AFTER MSG_FreeData() */
+	if (num_skin_fallback_clients > 0 && playerskin_cs_index >= 0)
+	{
+		for (j = 0; j < num_skin_fallback_clients; j++)
+		{
+			client_t *cl = skin_fallback_clients[j];
+			const sv_codec_t *codec = SV_Codec_ForClient (cl);
+			char translated_skin[MAX_QPATH];
+			if (codec->translate_playerskin
+				&& codec->translate_playerskin (cl, true, playerskin_raw, translated_skin, sizeof(translated_skin)))
+			{
+				MSG_BeginWriting (svc_configstring);
+				MSG_WriteShort (playerskin_cs_index);
+				MSG_WriteString (translated_skin);
+				SV_AddMessageSingle (cl, reliable);
+				MSG_FreeData ();
+			}
+		}
 	}
 	//SV_CheckForOverflow();
 }

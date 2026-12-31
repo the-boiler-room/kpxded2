@@ -192,6 +192,7 @@ const sv_codec_t sv_codec_kpx1_p32 = {
 	KPX1_TranslateTempEntity,
 	KPX1_HandleFilteredKPXPatch,
 	KPX1_FilterDlConfigstring,
+	NULL,	/* translate_playerskin */
 	KPX1_ClampLayoutP32
 };
 
@@ -212,6 +213,7 @@ const sv_codec_t sv_codec_kpx1_p33 = {
 	KPX1_TranslateTempEntity,
 	KPX1_HandleFilteredKPXPatch,
 	KPX1_FilterDlConfigstring,
+	NULL,	/* translate_playerskin */
 	KPX1_ClampLayoutP33
 };
 
@@ -232,6 +234,7 @@ const sv_codec_t sv_codec_kpnp = {
 	KPX1_TranslateTempEntity,
 	KPX1_HandleFilteredKPXPatch,
 	KPX1_FilterDlConfigstring,
+	NULL,	/* translate_playerskin */
 	KPX1_ClampLayoutP33
 };
 
