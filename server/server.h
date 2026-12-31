@@ -925,6 +925,7 @@ void SV_ItemTimers_SyncClient (client_t *cl);
 void SV_Send_PurgeTransient (void);
 void SV_Vote_Init (void);
 void SV_Vote_Reset (void);
+void SV_Vote_OnMapLoaded (void);
 void SV_Vote_PurgeTransient (void);
 void SV_Vote_Frame (void);
 void SV_Vote_ClientBegin (client_t *cl);

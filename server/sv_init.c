@@ -1033,7 +1033,10 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 	sv.state = serverstate;
 	Com_SetServerState (sv.state);
 	if (sv.state == ss_game)
+	{
 		SV_ItemTimers_RunFrame ();
+		SV_Vote_OnMapLoaded ();
+	}
 	SV_KPNP_OnLevelStart ();
 
 	// check for a savegame

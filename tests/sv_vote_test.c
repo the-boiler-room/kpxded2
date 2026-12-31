@@ -1352,6 +1352,87 @@ int main (int argc, char **argv)
 			"fraglimit restored to 30 when ClientDrop is called before cs_zombie (engine order)");
 		CHECK (strstr (cap_com_printf, "restored 1 voteable option") != NULL,
 			"pre-zombie ClientDrop restores immediately and logs once");
+
+		/* 18j. Map worldspawn sv_gravity (e.g. team_embm_b10 = 375) must NOT be clobbered
+		 * to the boot map's sv_gravity on empty-server reset, and voted gravity on a low-grav
+		 * map must restore back to that map's 375 gravity. */
+		SV_Vote_Reset ();
+		strcpy (sv.name, "team_embm_b10");
+		Cvar_Set ("sv_gravity", "375");
+		SV_Vote_OnMapLoaded ();
+		mock_clients[0].state = cs_spawned;
+		strcpy (mock_clients[0].name, "LowGravHuman");
+		mock_clients[0].edict = &mock_edicts[1];
+		mock_clients[0].edict->client = &mock_gclients[0];
+		SV_Vote_ClientBegin (&mock_clients[0]);
+		Mock_ResetCaptures ();
+		mock_clients[0].state = cs_zombie;
+		mock_clients[0].name[0] = 0;
+		SV_Vote_ClientDrop (&mock_clients[0]);
+		CHECK (strcmp (Cvar_VariableString ("sv_gravity"), "375") == 0,
+			"empty server on low-grav map preserves worldspawn sv_gravity 375");
+		CHECK (cap_com_printf[0] == 0,
+			"no bogus option restore logged when only map worldspawn gravity changed");
+
+		/* Voted gravity change on low-grav map restores back to 375 (not boot map 750) */
+		mock_clients[0].state = cs_spawned;
+		strcpy (mock_clients[0].name, "LowGravHuman");
+		SV_Vote_ClientBegin (&mock_clients[0]);
+		CHECK (SendCmd (&mock_clients[0], "voteset sv_gravity 200") == true,
+			"human votes sv_gravity 200 on low-grav map");
+		CHECK (strcmp (Cvar_VariableString ("sv_gravity"), "200") == 0,
+			"sv_gravity changed to 200");
+		Mock_ResetCaptures ();
+		mock_clients[0].state = cs_zombie;
+		mock_clients[0].name[0] = 0;
+		SV_Vote_ClientDrop (&mock_clients[0]);
+		CHECK (strcmp (Cvar_VariableString ("sv_gravity"), "375") == 0,
+			"voted sv_gravity on low-grav map restores back to map worldspawn 375");
+
+		/* Returning to normal map (worldspawn 800) updates baseline back to 800 */
+		SV_Vote_Reset ();
+		strcpy (sv.name, "kpdm1");
+		Cvar_Set ("sv_gravity", "800");
+		SV_Vote_OnMapLoaded ();
+		mock_clients[0].state = cs_spawned;
+		strcpy (mock_clients[0].name, "NormalGravHuman");
+		SV_Vote_ClientBegin (&mock_clients[0]);
+		Mock_ResetCaptures ();
+		mock_clients[0].state = cs_zombie;
+		mock_clients[0].name[0] = 0;
+		SV_Vote_ClientDrop (&mock_clients[0]);
+		CHECK (strcmp (Cvar_VariableString ("sv_gravity"), "800") == 0,
+			"empty server on normal map after low-grav map preserves worldspawn sv_gravity 800");
+
+		/* 18k. Admin password/cheats and active latched cvar (dm_realmode) reset on empty server */
+		SetupWorld ("mmod", 1, 1, 0, true);
+		Cvar_Get ("password", "", 0);
+		cv_realmode = Cvar_Get ("dm_realmode", "0", CVAR_LATCH);
+		SV_Vote_OnMapLoaded ();
+		mock_clients[0].state = cs_spawned;
+		strcpy (mock_clients[0].name, "AdminHuman");
+		mock_clients[0].edict = &mock_edicts[1];
+		mock_clients[0].edict->client = &mock_gclients[0];
+		SV_Vote_ClientBegin (&mock_clients[0]);
+		CHECK (SendCmd (&mock_clients[0], "voteset password secret") == true
+			&& strcmp (Cvar_VariableString ("password"), "") == 0,
+			"players still cannot vote password");
+		Cvar_Set ("password", "privpass");
+		/* Simulate dm_realmode=1 already active after a map change */
+		strcpy (cv_realmode->string, "1");
+		cv_realmode->value = 1.0f;
+		cv_realmode->intvalue = 1;
+		cv_realmode->latched_string = NULL;
+		Mock_ResetCaptures ();
+		mock_clients[0].state = cs_zombie;
+		mock_clients[0].name[0] = 0;
+		SV_Vote_ClientDrop (&mock_clients[0]);
+		CHECK (strcmp (Cvar_VariableString ("password"), "") == 0,
+			"admin password restored to default empty string on empty server");
+		CHECK (cv_realmode->latched_string && strcmp (cv_realmode->latched_string, "0") == 0,
+			"active latched dm_realmode latched back to 0 on empty server");
+		CHECK (strstr (cap_cbuf, "map \"") != NULL,
+			"empty server reloads map when an active latched cvar must be reverted");
 	}
 
 	/* 19. Server option vote persistence across map changes (KPX Beta 12 Item 7) */
