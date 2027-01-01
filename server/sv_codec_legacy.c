@@ -334,78 +334,6 @@ static qboolean Legacy_FilterDlConfigstring (const client_t *cl, const char *dl_
 	return true;
 }
 
-qboolean SV_Legacy_IsCrashUniqueSkinDlPath (const char *dl_path)
-{
-	if (!dl_path || Q_strncasecmp (dl_path, "models/actors/", 14) != 0)
-		return false;
-	if (Legacy_HasExtCI (dl_path, "_csq.tga") || Legacy_HasExtCI (dl_path, "_cmf.tga"))
-		return true;
-	return false;
-}
-
-qboolean SV_Legacy_TranslateCrashPlayerSkin (const char *in_skin, char *out_skin, size_t out_size)
-{
-	const char	*bslash, *slash;
-	size_t		mlen, slen, slash_ofs;
-	const char	*body_repl = NULL, *legs_repl = NULL;
-
-	if (!in_skin || !in_skin[0] || !out_skin || out_size < 2)
-		return false;
-
-	bslash = strchr (in_skin, '\\');
-	if (!bslash)
-		return false;
-	slash = strchr (bslash + 1, '/');
-	if (!slash || slash <= bslash + 1)
-		return false;
-
-	mlen = (size_t)(slash - (bslash + 1));
-	if (!((mlen == 9 && Q_strncasecmp (bslash + 1, "male_thug", 9) == 0)
-		|| (mlen == 12 && Q_strncasecmp (bslash + 1, "female_chick", 12) == 0)
-		|| (mlen == 9 && Q_strncasecmp (bslash + 1, "male_runt", 9) == 0)))
-		return false;
-
-	/* Expect "/HHH BBB LLL" (12 chars) optionally followed by " <extras>" */
-	if (strlen (slash) < 12)
-		return false;
-	if ((unsigned char)slash[1] <= ' ' || (unsigned char)slash[2] <= ' ' || (unsigned char)slash[3] <= ' ')
-		return false;
-	if (slash[4] != ' ' || slash[8] != ' ' || (slash[12] != '\0' && slash[12] != ' '))
-		return false;
-
-	if (Q_strncasecmp (slash + 5, "csq", 3) == 0 && Q_strncasecmp (slash + 9, "csq", 3) == 0)
-	{
-		body_repl = "056";
-		legs_repl = "057";
-	}
-	else if (Q_strncasecmp (slash + 5, "cmf", 3) == 0 && Q_strncasecmp (slash + 9, "cmf", 3) == 0)
-	{
-		body_repl = "031";
-		legs_repl = "031";
-	}
-	else
-		return false;
-
-	slen = strlen (in_skin);
-	if (slen >= out_size)
-		return false;
-
-	memcpy (out_skin, in_skin, slen + 1);
-	slash_ofs = (size_t)(slash - in_skin);
-	memcpy (out_skin + slash_ofs + 5, body_repl, 3);
-	memcpy (out_skin + slash_ofs + 9, legs_repl, 3);
-	return true;
-}
-
-static qboolean Legacy_TranslatePlayerSkin (const client_t *cl, qboolean is_crash_game,
-	const char *in_skin, char *out_skin, size_t out_size)
-{
-	(void)cl;
-	if (!is_crash_game)
-		return false;
-	return SV_Legacy_TranslateCrashPlayerSkin (in_skin, out_skin, out_size);
-}
-
 static void Legacy_SanitizeEntityState (const client_t *cl, entity_state_t *state)
 {
 	(void)cl;
@@ -665,7 +593,6 @@ const sv_codec_t sv_codec_legacy_stock = {
 	Legacy_TranslateTempEntity,
 	Legacy_HandleFilteredKPXPatch,
 	Legacy_FilterDlConfigstring,
-	Legacy_TranslatePlayerSkin,
 	Legacy_ClampLayout
 };
 
@@ -686,6 +613,5 @@ const sv_codec_t sv_codec_legacy_mh = {
 	Legacy_TranslateTempEntity,
 	Legacy_HandleFilteredKPXPatch,
 	Legacy_FilterDlConfigstring,
-	Legacy_TranslatePlayerSkin,
 	Legacy_ClampLayout
 };

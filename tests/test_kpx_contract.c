@@ -1301,65 +1301,20 @@ static void test_kpxnet_movers_contract (void)
 	sv_fps = saved_fps;
 }
 
-static void test_legacy_crash_skin_translation (void)
+static void test_legacy_crash_unique_skins_passthrough (void)
 {
 	const sv_codec_t *stock = SV_Codec_Get (SV_CODEC_LEGACY_STOCK);
 	const sv_codec_t *mh    = SV_Codec_Get (SV_CODEC_LEGACY_MH);
-	const sv_codec_t *kpx32 = SV_Codec_Get (SV_CODEC_KPX1_P32);
-	const sv_codec_t *kpx33 = SV_Codec_Get (SV_CODEC_KPX1_P33);
-	const sv_codec_t *kpnp  = SV_Codec_Get (SV_CODEC_KPNP);
 	client_t cl;
-	char out[MAX_QPATH];
 
 	memset (&cl, 0, sizeof(cl));
-
-	CHECK (stock->translate_playerskin != NULL && mh->translate_playerskin != NULL,
-		"legacy codecs expose translate_playerskin");
-	CHECK (kpx32->translate_playerskin == NULL && kpx33->translate_playerskin == NULL && kpnp->translate_playerskin == NULL,
-		"KPX and KPNP codecs keep canonical csq/cmf skins untranslated");
-
-	/* Crash Squad (Team 1): csq csq -> 056 057 across thug, bitch, runt */
-	CHECK (stock->translate_playerskin (&cl, true, "elfor\\male_thug/hlk csq csq 0000", out, sizeof(out))
-		&& strcmp (out, "elfor\\male_thug/hlk 056 057 0000") == 0,
-		"thug csq csq translates to 056 057 on Crash");
-	CHECK (mh->translate_playerskin (&cl, true, "Player\\female_chick/001 csq csq 0000", out, sizeof(out))
-		&& strcmp (out, "Player\\female_chick/001 056 057 0000") == 0,
-		"female_chick csq csq translates to 056 057 on Crash");
-	CHECK (mh->translate_playerskin (&cl, true, "+ward\\male_runt/cgf csq csq 0", out, sizeof(out))
-		&& strcmp (out, "+ward\\male_runt/cgf 056 057 0") == 0,
-		"male_runt csq csq translates to 056 057 on Crash");
-
-	/* Crenshaw Mafia (Team 2): cmf cmf -> 031 031 across thug, bitch, runt */
-	CHECK (stock->translate_playerskin (&cl, true, ")TPA(yakumo\\male_thug/009 cmf cmf 0000", out, sizeof(out))
-		&& strcmp (out, ")TPA(yakumo\\male_thug/009 031 031 0000") == 0,
-		"thug cmf cmf translates to 031 031 on Crash");
-	CHECK (mh->translate_playerskin (&cl, true, "Player\\female_chick/002 cmf cmf", out, sizeof(out))
-		&& strcmp (out, "Player\\female_chick/002 031 031") == 0,
-		"female_chick cmf cmf without extras translates to 031 031 on Crash");
-	CHECK (mh->translate_playerskin (&cl, true, "Bot\\male_runt/003 cmf cmf 0000", out, sizeof(out))
-		&& strcmp (out, "Bot\\male_runt/003 031 031 0000") == 0,
-		"male_runt cmf cmf translates to 031 031 on Crash");
-
-	/* Non-Crash servers, VIP, empty strings, and unrelated skins stay untouched */
-	CHECK (!stock->translate_playerskin (&cl, false, "elfor\\male_thug/hlk csq csq 0000", out, sizeof(out)),
-		"non-Crash server does NOT rewrite csq csq");
-	CHECK (!mh->translate_playerskin (&cl, true, "VIP\\male_vip/001 056 057 0000", out, sizeof(out)),
-		"Crash VIP skin stays untouched");
-	CHECK (!mh->translate_playerskin (&cl, true, "", out, sizeof(out)),
-		"empty playerskin stays untouched");
-	CHECK (!mh->translate_playerskin (&cl, true, "elfor\\male_thug/hlk csq csq 0000", out, 10),
-		"tiny output buffer rejected safely");
-
-	/* Download-list filter helper for unused Crash unique TGAs on legacy clients */
-	CHECK (SV_Legacy_IsCrashUniqueSkinDlPath ("models/actors/thug/body_csq.tga")
-		&& SV_Legacy_IsCrashUniqueSkinDlPath ("models/actors/bitch/legs_cmf.tga")
-		&& SV_Legacy_IsCrashUniqueSkinDlPath ("models/actors/runt/body_csq.tga"),
-		"identifies Crash unique actor skin download paths");
-	CHECK (!SV_Legacy_IsCrashUniqueSkinDlPath ("pak1.pak")
-		&& !SV_Legacy_IsCrashUniqueSkinDlPath ("pak2.pak")
-		&& !SV_Legacy_IsCrashUniqueSkinDlPath ("readme.txt")
-		&& !SV_Legacy_IsCrashUniqueSkinDlPath ("models/actors/thug/head_hlk.tga"),
-		"preserves paks, readme, and head skins for legacy Crash clients");
+	/* Stock 1.21 and MH Patch natively support 3-char actor skin codes (csq/cmf) and
+	 * must receive loose *_csq.tga / *_cmf.tga downloads instead of falling back to old pak2.pak. */
+	CHECK (stock->filter_dl_configstring (&cl, "models/actors/thug/body_csq.tga")
+		&& stock->filter_dl_configstring (&cl, "models/actors/bitch/legs_cmf.tga")
+		&& mh->filter_dl_configstring (&cl, "models/actors/bitch/body_csq.tga")
+		&& mh->filter_dl_configstring (&cl, "models/actors/runt/legs_cmf.tga"),
+		"legacy codecs pass through Crash *_csq.tga and *_cmf.tga downloads");
 }
 
 int main (void)
@@ -1390,7 +1345,7 @@ int main (void)
 	test_gamemap_p32_p33_transitions ();
 	test_set_level_mode_edict_rebind ();
 	test_kpxnet_movers_contract ();
-	test_legacy_crash_skin_translation ();
+	test_legacy_crash_unique_skins_passthrough ();
 
 	printf ("test_kpx_contract: %d checks, %d failures\n", g_checks, g_fails);
 	return g_fails ? 1 : 0;

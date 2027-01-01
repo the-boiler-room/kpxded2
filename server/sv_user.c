@@ -892,10 +892,6 @@ static void SV_AddConfigstrings (void)
 		int max_images = sv.kpx_active ? (int)sv.kpx_caps.max_images : MAX_IMAGES;
 		int cs_sounds = sv.kpx_active ? sv.kpx_caps.cs_sounds : CS_SOUNDS;
 		int max_sounds = sv.kpx_active ? (int)sv.kpx_caps.max_sounds : MAX_SOUNDS;
-		int cs_playerskins = sv.kpx_active ? sv.kpx_caps.cs_playerskins : CS_PLAYERSKINS;
-		int max_cl = maxclients ? maxclients->intvalue : MAX_CLIENTS;
-		qboolean is_crash_game = (KP_Vote_IsCrashGamedir (FS_Gamedir ())
-			|| KP_Vote_IsCrashGamedir (Cvar_VariableString ("game"))) ? true : false;
 
 		while (start < max_cs)
 		{
@@ -913,9 +909,6 @@ recheckdl:
 				}
 				// Codec filter: hide @moddir/ from non-modstack clients and hide .ogg/.mp3 from legacy clients
 				if (codec->filter_dl_configstring && !codec->filter_dl_configstring (sv_client, sv.configstrings[cs]))
-					goto recheckdl;
-				// On Crash, legacy clients use pak1/pak2 056/057/031 via translate_playerskin; skip unused loose csq/cmf TGAs
-				if (is_crash_game && codec->translate_playerskin && SV_Legacy_IsCrashUniqueSkinDlPath (sv.configstrings[cs]))
 					goto recheckdl;
 				// don't push CS_SOUND files when client will request them itself (assuming newer/custom clients will do so)
 				if ((sv_client->protocol_version > 121 || sv_client->patched >= 9) && !strncmp(sv.configstrings[cs], "sound/", 6))
@@ -938,22 +931,12 @@ recheckdl:
 			}
 			if (sv.configstrings[cs][0])
 			{
-				const char *send_str = sv.configstrings[cs];
-				char translated_skin[MAX_QPATH];
-
-				if (codec->translate_playerskin
-					&& start >= cs_playerskins && start < cs_playerskins + max_cl
-					&& codec->translate_playerskin (sv_client, is_crash_game, send_str, translated_skin, sizeof(translated_skin)))
-				{
-					send_str = translated_skin;
-				}
-
-				len = (int)strlen(send_str);
+				len = (int)strlen(sv.configstrings[cs]);
 				len = len > MAX_QPATH ? MAX_QPATH : len;
 
 				MSG_BeginWriting (svc_configstring);
 				MSG_WriteShort (start);
-				MSG_Write (send_str, len);
+				MSG_Write (sv.configstrings[cs], len);
 				MSG_Write ("\0", 1);
 				// MH: count full message length
 				wrote += MSG_GetLength();
